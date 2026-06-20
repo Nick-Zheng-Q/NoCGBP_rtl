@@ -1,3 +1,0 @@
-top: neighbor_state_accumulator_top
-top_sv: tops/unit/neighbor_state_accumulator_top.sv
-rtl_f: tests/unit/neighbor_state_accumulator.f

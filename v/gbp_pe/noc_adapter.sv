@@ -50,7 +50,7 @@ module noc_adapter
     , input  logic [x_cord_width_p-1:0] tx_notif_target_x_i
     , input  logic [y_cord_width_p-1:0] tx_notif_target_y_i
 
-    // ── Internal TX: from Pull Client (FETCH_REQUEST, 3-store sequence) ──
+    // ── Internal TX: from Pull Client (FETCH_REQUEST, single store) ──
     , input  logic                 tx_fetch_req_valid_i
     , output logic                 tx_fetch_req_ready_o
     , input  logic [NODE_ID_W-1:0] tx_fetch_req_target_node_id_i
@@ -66,6 +66,8 @@ module noc_adapter
     , output logic                     tx_fetch_resp_ready_o
     , input  logic [NODE_ID_W-1:0]     tx_fetch_resp_node_id_i
     , input  logic [NODE_ID_W-1:0]     tx_fetch_resp_consumer_node_id_i
+    , input  logic [x_cord_width_p-1:0] tx_fetch_resp_target_x_i
+    , input  logic [y_cord_width_p-1:0] tx_fetch_resp_target_y_i
     , input  logic                     tx_fetch_resp_is_factor_i
     , input  logic [STATE_WORDS_W-1:0] tx_fetch_resp_state_words_i
     , input  logic [data_width_p-1:0]  tx_fetch_resp_data_i
@@ -81,7 +83,7 @@ module noc_adapter
     , output logic [x_cord_width_p-1:0] rx_notif_source_x_o
     , output logic [y_cord_width_p-1:0] rx_notif_source_y_o
 
-    // ── Internal RX: to Pull Server (FETCH_REQUEST, 3-store latching) ──
+    // ── Internal RX: to Pull Server (FETCH_REQUEST, single-store skid) ──
     , output logic                 rx_fetch_req_valid_o
     , input  logic                 rx_fetch_req_ready_i
     , output logic [NODE_ID_W-1:0] rx_fetch_req_target_node_id_o
@@ -179,9 +181,21 @@ module noc_adapter
     ,.global_y_i(my_y_i)
   );
 
-  // Tie off unused returning path (GBP uses fwd stores only)
+  // Endpoint-standard requires the client to return one beat after accepting
+  // each incoming request so the endpoint can emit the remote-store credit.
+  // GBP mailboxes only use remote stores, so the returned data value itself is
+  // ignored; the valid pulse is the required completion point.
+  logic returning_v_r;
+  always_ff @(posedge clk_i) begin
+    if (reset_i) begin
+      returning_v_r <= 1'b0;
+    end else begin
+      returning_v_r <= in_v_lo && in_yumi_li;
+    end
+  end
+
   assign returning_data_li = '0;
-  assign returning_v_li = 1'b0;
+  assign returning_v_li = returning_v_r;
 
   // ── TX path ──
   noc_adapter_tx #(
@@ -225,6 +239,8 @@ module noc_adapter
     ,.tx_fetch_resp_ready_o(tx_fetch_resp_ready_o)
     ,.tx_fetch_resp_node_id_i(tx_fetch_resp_node_id_i)
     ,.tx_fetch_resp_consumer_node_id_i(tx_fetch_resp_consumer_node_id_i)
+    ,.tx_fetch_resp_target_x_i(tx_fetch_resp_target_x_i)
+    ,.tx_fetch_resp_target_y_i(tx_fetch_resp_target_y_i)
     ,.tx_fetch_resp_is_factor_i(tx_fetch_resp_is_factor_i)
     ,.tx_fetch_resp_state_words_i(tx_fetch_resp_state_words_i)
     ,.tx_fetch_resp_data_i(tx_fetch_resp_data_i)

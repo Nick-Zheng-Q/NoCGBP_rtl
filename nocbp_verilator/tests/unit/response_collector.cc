@@ -42,6 +42,41 @@ static void reset_dut(Vresponse_collector_top* dut) {
   for (int i = 0; i < 3; ++i) tick(dut);
 }
 
+static int wait_complete(Vresponse_collector_top* dut, int max_cycles = 20) {
+  for (int i = 0; i < max_cycles; ++i) {
+    eval_fall(dut);
+    if (dut->complete_valid_o) return 1;
+    tick(dut);
+  }
+  return 0;
+}
+
+static int wait_staging_write(Vresponse_collector_top* dut, uint32_t* addr, int max_cycles = 20) {
+  for (int i = 0; i < max_cycles; ++i) {
+    eval_fall(dut);
+    if (dut->staging_wr_valid_o) {
+      *addr = dut->staging_wr_addr_o;
+      return 1;
+    }
+    tick(dut);
+  }
+  return 0;
+}
+
+static void send_done(Vresponse_collector_top* dut, uint32_t node_id,
+                      uint32_t consumer_node_id, uint32_t txn_id) {
+  dut->rx_valid_i = 1;
+  dut->rx_data_valid_i = 0;
+  dut->rx_last_i = 0;
+  dut->rx_done_valid_i = 1;
+  dut->rx_node_id_i = node_id;
+  dut->rx_consumer_node_id_i = consumer_node_id;
+  dut->rx_txn_id_i = txn_id;
+  tick(dut);
+  dut->rx_valid_i = 0;
+  dut->rx_done_valid_i = 0;
+}
+
 // ── Test Case 1: Normal Response Collection ──
 static int test_normal(Vresponse_collector_top* dut) {
   printf("  Test Case 1: Normal Response Collection...");
@@ -83,11 +118,12 @@ static int test_normal(Vresponse_collector_top* dut) {
   }
   tick(dut);
 
-  // Done
-  dut->rx_data_valid_i = 0;
-  dut->rx_last_i = 0;
-  dut->rx_done_valid_i = 1;
-  dut->rx_txn_id_i = 0x03;
+  // Done.  Completion is delayed until the assembled beat has drained to SPM.
+  send_done(dut, 0x10, 0x20, 0x03);
+  if (!wait_complete(dut)) {
+    fprintf(stderr, "\n    FAIL: complete_valid=0");
+    pass = 0;
+  }
   eval_fall(dut);
   if (!dut->complete_valid_o) {
     fprintf(stderr, "\n    FAIL: complete_valid=0");
@@ -159,8 +195,11 @@ static int test_complete_ids(Vresponse_collector_top* dut) {
   tick(dut);
 
   dut->rx_data_valid_i = 0;
-  dut->rx_done_valid_i = 1;
-  dut->rx_txn_id_i = 0x05;
+  send_done(dut, 0x123, 0x2AB, 0x05);
+  if (!wait_complete(dut)) {
+    fprintf(stderr, "\n    FAIL: complete_valid=0");
+    pass = 0;
+  }
   eval_fall(dut);
 
   if (!dut->complete_valid_o) {
@@ -200,7 +239,7 @@ static int test_staging_addr(Vresponse_collector_top* dut) {
   dut->rx_valid_i = 1;
   dut->rx_state_words_i = 4;
   tick(dut);
-  dut->rx_valid_i = 0;
+  dut->rx_valid_i = 1;
 
   // 4 data words = 2 beats
   dut->rx_data_valid_i = 1;
@@ -211,17 +250,6 @@ static int test_staging_addr(Vresponse_collector_top* dut) {
   tick(dut);
 
   // After 2 words, staging_wr_valid should assert for beat 0 at addr 0
-  eval_fall(dut);
-  if (!dut->staging_wr_valid_o) {
-    fprintf(stderr, "\n    FAIL: staging_wr_valid=0 after first 2 words");
-    pass = 0;
-  }
-  if (dut->staging_wr_addr_o != 0) {
-    fprintf(stderr, "\n    FAIL: staging_wr_addr=0x%x, expected 0", dut->staging_wr_addr_o);
-    pass = 0;
-  }
-  tick(dut);
-
   // Continue with last 2 words
   dut->rx_data_i = 0x3333;
   tick(dut);
@@ -229,16 +257,27 @@ static int test_staging_addr(Vresponse_collector_top* dut) {
   dut->rx_last_i = 1;
   tick(dut);
 
-  eval_fall(dut);
-  if (!dut->staging_wr_valid_o) {
-    fprintf(stderr, "\n    FAIL: staging_wr_valid=0 after second 2 words");
-    pass = 0;
-  }
-  if (dut->staging_wr_addr_o != 2) { // word addr advances by 2 per beat
-    fprintf(stderr, "\n    FAIL: staging_wr_addr=0x%x, expected 2", dut->staging_wr_addr_o);
+  // Data is buffered until DONE supplies the consumer node id.  Use consumer 0
+  // so the destination base is REMOTE_MSG_WORD_OFFSET=2.
+  send_done(dut, 0x44, 0, 0x08);
+  uint32_t addr0 = 0, addr1 = 0;
+  if (!wait_staging_write(dut, &addr0)) {
+    fprintf(stderr, "\n    FAIL: staging_wr_valid=0 after done for beat 0");
     pass = 0;
   }
   tick(dut);
+  if (!wait_staging_write(dut, &addr1)) {
+    fprintf(stderr, "\n    FAIL: staging_wr_valid=0 after done for beat 1");
+    pass = 0;
+  }
+  if (addr0 != 2) {
+    fprintf(stderr, "\n    FAIL: staging_wr_addr0=0x%x, expected 2", addr0);
+    pass = 0;
+  }
+  if (addr1 != 4) {
+    fprintf(stderr, "\n    FAIL: staging_wr_addr1=0x%x, expected 4", addr1);
+    pass = 0;
+  }
 
   printf("%s\n", pass ? "PASS" : "FAIL");
   return pass ? 0 : 1;
@@ -258,7 +297,7 @@ static int test_odd_words(Vresponse_collector_top* dut) {
   dut->rx_valid_i = 1;
   dut->rx_state_words_i = 3;
   tick(dut);
-  dut->rx_valid_i = 0;
+  dut->rx_valid_i = 1;
 
   // Word 0
   dut->rx_data_valid_i = 1;
@@ -270,31 +309,26 @@ static int test_odd_words(Vresponse_collector_top* dut) {
   dut->rx_data_i = 0xC3D4;
   tick(dut);
 
-  // After 2 words: full beat at addr 0
-  eval_fall(dut);
-  if (!dut->staging_wr_valid_o) {
-    fprintf(stderr, "\n    FAIL: staging_wr_valid=0 after first 2 words");
-    pass = 0;
-  }
-  if (dut->staging_wr_addr_o != 0) {
-    fprintf(stderr, "\n    FAIL: first beat addr=0x%x, expected 0", dut->staging_wr_addr_o);
-    pass = 0;
-  }
-  tick(dut);
-
   // Word 2 (last, odd)
   dut->rx_data_i = 0xE5F6;
   dut->rx_last_i = 1;
   tick(dut);
 
-  // Odd word count should produce partial beat at addr 2
-  eval_fall(dut);
-  if (!dut->staging_wr_valid_o) {
-    fprintf(stderr, "\n    FAIL: staging_wr_valid=0 after last odd word");
+  // Odd word count produces a full beat at base+0 and a partial beat at
+  // base+2 after DONE selects the consumer destination.
+  send_done(dut, 0x55, 0, 0x09);
+  uint32_t odd_addr0 = 0, odd_addr1 = 0;
+  if (!wait_staging_write(dut, &odd_addr0)) {
+    fprintf(stderr, "\n    FAIL: staging_wr_valid=0 after odd done beat 0");
     pass = 0;
   }
-  if (dut->staging_wr_addr_o != 1) {
-    fprintf(stderr, "\n    FAIL: partial beat addr=0x%x, expected 1", dut->staging_wr_addr_o);
+  tick(dut);
+  if (!wait_staging_write(dut, &odd_addr1)) {
+    fprintf(stderr, "\n    FAIL: staging_wr_valid=0 after odd done partial beat");
+    pass = 0;
+  }
+  if (odd_addr0 != 2 || odd_addr1 != 4) {
+    fprintf(stderr, "\n    FAIL: odd addrs=(0x%x,0x%x), expected (2,4)", odd_addr0, odd_addr1);
     pass = 0;
   }
 
@@ -317,7 +351,7 @@ static int test_batch_done(Vresponse_collector_top* dut) {
   dut->rx_valid_i = 1;
   dut->rx_state_words_i = 2;
   tick(dut);
-  dut->rx_valid_i = 0;
+  dut->rx_valid_i = 1;
 
   dut->rx_data_valid_i = 1;
   dut->rx_data_i = 0x1111;
@@ -328,9 +362,8 @@ static int test_batch_done(Vresponse_collector_top* dut) {
   tick(dut);
   dut->rx_data_valid_i = 0;
 
-  dut->rx_done_valid_i = 1;
-  tick(dut);
-  dut->rx_done_valid_i = 0;
+  send_done(dut, 0x66, 0, 0x0A);
+  wait_complete(dut);
 
   // Assert batch_done
   dut->staging_batch_done_i = 1;
@@ -346,7 +379,7 @@ static int test_batch_done(Vresponse_collector_top* dut) {
   dut->rx_valid_i = 1;
   dut->rx_state_words_i = 2;
   tick(dut);
-  dut->rx_valid_i = 0;
+  dut->rx_valid_i = 1;
 
   dut->rx_data_valid_i = 1;
   dut->rx_data_i = 0x3333;
@@ -356,16 +389,16 @@ static int test_batch_done(Vresponse_collector_top* dut) {
   dut->rx_last_i = 1;
   tick(dut);
 
-  eval_fall(dut);
-  if (!dut->staging_wr_valid_o) {
+  send_done(dut, 0x67, 0, 0x0B);
+  uint32_t post_addr = 0;
+  if (!wait_staging_write(dut, &post_addr)) {
     fprintf(stderr, "\n    FAIL: staging_wr_valid=0 after post-batch data");
     pass = 0;
   }
-  if (dut->staging_wr_addr_o != 0) {
-    fprintf(stderr, "\n    FAIL: post-batch addr=0x%x, expected 0 (bump reset)", dut->staging_wr_addr_o);
+  if (post_addr != 2) {
+    fprintf(stderr, "\n    FAIL: post-batch addr=0x%x, expected 2", post_addr);
     pass = 0;
   }
-  tick(dut);
 
   printf("%s\n", pass ? "PASS" : "FAIL");
   return pass ? 0 : 1;
@@ -382,7 +415,7 @@ static int test_complete_ids_max(Vresponse_collector_top* dut) {
   dut->rx_node_id_i = 0x3FF;
   dut->rx_consumer_node_id_i = 0x3FF;
   tick(dut);
-  dut->rx_valid_i = 0;
+  dut->rx_valid_i = 1;
 
   dut->rx_data_valid_i = 1;
   dut->rx_data_i = 0xDEAD;
@@ -390,8 +423,11 @@ static int test_complete_ids_max(Vresponse_collector_top* dut) {
   tick(dut);
   dut->rx_data_valid_i = 0;
 
-  dut->rx_done_valid_i = 1;
-  dut->rx_txn_id_i = 0x3F;
+  send_done(dut, 0x3FF, 0x3FF, 0x3F);
+  if (!wait_complete(dut)) {
+    fprintf(stderr, "\n    FAIL: complete_valid=0");
+    pass = 0;
+  }
   eval_fall(dut);
 
   if (!dut->complete_valid_o) {
@@ -432,7 +468,7 @@ static int test_complete_ids_consecutive(Vresponse_collector_top* dut) {
   dut->rx_node_id_i = 0x111;
   dut->rx_consumer_node_id_i = 0x222;
   tick(dut);
-  dut->rx_valid_i = 0;
+  dut->rx_valid_i = 1;
 
   dut->rx_data_valid_i = 1;
   dut->rx_data_i = 0xAAAA;
@@ -443,8 +479,11 @@ static int test_complete_ids_consecutive(Vresponse_collector_top* dut) {
   tick(dut);
   dut->rx_data_valid_i = 0;
 
-  dut->rx_done_valid_i = 1;
-  dut->rx_txn_id_i = 0x01;
+  send_done(dut, 0x111, 0x222, 0x01);
+  if (!wait_complete(dut)) {
+    fprintf(stderr, "\n    FAIL: txn A complete_valid=0");
+    pass = 0;
+  }
   eval_fall(dut);
   if (!dut->complete_valid_o) {
     fprintf(stderr, "\n    FAIL: txn A complete_valid=0");
@@ -459,7 +498,6 @@ static int test_complete_ids_consecutive(Vresponse_collector_top* dut) {
     pass = 0;
   }
   tick(dut);
-  dut->rx_done_valid_i = 0;
 
   // Transaction B
   dut->staging_reserve_valid_i = 1;
@@ -472,7 +510,7 @@ static int test_complete_ids_consecutive(Vresponse_collector_top* dut) {
   dut->rx_node_id_i = 0x333;
   dut->rx_consumer_node_id_i = 0x3AA;
   tick(dut);
-  dut->rx_valid_i = 0;
+  dut->rx_valid_i = 1;
 
   dut->rx_data_valid_i = 1;
   dut->rx_data_i = 0xCCCC;
@@ -483,8 +521,11 @@ static int test_complete_ids_consecutive(Vresponse_collector_top* dut) {
   tick(dut);
   dut->rx_data_valid_i = 0;
 
-  dut->rx_done_valid_i = 1;
-  dut->rx_txn_id_i = 0x02;
+  send_done(dut, 0x333, 0x3AA, 0x02);
+  if (!wait_complete(dut)) {
+    fprintf(stderr, "\n    FAIL: txn B complete_valid=0");
+    pass = 0;
+  }
   eval_fall(dut);
   if (!dut->complete_valid_o) {
     fprintf(stderr, "\n    FAIL: txn B complete_valid=0");

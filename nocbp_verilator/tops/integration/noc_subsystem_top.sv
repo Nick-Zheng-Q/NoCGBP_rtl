@@ -167,6 +167,8 @@ module noc_subsystem_top #(
     .tx_fetch_resp_ready_o(tx_fetch_resp_ready_o),
     .tx_fetch_resp_node_id_i(tx_fetch_resp_node_id_i),
     .tx_fetch_resp_consumer_node_id_i(tx_fetch_resp_consumer_node_id_i),
+    .tx_fetch_resp_target_x_i('0),
+    .tx_fetch_resp_target_y_i('0),
     .tx_fetch_resp_is_factor_i(tx_fetch_resp_is_factor_i),
     .tx_fetch_resp_state_words_i(tx_fetch_resp_state_words_i),
     .tx_fetch_resp_data_i(tx_fetch_resp_data_i),

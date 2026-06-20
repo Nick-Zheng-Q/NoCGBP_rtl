@@ -311,9 +311,11 @@ For a PE with `N` local nodes and average degree `d`:
 | RevHeader | `O(N * d)` entries |
 | RevEntryArray | `N * d * sizeof(rev_entry_t)` |
 | STATE | `sum(state_words[i])` for all local nodes |
-| STAGING | `BATCH_SIZE * max(state_words)` |
+| STAGING | `STAGING_ENTRIES * STAGING_ENTRY_WORDS`; current RTL uses fixed entries keyed by remote source |
 
 **Total META**: ~2× Forward CSR size (full descriptors + lightweight reverse references).
+
+Current RTL uses STAGING as a fixed-entry area for fetched remote source state. `scoreboard_prefetcher` keeps the tag table for `{source_x, source_y, source_node, source_is_factor}` and returns the chosen SPM base to the control path for each consumer edge. Repeated requests for the same remote source reuse the same staged state instead of allocating per consumer edge.
 
 ---
 

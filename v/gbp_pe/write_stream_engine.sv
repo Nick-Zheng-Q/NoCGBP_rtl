@@ -28,7 +28,10 @@ module write_stream_engine
     input  logic                 spm_wr_ready_i,
     output logic [SPM_ADDR_W-1:0] spm_wr_addr_o,
     output logic [BEAT_BITS-1:0] spm_wr_data_o,
-    output logic [BEAT_BYTES-1:0] spm_wr_wstrb_o
+    output logic [BEAT_BYTES-1:0] spm_wr_wstrb_o,
+
+    // One-cycle pulse when the last SPM beat for the descriptor commits.
+    output logic                 done_valid_o
 );
 
   localparam int WORDS_PER_BEAT  = BEAT_BITS / FP32_W;
@@ -189,6 +192,7 @@ module write_stream_engine
   assign spm_wr_valid_o = active_r && agu_addr_valid && write_pending_r;
   assign spm_wr_addr_o  = agu_addr << BEAT_ADDR_SHIFT;
   assign agu_addr_ready = spm_wr_valid_o && spm_wr_ready_i;
+  assign done_valid_o   = active_r && all_beats_written_r && !spm_wr_valid_o;
 
   // Byte-enable: full beat unless last partial beat
   always_comb begin

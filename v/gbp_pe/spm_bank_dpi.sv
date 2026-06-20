@@ -35,9 +35,6 @@ module spm_bank
   always_ff @(posedge clk_i) begin
     if (reset_i) begin
       bank_rd_data <= '0;
-    end else if (bank_wr_en) begin
-      // during write, drive read data with write data to avoid unknowns
-      bank_rd_data <= bank_wr_data;
     end else if (bank_rd_en) begin
       for (word_idx = 0; word_idx < WORDS_PER_ROW; word_idx = word_idx + 1) begin
         bank_rd_data[word_idx*32 +: 32] <= pmem_read(

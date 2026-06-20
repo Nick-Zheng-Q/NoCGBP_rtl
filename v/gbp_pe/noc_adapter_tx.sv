@@ -2,7 +2,7 @@
 // GBP PE NoC Adapter - TX Path
 // Round-robin arbiter between 3 TX sources:
 //   0: NOTIFICATION (single packet)
-//   1: FETCH_REQUEST (single packet, Pull Client sends 3x for full request)
+//   1: FETCH_REQUEST (single packet)
 //   2: FETCH_RESPONSE (FSM: metadata → data×N → done, does not release arbiter mid-response)
 
 `include "bsg_manycore_defines.svh"
@@ -55,6 +55,8 @@ module noc_adapter_tx
     , output logic                     tx_fetch_resp_ready_o
     , input  logic [NODE_ID_W-1:0]     tx_fetch_resp_node_id_i
     , input  logic [NODE_ID_W-1:0]     tx_fetch_resp_consumer_node_id_i
+    , input  logic [x_cord_width_p-1:0] tx_fetch_resp_target_x_i
+    , input  logic [y_cord_width_p-1:0] tx_fetch_resp_target_y_i
     , input  logic                     tx_fetch_resp_is_factor_i
     , input  logic [STATE_WORDS_W-1:0] tx_fetch_resp_state_words_i
     , input  logic [data_width_p-1:0]  tx_fetch_resp_data_i
@@ -82,6 +84,7 @@ module noc_adapter_tx
   localparam int unsigned MBX_RESP_META     = 'h10;
   localparam int unsigned MBX_RESP_DATA     = 'h14;
   localparam int unsigned MBX_RESP_DONE     = 'h18;
+  localparam int unsigned FETCH_REQ_PAD_W = data_width_p - 1 - TXN_ID_W - 2*NODE_ID_W;
 
   // ── Response TX FSM ──
   typedef enum logic [1:0] {
@@ -96,9 +99,13 @@ module noc_adapter_tx
   logic [STATE_WORDS_W-1:0] resp_state_words_r, resp_state_words_n;
   logic [NODE_ID_W-1:0]     resp_node_id_r, resp_node_id_n;
   logic [NODE_ID_W-1:0]     resp_consumer_id_r, resp_consumer_id_n;
+  logic [x_cord_width_p-1:0] resp_target_x_r, resp_target_x_n;
+  logic [y_cord_width_p-1:0] resp_target_y_r, resp_target_y_n;
   logic                     resp_is_factor_r, resp_is_factor_n;
   logic [TXN_ID_W-1:0]      resp_txn_id_r, resp_txn_id_n;
   logic [data_width_p-1:0]  resp_data_r, resp_data_n;
+  logic                     resp_data_valid_r, resp_data_valid_n;
+  logic                     resp_data_last_r, resp_data_last_n;
 
   // ── Round-robin arbiter ──
   logic [1:0] rr_ptr_r, rr_ptr_n;
@@ -109,7 +116,9 @@ module noc_adapter_tx
 
   assign src_valid[0] = tx_notif_valid_i;
   assign src_valid[1] = tx_fetch_req_valid_i;
-  assign src_valid[2] = (resp_state_r != RESP_IDLE) || tx_fetch_resp_valid_i;
+  assign src_valid[2] = (resp_state_r == RESP_IDLE) ? tx_fetch_resp_valid_i
+                      : (resp_state_r == RESP_DATA) ? (resp_data_valid_r || tx_fetch_resp_valid_i)
+                      : (resp_state_r == RESP_DONE);
 
   // Round-robin selection
   logic [1:0] grant_idx;
@@ -137,10 +146,13 @@ module noc_adapter_tx
   // Ready signals
   assign tx_notif_ready_o     = src_grant[0] && out_credit_or_ready_i;
   assign tx_fetch_req_ready_o = src_grant[1] && out_credit_or_ready_i;
-  assign tx_fetch_resp_ready_o = tx_fetch_resp_valid_i && (resp_state_r == RESP_IDLE)
-                                 && !src_valid[0] && !src_valid[1];
-  // Response is accepted when: resp FSM is idle, resp valid, and no higher-priority source waiting
-  // (response gets lowest priority to start, but once started it runs to completion)
+  // Response ready accepts a pull-server word only when that word is being
+  // consumed from the input.  The first word is accepted while META is sent and
+  // buffered for the following DATA packet.
+  assign tx_fetch_resp_ready_o = src_grant[2] && out_credit_or_ready_i
+      && ((resp_state_r == RESP_IDLE)
+          || ((resp_state_r == RESP_DATA) && !resp_data_valid_r)
+          || (resp_state_r == RESP_DONE));
 
   assign out_v_o = grant_valid && out_credit_or_ready_i;
   assign tx_busy_o = grant_valid;
@@ -160,29 +172,29 @@ module noc_adapter_tx
       case (resp_state_r)
         RESP_IDLE: begin
           // Latch response info and send metadata
-          packet_cast.x_cord = tx_fetch_resp_consumer_node_id_i[x_cord_width_p-1:0]; // placeholder
-          packet_cast.y_cord = tx_fetch_resp_consumer_node_id_i[y_cord_width_p-1:0]; // placeholder
+          packet_cast.x_cord = tx_fetch_resp_target_x_i;
+          packet_cast.y_cord = tx_fetch_resp_target_y_i;
           packet_cast.addr = addr_width_p'(GBP_BASE_ADDR + MBX_RESP_META);
           packet_cast.op_v2 = e_remote_sw;
-          packet_cast.payload = data_width_p'({tx_fetch_resp_is_factor_i, tx_fetch_resp_state_words_i});
+          packet_cast.payload = {tx_fetch_resp_is_factor_i, tx_fetch_resp_txn_id_i, {(data_width_p-1-TXN_ID_W-STATE_WORDS_W){1'b0}}, tx_fetch_resp_state_words_i};
         end
         RESP_META: begin
-          packet_cast.x_cord = resp_consumer_id_r[x_cord_width_p-1:0];
-          packet_cast.y_cord = resp_consumer_id_r[y_cord_width_p-1:0];
+          packet_cast.x_cord = resp_target_x_r;
+          packet_cast.y_cord = resp_target_y_r;
           packet_cast.addr = addr_width_p'(GBP_BASE_ADDR + MBX_RESP_META);
           packet_cast.op_v2 = e_remote_sw;
-          packet_cast.payload = data_width_p'({resp_is_factor_r, resp_state_words_r});
+          packet_cast.payload = {resp_is_factor_r, resp_txn_id_r, {(data_width_p-1-TXN_ID_W-STATE_WORDS_W){1'b0}}, resp_state_words_r};
         end
         RESP_DATA: begin
-          packet_cast.x_cord = resp_consumer_id_r[x_cord_width_p-1:0];
-          packet_cast.y_cord = resp_consumer_id_r[y_cord_width_p-1:0];
+          packet_cast.x_cord = resp_target_x_r;
+          packet_cast.y_cord = resp_target_y_r;
           packet_cast.addr = addr_width_p'(GBP_BASE_ADDR + MBX_RESP_DATA);
           packet_cast.op_v2 = e_remote_sw;
-          packet_cast.payload = resp_data_r;
+          packet_cast.payload = resp_data_valid_r ? resp_data_r : tx_fetch_resp_data_i;
         end
         RESP_DONE: begin
-          packet_cast.x_cord = resp_consumer_id_r[x_cord_width_p-1:0];
-          packet_cast.y_cord = resp_consumer_id_r[y_cord_width_p-1:0];
+          packet_cast.x_cord = resp_target_x_r;
+          packet_cast.y_cord = resp_target_y_r;
           packet_cast.addr = addr_width_p'(GBP_BASE_ADDR + MBX_RESP_DONE);
           packet_cast.op_v2 = e_remote_sw;
           // Payload layout: {txn_id, unused[5:0], consumer_node_id, node_id}
@@ -203,32 +215,21 @@ module noc_adapter_tx
       packet_cast.op_v2 = e_remote_sw;
       packet_cast.payload = data_width_p'({tx_notif_is_factor_i, tx_notif_source_node_id_i});
     end
-    // Fetch request: Pull Client sends 3 pulses with store_idx = 0, 1, 2
+    // Fetch request: one packet, so independent requests cannot be mixed by
+    // the receiver when several source PEs target the same destination PE.
     else if (src_grant[1]) begin
       packet_cast.x_cord = tx_fetch_req_target_x_i;
       packet_cast.y_cord = tx_fetch_req_target_y_i;
       packet_cast.op_v2 = e_remote_sw;
-      case (tx_fetch_req_store_idx_i)
-        2'd0: begin
-          // Store 0: {is_factor, consumer_node_id} → MBX_FETCH_REQ_0
-          packet_cast.addr = addr_width_p'(GBP_BASE_ADDR + MBX_FETCH_REQ_0);
-          packet_cast.payload = data_width_p'({tx_fetch_req_is_factor_i, tx_fetch_req_consumer_node_id_i});
-        end
-        2'd1: begin
-          // Store 1: {target_node_id} → MBX_FETCH_REQ_1
-          packet_cast.addr = addr_width_p'(GBP_BASE_ADDR + MBX_FETCH_REQ_1);
-          packet_cast.payload = data_width_p'(tx_fetch_req_target_node_id_i);
-        end
-        2'd2: begin
-          // Store 2: {txn_id} → MBX_FETCH_REQ_2
-          packet_cast.addr = addr_width_p'(GBP_BASE_ADDR + MBX_FETCH_REQ_2);
-          packet_cast.payload = data_width_p'(tx_fetch_req_txn_id_i);
-        end
-        default: begin
-          packet_cast.addr = addr_width_p'(GBP_BASE_ADDR + MBX_FETCH_REQ_0);
-          packet_cast.payload = '0;
-        end
-      endcase
+      packet_cast.addr = addr_width_p'(GBP_BASE_ADDR + MBX_FETCH_REQ_0);
+      // Payload layout:
+      //   [NODE_ID_W-1:0]                  consumer_node_id
+      //   [2*NODE_ID_W-1:NODE_ID_W]        target_node_id
+      //   [2*NODE_ID_W +: TXN_ID_W]        txn_id
+      //   [2*NODE_ID_W+TXN_ID_W]           is_factor
+      packet_cast.payload = {{FETCH_REQ_PAD_W{1'b0}}, tx_fetch_req_is_factor_i,
+                             tx_fetch_req_txn_id_i, tx_fetch_req_target_node_id_i,
+                             tx_fetch_req_consumer_node_id_i};
     end
   end
 
@@ -244,6 +245,10 @@ module noc_adapter_tx
     resp_is_factor_n = resp_is_factor_r;
     resp_txn_id_n = resp_txn_id_r;
     resp_data_n = resp_data_r;
+    resp_data_valid_n = resp_data_valid_r;
+    resp_data_last_n = resp_data_last_r;
+    resp_target_x_n = resp_target_x_r;
+    resp_target_y_n = resp_target_y_r;
 
     case (resp_state_r)
       RESP_IDLE: begin
@@ -252,15 +257,22 @@ module noc_adapter_tx
           resp_state_words_n = tx_fetch_resp_state_words_i;
           resp_node_id_n = tx_fetch_resp_node_id_i;
           resp_consumer_id_n = tx_fetch_resp_consumer_node_id_i;
+          resp_target_x_n = tx_fetch_resp_target_x_i;
+          resp_target_y_n = tx_fetch_resp_target_y_i;
           resp_is_factor_n = tx_fetch_resp_is_factor_i;
           resp_txn_id_n = tx_fetch_resp_txn_id_i;
           resp_data_cnt_n = '0;
           if (tx_fetch_resp_state_words_i == '0) begin
             // No data words, go directly to DONE
             resp_state_n = RESP_DONE;
+            resp_data_valid_n = 1'b0;
+            resp_data_last_n = 1'b0;
           end else begin
+            // META uses this packet slot; buffer the first data word.
             resp_state_n = RESP_DATA;
             resp_data_n = tx_fetch_resp_data_i;
+            resp_data_valid_n = tx_fetch_resp_data_valid_i;
+            resp_data_last_n = tx_fetch_resp_last_i;
           end
         end
       end
@@ -273,13 +285,21 @@ module noc_adapter_tx
 
       RESP_DATA: begin
         if (out_credit_or_ready_i && src_grant[2]) begin
+          logic cur_last;
+          cur_last = resp_data_valid_r ? resp_data_last_r : tx_fetch_resp_last_i;
           resp_data_cnt_n = resp_data_cnt_r + 1;
-          if (resp_data_cnt_r == resp_state_words_r - 1) begin
-            // Last data word sent, next is DONE
+          if (cur_last) begin
             resp_state_n = RESP_DONE;
+            resp_data_valid_n = 1'b0;
+            resp_data_last_n = 1'b0;
+          end else begin
+            resp_state_n = RESP_DATA;
+            // If this packet consumed buffered data, wait for the next input
+            // word.  If it consumed direct input, that word was accepted this
+            // cycle and no extra buffer remains.
+            resp_data_valid_n = 1'b0;
+            resp_data_last_n = 1'b0;
           end
-          // Latch next data word from input
-          resp_data_n = tx_fetch_resp_data_i;
         end
       end
 
@@ -318,9 +338,13 @@ module noc_adapter_tx
       resp_state_words_r <= '0;
       resp_node_id_r <= '0;
       resp_consumer_id_r <= '0;
+      resp_target_x_r <= '0;
+      resp_target_y_r <= '0;
       resp_is_factor_r <= 1'b0;
       resp_txn_id_r <= '0;
       resp_data_r <= '0;
+      resp_data_valid_r <= 1'b0;
+      resp_data_last_r <= 1'b0;
       rr_ptr_r <= '0;
     end else begin
       resp_state_r <= resp_state_n;
@@ -328,9 +352,13 @@ module noc_adapter_tx
       resp_state_words_r <= resp_state_words_n;
       resp_node_id_r <= resp_node_id_n;
       resp_consumer_id_r <= resp_consumer_id_n;
+      resp_target_x_r <= resp_target_x_n;
+      resp_target_y_r <= resp_target_y_n;
       resp_is_factor_r <= resp_is_factor_n;
       resp_txn_id_r <= resp_txn_id_n;
       resp_data_r <= resp_data_n;
+      resp_data_valid_r <= resp_data_valid_n;
+      resp_data_last_r <= resp_data_last_n;
       rr_ptr_r <= rr_ptr_n;
     end
   end

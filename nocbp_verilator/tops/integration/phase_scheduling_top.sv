@@ -89,6 +89,7 @@ module phase_scheduling_top (
   logic [gbp_pkg::ADJ_COUNT_W-1:0] ctrl_cmd_adj_count;
   logic [gbp_pkg::STATE_WORDS_W-1:0] ctrl_cmd_state_words;
   logic [gbp_pkg::SPM_ADDR_W-1:0] ctrl_cmd_state_base;
+  logic [gbp_pkg::MAX_ADJ_COUNT-1:0][gbp_pkg::SPM_ADDR_W-1:0] ctrl_cmd_msg_bases;
   logic [gbp_pkg::ADJ_COUNT_W-1:0] ctrl_wb_adj_count;
 
   gbp_pe_control_subsystem u_control (
@@ -104,6 +105,7 @@ module phase_scheduling_top (
     ,.cmd_adj_count_o(ctrl_cmd_adj_count)
     ,.cmd_state_words_o(ctrl_cmd_state_words)
     ,.cmd_state_base_o(ctrl_cmd_state_base)
+    ,.cmd_msg_bases_o(ctrl_cmd_msg_bases)
     ,.wb_adj_count_o(ctrl_wb_adj_count)
     ,.wb_adj_neighbor_ids_o()
     ,.wb_adj_neighbor_xs_o()
@@ -186,6 +188,7 @@ module phase_scheduling_top (
     ,.cmd_adj_count_i(ctrl_cmd_adj_count)
     ,.cmd_state_words_i(ctrl_cmd_state_words)
     ,.cmd_state_base_i(ctrl_cmd_state_base)
+    ,.cmd_msg_bases_i(ctrl_cmd_msg_bases)
     ,.ns_valid_i(ns_valid_i)
     ,.ns_ready_o(ns_ready_o)
     ,.ns_data_i(ns_data_i)

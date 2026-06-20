@@ -269,6 +269,47 @@ static void test_belief_scalar(Vgbp_compute_core_top* d) {
   consume_rsp(d);
 }
 
+
+// ============================================================
+static void test_belief_scalar_degree2(Vgbp_compute_core_top* d) {
+  std::printf("\n=== OP_BELIEF scalar degree=2 ===\n");
+  reset(d);
+  d->rsp_ready_i = 0;
+
+  issue_cmd(d, OP_BELIEF, FACTOR_SCALAR, DIM_1, DIM_1, 0,
+            0xBEE2, 0x2200, 0.0f, 0.0f, 1e-12f, 0, 2);
+
+  uint32_t prior[16] = {0};
+  prior[0] = f2u(1.0f);
+  prior[1] = f2u(2.0f);
+  prior[2] = f2u(0.0f);
+  send_operand_beat(d, OST_BELIEF_PRIOR, prior, 1, 0xBEE2, 0);
+
+  uint32_t msg[16] = {0};
+  msg[0] = f2u(10.0f);
+  msg[1] = f2u(11.0f);
+  send_operand_beat(d, OST_BELIEF_MSG, msg, 0, 0xBEE2, 0);
+  msg[0] = f2u(2.0f);
+  msg[1] = f2u(3.0f);
+  send_operand_beat(d, OST_BELIEF_MSG, msg, 1, 0xBEE2, 1);
+
+  bool ok = wait_rsp(d, 5000);
+  check(ok, "belief scalar degree2: rsp_valid_o");
+  if (!ok) return;
+
+  check(d->rsp_fail_o == 0, "belief scalar degree2: fail=0");
+  check(d->rsp_stream_error_o == 0, "belief scalar degree2: stream_error=0");
+  check(d->rsp_degree_mismatch_o == 0, "belief scalar degree2: degree_mismatch=0");
+  float eta = u2f(d->rsp_bel_eta_flat_o[0]);
+  float L   = u2f(d->rsp_bel_L_flat_o[0]);
+  float mu  = u2f(d->rsp_bel_mu_flat_o[0]);
+  std::printf("  belief scalar degree2: eta=%g L=%g mu=%g\n", eta, L, mu);
+  check(std::fabs(eta - 13.0f) < 0.05f, "belief scalar degree2: eta=13");
+  check(std::fabs(L   - 16.0f) < 0.05f, "belief scalar degree2: L=16");
+  check(std::fabs(mu  - (13.0f / 16.0f)) < 0.05f, "belief scalar degree2: mu=13/16");
+  consume_rsp(d);
+}
+
 // ============================================================
 static void test_illegal_cmd(Vgbp_compute_core_top* d) {
   std::printf("\n=== illegal command ===\n");
@@ -585,7 +626,7 @@ static void test_msg_damped(Vgbp_compute_core_top* d) {
 
 // ============================================================
 static void test_belief_degree_mismatch(Vgbp_compute_core_top* d) {
-  std::printf("\n=== OP_BELIEF degree mismatch ===\n");
+  std::printf("\n=== OP_BELIEF count-based message completion ===\n");
   reset(d);
   d->rsp_ready_i = 0;
 
@@ -598,8 +639,8 @@ static void test_belief_degree_mismatch(Vgbp_compute_core_top* d) {
   prior[2] = f2u(0.0f);
   send_operand_beat(d, OST_BELIEF_PRIOR, prior, 1, 0xD4D4, 0);
 
-  // Send two messages but neither is marked last, while degree=2.
-  // This triggers the "msg_count == degree && !msg_last" mismatch case.
+  // Send two messages. Message completion is now determined by degree, not by
+  // each read descriptor's local last bit, so this is a valid stream.
   uint32_t msg[16] = {0};
   msg[0] = f2u(10.0f);
   msg[1] = f2u(11.0f);
@@ -612,7 +653,7 @@ static void test_belief_degree_mismatch(Vgbp_compute_core_top* d) {
   check(ok, "belief mismatch: rsp_valid_o");
   if (!ok) return;
 
-  check(d->rsp_degree_mismatch_o == 1, "belief mismatch: degree_mismatch=1");
+  check(d->rsp_degree_mismatch_o == 0, "belief count-based: degree_mismatch=0");
   consume_rsp(d);
 }
 
@@ -627,6 +668,7 @@ int run_test(int argc, char** argv) {
 
   test_msg_scalar(dut);
   test_belief_scalar(dut);
+  test_belief_scalar_degree2(dut);
   test_illegal_cmd(dut);
   test_stream_error_msg(dut);
   test_pivot_fail_msg(dut);

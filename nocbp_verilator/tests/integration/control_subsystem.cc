@@ -77,14 +77,14 @@ static int test_full_pipeline(Vcontrol_subsystem_top* dut) {
     pass = 0;
   }
 
-  // Provide NodeHeader: node_id=16, dof=3, adj_count=2, adj_base=1, state_base=8, state_words=6
-  dut->spm_rd_data = pack_header(16, 3, 2, 1, 8, 6);
+  // Provide NodeHeader: node_id=16, dof=3, adj_count=2, adj_base=2, state_base=8, state_words=6
+  dut->spm_rd_data = pack_header(16, 3, 2, 2, 8, 6);
   tick(dut);
 
-  // T+3: metadata scanner should have parsed header and requested AdjEntry 0 (addr=1)
+  // T+3: metadata scanner should have parsed header and requested AdjEntry 0 (addr=2)
   tick(dut);
-  if (!dut->spm_rd_valid || dut->spm_rd_addr != 1) {
-    fprintf(stderr, "\n    FAIL T+3: expected spm_rd_addr=1, got %d (valid=%d)",
+  if (!dut->spm_rd_valid || dut->spm_rd_addr != 2) {
+    fprintf(stderr, "\n    FAIL T+3: expected spm_rd_addr=2, got %d (valid=%d)",
             dut->spm_rd_addr, dut->spm_rd_valid);
     pass = 0;
   }
@@ -93,7 +93,7 @@ static int test_full_pipeline(Vcontrol_subsystem_top* dut) {
   dut->spm_rd_data = pack_adj_entry(32, 1, 0, 1);
   tick(dut);
 
-  // T+4: scanner outputs adj 0 and requests adj 1 (addr=2)
+  // T+4: scanner outputs adj 0 and requests adj 1 (addr=4)
   if (!dut->adj_valid) {
     fprintf(stderr, "\n    FAIL T+4: adj_valid=0");
     pass = 0;
@@ -113,8 +113,8 @@ static int test_full_pipeline(Vcontrol_subsystem_top* dut) {
   }
 
   tick(dut);
-  if (!dut->spm_rd_valid || dut->spm_rd_addr != 2) {
-    fprintf(stderr, "\n    FAIL T+4b: expected spm_rd_addr=2, got %d", dut->spm_rd_addr);
+  if (!dut->spm_rd_valid || dut->spm_rd_addr != 4) {
+    fprintf(stderr, "\n    FAIL T+4b: expected spm_rd_addr=4, got %d", dut->spm_rd_addr);
     pass = 0;
   }
 
@@ -157,8 +157,12 @@ static int test_phase_switch(Vcontrol_subsystem_top* dut) {
   dut->spm_rd_data = pack_header(20, 3, 0, 0, 8, 6);
   tick(dut);  // T+2: metadata_scanner -> S_DONE
 
-  // Node 20 is now visited. With no other ready nodes, phase should toggle.
-  tick(dut);  // T+3: metadata_scanner -> S_IDLE, phase toggles
+  // Node 20 is now visited. With no other ready nodes, phase should toggle
+  // after the scanner releases the scheduler and no_schedulable_nodes reaches
+  // the phase controller.
+  for (int i = 0; i < 10 && dut->phase_factor_first; ++i) {
+    tick(dut);
+  }
   if (dut->phase_factor_first) {
     fprintf(stderr, "\n    FAIL: phase did not toggle after node visited");
     pass = 0;

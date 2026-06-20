@@ -46,14 +46,20 @@ module read_stream_engine
   // ------------------------------------------------------------------
   logic        active_r;
   logic        all_issued_r;
+  logic        drain_r;
 
-  assign desc_ready_o = ~active_r;
+  assign desc_ready_o = ~active_r && ~drain_r;
 
   always_ff @(posedge clk_i) begin
     if (!rst_n_i) begin
       active_r     <= 1'b0;
       all_issued_r <= 1'b0;
+      drain_r      <= 1'b0;
     end else begin
+      if (drain_r) begin
+        drain_r <= 1'b0;
+      end
+
       if (desc_valid_i && desc_ready_o) begin
         active_r       <= 1'b1;
         all_issued_r   <= 1'b0;
@@ -63,8 +69,9 @@ module read_stream_engine
         if (agu_last_addr && agu_addr_ready) begin
           all_issued_r <= 1'b1;
         end
-        if (all_issued_r && !beat_valid_o) begin
+        if (active_r && all_issued_r && !beat_valid_o) begin
           active_r <= 1'b0;
+          drain_r  <= 1'b1;
         end
       end
     end

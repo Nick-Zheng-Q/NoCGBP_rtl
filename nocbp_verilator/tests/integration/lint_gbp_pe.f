@@ -39,7 +39,6 @@
 ../v/gbp_pe/pull_client.sv
 ../v/gbp_pe/response_collector.sv
 ../v/gbp_pe/writeback_controller.sv
-../v/gbp_pe/neighbor_state_accumulator.sv
 
 ../v/gbp_pe/agu.sv
 ../v/gbp_pe/read_stream_engine.sv

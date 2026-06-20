@@ -276,7 +276,7 @@ static void probe_belief_pipeline(Vgbp_pe_top *dut, const char *tc_name, int d,
   uint16_t adapter_nwords =
       (uint16_t)r
           ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_wb_adapter__DOT__wb_r
-          .nwords;
+          .__PVT__nwords;
   uint8_t wse_active =
       (uint8_t)r
           ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_wse__DOT__active_r;
@@ -375,6 +375,7 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
   dut->wb_cmd_adj_count_i = 0;
   dut->wb_cmd_state_words_i = state_words & 0x1FF;
   dut->wb_cmd_neighbor_dofs_i = 0;
+  for (int i = 0; i < 5; i++) dut->wb_cmd_msg_bases_i[i] = 0;
   tick(dut);
   dut->wb_cmd_valid_i = 0;
 
@@ -457,20 +458,18 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
                 ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_acc__DOT__state_r;
         NOCBP_DBG(
             "%s c%4d wrap=%d core=%d(dim=%d) acc=%d ldlt=%d(k=%d i=%d j=%d "
-            "r=%d)\n",
+            ")\n",
             tc_name, cycle, wrap, core,
             (int)r
                 ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__cmd_r
-                .dim_i,
+                .__PVT__dim_i,
             acc_state, ldlt,
             (int)r
                 ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__k_r,
             (int)r
                 ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__i_r,
             (int)r
-                ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__j_r,
-            (int)r
-                ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__r_r);
+                ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__j_r);
         last_wrap = wrap;
         last_core = core;
         last_ldlt = ldlt;
@@ -545,7 +544,7 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
           NOCBP_DBG("[%s] DESC_HSK c%d asm_state=%d rse_active=%d "
                     "wr_ptr=%d rd_ptr=%d consumed_idx=%d "
                     "fifo_entry: op_id=0x%x kind=%d base_addr=0x%x nbeats=%d "
-                    "agu_addr=0x%x desc_base_r=0x%x\n",
+                    "agu_addr=0x%x\n",
                     tc_name, cycle, asm_state, rse_active, wr_ptr, rd_ptr,
                     consumed_idx, op_id, kind, base_addr, nbeats, agu_addr);
         }
@@ -668,7 +667,7 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
         int core_dim =
             (int)r
                 ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__cmd_r
-                .dim_i;
+                .__PVT__dim_i;
         uint8_t bsa_valid_r =
             r->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bsa__DOT__valid_r;
         NOCBP_DBG("[%s] snapshot ST_BEL_B3_ADAPT c%d core_dim=%d prev_core=%d "

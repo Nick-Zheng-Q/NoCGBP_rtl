@@ -266,7 +266,10 @@ package gbp_op_pkg;
     fp32_t             pivot_eps;
     logic              regularize_en;
 
-    cu_operand_desc_t  operand_desc [8];
+    // Descriptor 0 is commonly the node prior/static stream.  Belief update
+    // may need one additional descriptor per adjacent message, so keep one
+    // extra entry beyond MAX_ADJ_COUNT=8.
+    cu_operand_desc_t  operand_desc [9];
   } cu_cmd_t;
 
   typedef struct {

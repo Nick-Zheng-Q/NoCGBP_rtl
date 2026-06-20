@@ -40,6 +40,10 @@ module writeback_controller
     , output logic [NODE_ID_W-1:0] reset_node_id_o
     , output logic                 reset_is_factor_o
 
+    // Local affected node notification (same PE, no NoC packet)
+    , output logic                 local_affected_valid_o
+    , output logic [NODE_ID_W-1:0] local_affected_node_id_o
+
     // Done signal (to Phase Controller)
     , output logic                 wb_done_o
 );
@@ -76,6 +80,8 @@ module writeback_controller
   assign reset_is_factor_o = done_is_factor_i;
 
   assign wb_done_o = (state_r == S_DONE);
+  assign local_affected_valid_o = (state_r == S_SEND) && adj_is_local_i[adj_idx_r];
+  assign local_affected_node_id_o = adj_neighbor_ids_i[adj_idx_r];
 
   // Sequential: adj_idx_r
   always_ff @(posedge clk_i) begin

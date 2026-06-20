@@ -103,75 +103,31 @@ static int test_rx_notification(Vnoc_adapter_top* dut) {
   return pass ? 0 : 1;
 }
 
-// ── Test Case 2: Incoming FETCH_REQUEST (3-store sequence) ──
-// Store 1: addr=0x1004, data={0,0x20}, src=(3,2)
-// Store 2: addr=0x1008, data=0x10, src=(3,2)
-// Store 3: addr=0x100C, data=0x03, src=(3,2)
-// Expected after store 3: rx_fetch_req_valid=1, target=0x10, consumer=0x20,
-//                          is_factor=0, src=(3,2), txn_id=0x03
+// ── Test Case 2: Incoming FETCH_REQUEST (single store) ──
+// Store: addr=0x1004, data={is_factor=0, txn_id=3, target=0x10,
+//                           consumer=0x20}, src=(3,2)
+// Expected: rx_fetch_req_valid=1, target=0x10, consumer=0x20,
+//           is_factor=0, src=(3,2), txn_id=0x03
 static int test_rx_fetch_request(Vnoc_adapter_top* dut) {
-  printf("  Test Case 2: Incoming FETCH_REQUEST (3 stores)...");
+  printf("  Test Case 2: Incoming FETCH_REQUEST (single store)...");
   reset_dut(dut);
 
   uint8_t src_x = 3, src_y = 2;
   int pass = 0;
 
-  // Store 1: MBX_FETCH_REQ_0
+  // MBX_FETCH_REQ_0 single-packet layout:
+  // [9:0] consumer, [19:10] target, [25:20] txn_id, [26] is_factor.
   dut->noc_inject_v_i = 1;
   dut->noc_inject_addr_i = 0x1004;
-  dut->noc_inject_data_i = 0x00000020;
+  dut->noc_inject_data_i = (0x03u << 20) | (0x10u << 10) | 0x20u;
   dut->noc_inject_src_x_i = src_x;
   dut->noc_inject_src_y_i = src_y;
   for (int i = 0; i < 20; ++i) { tick(dut); if (dut->noc_inject_ready_o) break; }
   dut->noc_inject_v_i = 0;
   tick(dut); tick(dut); tick(dut);
 
-  // Store 2: MBX_FETCH_REQ_1
-  dut->noc_inject_v_i = 1;
-  dut->noc_inject_addr_i = 0x1008;
-  dut->noc_inject_data_i = 0x00000010;
-  dut->noc_inject_src_x_i = src_x;
-  dut->noc_inject_src_y_i = src_y;
-  for (int i = 0; i < 20; ++i) { tick(dut); if (dut->noc_inject_ready_o) break; }
-  dut->noc_inject_v_i = 0;
-  tick(dut); tick(dut); tick(dut);
-
-  // Store 3: MBX_FETCH_REQ_2
-  dut->noc_inject_v_i = 1;
-  dut->noc_inject_addr_i = 0x100C;
-  dut->noc_inject_data_i = 0x00000003;
-  dut->noc_inject_src_x_i = src_x;
-  dut->noc_inject_src_y_i = src_y;
-  for (int i = 0; i < 20; ++i) { tick(dut); if (dut->noc_inject_ready_o) break; }
-  dut->noc_inject_v_i = 0;
-  tick(dut); tick(dut); tick(dut);
-
-  // Store 2: MBX_FETCH_REQ_1
-  dut->noc_inject_v_i = 1;
-  dut->noc_inject_addr_i = 0x1008;
-  dut->noc_inject_data_i = 0x00000010;
-  dut->noc_inject_src_x_i = src_x;
-  dut->noc_inject_src_y_i = src_y;
-  for (int i = 0; i < 20; ++i) {
-    tick(dut);
-    if (dut->noc_inject_ready_o) break;
-  }
-  dut->noc_inject_v_i = 0;
-  tick(dut); tick(dut); tick(dut);
-
-  // Store 3: MBX_FETCH_REQ_2
-  dut->noc_inject_v_i = 1;
-  dut->noc_inject_addr_i = 0x100C;
-  dut->noc_inject_data_i = 0x00000003;
-  dut->noc_inject_src_x_i = src_x;
-  dut->noc_inject_src_y_i = src_y;
-  for (int i = 0; i < 20; ++i) { tick(dut); if (dut->noc_inject_ready_o) break; }
-  dut->noc_inject_v_i = 0;
-  tick(dut); tick(dut); tick(dut);
-
-  // Per doc: T+6 → rx_fetch_req_valid=1
   if (!dut->rx_fetch_req_valid_o) {
-    fprintf(stderr, "\n    FAIL: rx_fetch_req_valid=0 after 3 stores (expected 1)");
+    fprintf(stderr, "\n    FAIL: rx_fetch_req_valid=0 after single store (expected 1)");
   } else if (dut->rx_fetch_req_target_node_id_o != 0x10) {
     fprintf(stderr, "\n    FAIL: target_node_id=0x%x, expected 0x10",
             dut->rx_fetch_req_target_node_id_o);
@@ -311,9 +267,9 @@ static int test_tx_notif_packet_fields(Vnoc_adapter_top* dut) {
     fprintf(stderr, "\n    FAIL: addr=0x%x, expected 0x1000", dut->noc_out_addr_o);
   } else if (dut->noc_out_op_o != 2) {  // e_remote_sw
     fprintf(stderr, "\n    FAIL: op=%d, expected e_remote_sw(2)", dut->noc_out_op_o);
-  } else if (dut->noc_out_payload_o != 0x2010) {
-    // RTL packs {is_factor, source_node_id[12:0]} into lower 14 bits.
-    fprintf(stderr, "\n    FAIL: payload=0x%x, expected 0x2010",
+  } else if (dut->noc_out_payload_o != 0x410) {
+    // RTL packs {is_factor, source_node_id[9:0]} into lower 11 bits.
+    fprintf(stderr, "\n    FAIL: payload=0x%x, expected 0x410",
             dut->noc_out_payload_o);
   } else if (dut->noc_out_dst_x_o != 5 || dut->noc_out_dst_y_o != 3) {
     fprintf(stderr, "\n    FAIL: dst=(%d,%d), expected (5,3)",
@@ -330,61 +286,52 @@ static int test_tx_notif_packet_fields(Vnoc_adapter_top* dut) {
   return pass ? 0 : 1;
 }
 
-// ── Test Case 6: Outgoing FETCH_REQUEST packet fields (3 stores) ──
+// ── Test Case 6: Outgoing FETCH_REQUEST packet fields ──
 static int test_tx_fetch_req_packet_fields(Vnoc_adapter_top* dut) {
   printf("  Test Case 6: Outgoing FETCH_REQUEST packet fields...");
   reset_dut(dut);
   int pass = 1;
 
   uint8_t target_x = 4, target_y = 2;
-  uint16_t expected_addrs[3] = {0x1004, 0x1008, 0x100C};
-  uint32_t expected_payloads[3] = {
-    0x00000020,  // store 0: {is_factor=0, consumer_node_id=0x20}
-    0x00000010,  // store 1: target_node_id=0x10
-    0x00000003   // store 2: txn_id=0x03
-  };
+  uint32_t expected_payload = (0x03u << 20) | (0x10u << 10) | 0x20u;
 
-  for (int s = 0; s < 3; ++s) {
-    dut->tx_fetch_req_valid_i = 1;
-    dut->tx_fetch_req_target_node_id_i = 0x10;
-    dut->tx_fetch_req_consumer_node_id_i = 0x20;
-    dut->tx_fetch_req_is_factor_i = 0;
-    dut->tx_fetch_req_target_x_i = target_x;
-    dut->tx_fetch_req_target_y_i = target_y;
-    dut->tx_fetch_req_txn_id_i = 0x03;
-    dut->tx_fetch_req_store_idx_i = s;
+  dut->tx_fetch_req_valid_i = 1;
+  dut->tx_fetch_req_target_node_id_i = 0x10;
+  dut->tx_fetch_req_consumer_node_id_i = 0x20;
+  dut->tx_fetch_req_is_factor_i = 0;
+  dut->tx_fetch_req_target_x_i = target_x;
+  dut->tx_fetch_req_target_y_i = target_y;
+  dut->tx_fetch_req_txn_id_i = 0x03;
+  dut->tx_fetch_req_store_idx_i = 0;
 
-    int cycles = 0;
-    while (cycles < 50) {
-      tick(dut);
-      if (dut->noc_out_v_o) break;
-      cycles++;
-    }
-
-    if (!dut->noc_out_v_o) {
-      fprintf(stderr, "\n    FAIL: store %d noc_out_v never asserted", s);
-      pass = 0;
-      break;
-    } else if (dut->noc_out_addr_o != expected_addrs[s]) {
-      fprintf(stderr, "\n    FAIL: store %d addr=0x%x, expected 0x%x",
-              s, dut->noc_out_addr_o, expected_addrs[s]);
-      pass = 0;
-    } else if (dut->noc_out_op_o != 2) {
-      fprintf(stderr, "\n    FAIL: store %d op=%d, expected 2", s, dut->noc_out_op_o);
-      pass = 0;
-    } else if (dut->noc_out_payload_o != expected_payloads[s]) {
-      fprintf(stderr, "\n    FAIL: store %d payload=0x%x, expected 0x%x",
-              s, dut->noc_out_payload_o, expected_payloads[s]);
-      pass = 0;
-    } else if (dut->noc_out_dst_x_o != target_x || dut->noc_out_dst_y_o != target_y) {
-      fprintf(stderr, "\n    FAIL: store %d dst=(%d,%d), expected (%d,%d)",
-              s, dut->noc_out_dst_x_o, dut->noc_out_dst_y_o, target_x, target_y);
-      pass = 0;
-    }
-
-    dut->tx_fetch_req_valid_i = 0;
+  int cycles = 0;
+  while (cycles < 50) {
     tick(dut);
+    if (dut->noc_out_v_o) break;
+    cycles++;
   }
+
+  if (!dut->noc_out_v_o) {
+    fprintf(stderr, "\n    FAIL: noc_out_v never asserted");
+    pass = 0;
+  } else if (dut->noc_out_addr_o != 0x1004) {
+    fprintf(stderr, "\n    FAIL: addr=0x%x, expected 0x1004", dut->noc_out_addr_o);
+    pass = 0;
+  } else if (dut->noc_out_op_o != 2) {
+    fprintf(stderr, "\n    FAIL: op=%d, expected 2", dut->noc_out_op_o);
+    pass = 0;
+  } else if (dut->noc_out_payload_o != expected_payload) {
+    fprintf(stderr, "\n    FAIL: payload=0x%x, expected 0x%x",
+            dut->noc_out_payload_o, expected_payload);
+    pass = 0;
+  } else if (dut->noc_out_dst_x_o != target_x || dut->noc_out_dst_y_o != target_y) {
+    fprintf(stderr, "\n    FAIL: dst=(%d,%d), expected (%d,%d)",
+            dut->noc_out_dst_x_o, dut->noc_out_dst_y_o, target_x, target_y);
+    pass = 0;
+  }
+
+  dut->tx_fetch_req_valid_i = 0;
+  tick(dut);
 
   printf("%s\n", pass ? "PASS" : "FAIL");
   return pass ? 0 : 1;

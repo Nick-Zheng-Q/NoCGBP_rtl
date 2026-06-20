@@ -9,6 +9,7 @@ module gbp_pe_fetch_subsystem
     parameter int X_CORD_W      = gbp_pkg::X_CORD_W,
     parameter int Y_CORD_W      = gbp_pkg::Y_CORD_W,
     parameter int ADJ_COUNT_W   = gbp_pkg::ADJ_COUNT_W,
+    parameter int DOF_W         = gbp_pkg::DOF_W,
     parameter int STATE_WORDS_W = gbp_pkg::STATE_WORDS_W,
     parameter int TXN_ID_W      = gbp_pkg::TXN_ID_W,
     parameter int SCOREBOARD_DEPTH = gbp_pkg::SCOREBOARD_DEPTH,
@@ -37,7 +38,15 @@ module gbp_pe_fetch_subsystem
     input  logic                 adj_is_local_i,
     input  logic                 adj_last_i,
     input  logic [ADJ_COUNT_W-1:0] adj_edge_idx_i,
+    input  logic [ADJ_COUNT_W-1:0] adj_msg_slot_i,
+    input  logic [DOF_W-1:0]       adj_neighbor_dof_i,
     input  logic [NODE_ID_W-1:0] adj_current_node_id_i,
+    input  logic                 adj_current_is_factor_i,
+
+    output logic                 remote_base_valid_o,
+    output logic [NODE_ID_W-1:0] remote_base_consumer_node_id_o,
+    output logic [ADJ_COUNT_W-1:0] remote_base_edge_idx_o,
+    output logic [SPM_ADDR_W-1:0] remote_base_addr_o,
 
     // Node readiness to control subsystem
     output logic [NUM_NODES-1:0] node_ready_o,
@@ -46,6 +55,7 @@ module gbp_pe_fetch_subsystem
     input  logic                 reset_valid_i,
     input  logic [NODE_ID_W-1:0] reset_node_id_i,
     input  logic                 reset_is_factor_i,
+    input  logic                 clear_staging_i,
 
     // NoC fetch request TX (to noc_adapter)
     output logic                 tx_fetch_req_valid_o,
@@ -56,6 +66,7 @@ module gbp_pe_fetch_subsystem
     output logic [X_CORD_W-1:0]  tx_fetch_req_target_x_o,
     output logic [Y_CORD_W-1:0]  tx_fetch_req_target_y_o,
     output logic [TXN_ID_W-1:0]  tx_fetch_req_txn_id_o,
+    output logic [1:0]           tx_fetch_req_store_idx_o,
 
     // NoC fetch response RX (from noc_adapter)
     input  logic                     rx_fetch_resp_valid_i,
@@ -110,6 +121,8 @@ module gbp_pe_fetch_subsystem
 
   logic                 sp_staging_reserve_valid;
   logic [STATE_WORDS_W-1:0] sp_staging_reserve_words;
+  logic [TXN_ID_W-1:0] sp_staging_reserve_txn_id;
+  logic [SPM_ADDR_W-1:0] sp_staging_reserve_base;
   logic                 sp_staging_reserve_ready;
   logic                 sp_staging_batch_closed;
 
@@ -138,6 +151,8 @@ module gbp_pe_fetch_subsystem
     ,.complete_consumer_node_id_i(sp_complete_consumer_node_id)
     ,.staging_reserve_valid_o(sp_staging_reserve_valid)
     ,.staging_reserve_words_o(sp_staging_reserve_words)
+    ,.staging_reserve_txn_id_o(sp_staging_reserve_txn_id)
+    ,.staging_reserve_base_o(sp_staging_reserve_base)
     ,.staging_reserve_ready_i(sp_staging_reserve_ready)
     ,.staging_batch_closed_i(sp_staging_batch_closed)
     ,.adj_valid_i(adj_valid_i)
@@ -148,10 +163,18 @@ module gbp_pe_fetch_subsystem
     ,.adj_is_local_i(adj_is_local_i)
     ,.adj_last_i(adj_last_i)
     ,.adj_edge_idx_i(adj_edge_idx_i)
+    ,.adj_msg_slot_i(adj_msg_slot_i)
+    ,.adj_neighbor_dof_i(adj_neighbor_dof_i)
     ,.adj_current_node_id_i(adj_current_node_id_i)
+    ,.adj_current_is_factor_i(adj_current_is_factor_i)
+    ,.remote_base_valid_o(remote_base_valid_o)
+    ,.remote_base_consumer_node_id_o(remote_base_consumer_node_id_o)
+    ,.remote_base_edge_idx_o(remote_base_edge_idx_o)
+    ,.remote_base_addr_o(remote_base_addr_o)
     ,.reset_valid_i(reset_valid_i)
     ,.reset_node_id_i(reset_node_id_i)
     ,.reset_is_factor_i(reset_is_factor_i)
+    ,.clear_staging_i(clear_staging_i)
     ,.node_ready_o(node_ready_o)
     ,.scoreboard_occupancy_o()
     ,.scoreboard_full_o()
@@ -186,6 +209,8 @@ module gbp_pe_fetch_subsystem
     ,.tx_fetch_req_store_idx_o(pc_tx_store_idx)
   );
 
+  assign tx_fetch_req_store_idx_o = pc_tx_store_idx;
+
   // ========================================================================
   // Response Collector
   // ========================================================================
@@ -214,6 +239,8 @@ module gbp_pe_fetch_subsystem
     ,.remote_last_o(remote_last_o)
     ,.staging_reserve_valid_i(sp_staging_reserve_valid)
     ,.staging_reserve_words_i(sp_staging_reserve_words)
+    ,.staging_reserve_txn_id_i(sp_staging_reserve_txn_id)
+    ,.staging_reserve_base_i(sp_staging_reserve_base)
     ,.staging_reserve_ready_o(sp_staging_reserve_ready)
     ,.staging_batch_closed_o(sp_staging_batch_closed)
     ,.staging_batch_done_i(batch_done_i)

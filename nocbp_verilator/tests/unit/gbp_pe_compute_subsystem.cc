@@ -35,11 +35,28 @@ static void tick(Vgbp_pe_compute_subsystem_top* d) {
   d->clk = 1; d->eval();
 }
 
+static void clear_msg_bases(Vgbp_pe_compute_subsystem_top* d) {
+  for (int i = 0; i < 5; i++) d->cmd_msg_bases_i[i] = 0;
+}
+
+static void set_msg_base(Vgbp_pe_compute_subsystem_top* d, int slot, uint32_t addr) {
+  const int SPM_ADDR_W = 18;
+  int bit = slot * SPM_ADDR_W;
+  int word = bit / 32;
+  int shift = bit % 32;
+  uint32_t mask = (uint32_t(1) << SPM_ADDR_W) - 1;
+  d->cmd_msg_bases_i[word] |= (addr & mask) << shift;
+  if (shift + SPM_ADDR_W > 32) {
+    d->cmd_msg_bases_i[word + 1] |= (addr & mask) >> (32 - shift);
+  }
+}
+
 static void reset_dut(Vgbp_pe_compute_subsystem_top* d) {
   d->rst_n = 0;
   d->cmd_valid_i = 0;
   d->spm_rd0_ready_i = 1;
   d->spm_backdoor_wr_valid_i = 0;
+  clear_msg_bases(d);
   for (int i = 0; i < 5; i++) tick(d);
   d->rst_n = 1;
   for (int i = 0; i < 3; i++) tick(d);
@@ -86,12 +103,12 @@ static void write_belief_prior(Vgbp_pe_compute_subsystem_top* d,
   for (int i = 0; i < dim; i++) spm_write_word(d, addr++, f2u(mu_old[i]));
 }
 
-static void issue_command(Vgbp_pe_compute_subsystem_top* d,
-                          uint32_t node_id, int dof, int adj_count,
-                          uint32_t state_words, uint32_t state_base) {
+static void issue_command_ex(Vgbp_pe_compute_subsystem_top* d,
+                             uint32_t node_id, int is_factor, int dof, int adj_count,
+                             uint32_t state_words, uint32_t state_base) {
   d->cmd_valid_i        = 1;
   d->cmd_node_id_i      = node_id;
-  d->cmd_is_factor_i    = 0;
+  d->cmd_is_factor_i    = is_factor;
   d->cmd_dof_i          = dof;
   d->cmd_adj_count_i    = adj_count;
   d->cmd_state_words_i  = state_words;
@@ -100,6 +117,12 @@ static void issue_command(Vgbp_pe_compute_subsystem_top* d,
   while (!d->cmd_ready_o) tick(d);
   tick(d);
   d->cmd_valid_i = 0;
+}
+
+static void issue_command(Vgbp_pe_compute_subsystem_top* d,
+                          uint32_t node_id, int dof, int adj_count,
+                          uint32_t state_words, uint32_t state_base) {
+  issue_command_ex(d, node_id, 0, dof, adj_count, state_words, state_base);
 }
 
 static bool wait_done(Vgbp_pe_compute_subsystem_top* d, int max_cycles) {
@@ -257,12 +280,14 @@ static int test_belief_degree1_dim1(Vgbp_pe_compute_subsystem_top* d) {
   float mu_old[1]  = {0.0f};
   write_belief_prior(d, base, dim, eta, L, mu_old);
 
-  // Write message data at base + E(1) = base + 2
-  int E_d = dim + dim * (dim + 1) / 2;  // E(1) = 2
-  spm_write_word(d, base + E_d + 0, f2u(10.0f));  // message eta
-  spm_write_word(d, base + E_d + 1, f2u(5.0f));   // message L
+  // Write message data at a separate factor-owned message slot.
+  uint32_t msg_base = 0x1b0;
+  spm_write_word(d, msg_base + 0, f2u(10.0f));  // message eta
+  spm_write_word(d, msg_base + 1, f2u(5.0f));   // message L
+  clear_msg_bases(d);
+  set_msg_base(d, 0, msg_base);
 
-  // adj_count=1 => degree-1 belief, requires OST_BELIEF_MSG stream
+  // adj_count=1 => degree-1 belief, reads one explicit message base.
   issue_command(d, node_id, dim, 1, 3, base);
 
   bool ok = wait_done(d, 5000);
@@ -278,6 +303,185 @@ static int test_belief_degree1_dim1(Vgbp_pe_compute_subsystem_top* d) {
   float mu_out = u2f(spm_read_word(d, base + 2));
   std::printf("  belief_deg1: mu=%f (expected 1.5)\n", mu_out);
   check(float_eq(mu_out, 1.5f, 0.05f), "belief_deg1: mu = (eta_prior+eta_msg) / (L_prior+L_msg)");
+  return 0;
+}
+
+
+// ============================================================
+static int test_two_sequential_belief_dim1(Vgbp_pe_compute_subsystem_top* d) {
+  std::printf("\n=== Compute Subsystem: two sequential belief dim=1 commands ===\n");
+  reset_dut(d);
+
+  int dim = 1;
+  uint32_t node_a = 0x40;
+  uint32_t base_a = 0x400;
+  float eta_a[1] = {2.0f};
+  float L_a[1] = {3.0f};
+  float mu_old_a[1] = {0.0f};
+  write_belief_prior(d, base_a, dim, eta_a, L_a, mu_old_a);
+
+  uint32_t node_b = 0x50;
+  uint32_t base_b = 0x500;
+  float eta_b[1] = {8.0f};
+  float L_b[1] = {4.0f};
+  float mu_old_b[1] = {0.0f};
+  write_belief_prior(d, base_b, dim, eta_b, L_b, mu_old_b);
+
+  issue_command(d, node_a, dim, 0, 3, base_a);
+  bool ok_a = wait_done(d, 5000);
+  check(ok_a, "seq_belief: first done_valid_o asserted");
+  if (ok_a) {
+    check(d->done_node_id_o == node_a, "seq_belief: first done_node_id");
+    check(d->done_is_factor_o == 0, "seq_belief: first done_is_factor=0");
+  }
+  for (int i = 0; i < 200; i++) tick(d);
+  float mu_a = u2f(spm_read_word(d, base_a + 2));
+  check(float_eq(mu_a, 2.0f / 3.0f), "seq_belief: first mu = eta / L");
+
+  issue_command(d, node_b, dim, 0, 3, base_b);
+  bool ok_b = wait_done(d, 5000);
+  check(ok_b, "seq_belief: second done_valid_o asserted");
+  if (ok_b) {
+    check(d->done_node_id_o == node_b, "seq_belief: second done_node_id");
+    check(d->done_is_factor_o == 0, "seq_belief: second done_is_factor=0");
+  }
+  for (int i = 0; i < 200; i++) tick(d);
+  float mu_b = u2f(spm_read_word(d, base_b + 2));
+  check(float_eq(mu_b, 2.0f), "seq_belief: second mu = eta / L");
+
+  return error_count > 0 ? 1 : 0;
+}
+
+static void write_scalar_factor_input(Vgbp_pe_compute_subsystem_top* d,
+                                      uint32_t base,
+                                      float lambda, float eta) {
+  for (int i = 0; i < 24; i++) spm_write_word(d, base + i, 0);
+  spm_write_word(d, base + 0, f2u(lambda));
+  spm_write_word(d, base + 1, f2u(eta));
+  spm_write_word(d, base + 2, f2u(1.0f));
+  spm_write_word(d, base + 3, f2u(1.0f));
+  spm_write_word(d, base + 4, f2u(1.0f));
+  spm_write_word(d, base + 5, f2u(1.0f));
+  spm_write_word(d, base + 6, f2u(0.0f));
+  spm_write_word(d, base + 7, f2u(0.0f));
+}
+
+// ============================================================
+static int test_two_sequential_factor_dim1(Vgbp_pe_compute_subsystem_top* d) {
+  std::printf("\n=== Compute Subsystem: two sequential factor dim=1 commands ===\n");
+  reset_dut(d);
+
+  uint32_t node_a = 0x60;
+  uint32_t base_a = 0x600;
+  uint32_t node_b = 0x70;
+  uint32_t base_b = 0x700;
+  write_scalar_factor_input(d, base_a, 3.0f, 2.0f);
+  write_scalar_factor_input(d, base_b, 4.0f, 8.0f);
+
+  issue_command_ex(d, node_a, 1, 1, 1, 8, base_a);
+  bool ok_a = wait_done(d, 10000);
+  check(ok_a, "seq_factor: first done_valid_o asserted");
+  if (ok_a) {
+    check(d->done_node_id_o == node_a, "seq_factor: first done_node_id");
+    check(d->done_is_factor_o == 1, "seq_factor: first done_is_factor=1");
+  }
+  for (int i = 0; i < 200; i++) tick(d);
+
+  issue_command_ex(d, node_b, 1, 1, 1, 8, base_b);
+  bool ok_b = wait_done(d, 10000);
+  check(ok_b, "seq_factor: second done_valid_o asserted");
+  if (ok_b) {
+    check(d->done_node_id_o == node_b, "seq_factor: second done_node_id");
+    check(d->done_is_factor_o == 1, "seq_factor: second done_is_factor=1");
+  }
+  for (int i = 0; i < 200; i++) tick(d);
+
+  return error_count > 0 ? 1 : 0;
+}
+
+
+// ============================================================
+static int test_two_sequential_belief_degree1_dim1(Vgbp_pe_compute_subsystem_top* d) {
+  std::printf("\n=== Compute Subsystem: two sequential belief degree-1 dim=1 commands ===\n");
+  reset_dut(d);
+
+  int dim = 1;
+  uint32_t node_a = 0x81;
+  uint32_t base_a = 0x800;
+  float eta_a[1] = {0.25f};
+  float L_a[1] = {1.0f};
+  float mu_old_a[1] = {0.0f};
+  write_belief_prior(d, base_a, dim, eta_a, L_a, mu_old_a);
+  uint32_t msg_a = 0x900;
+  spm_write_word(d, msg_a + 0, f2u(-1.0f));
+  spm_write_word(d, msg_a + 1, f2u(-0.5f));
+
+  uint32_t node_b = 0x82;
+  uint32_t base_b = 0x880;
+  float eta_b[1] = {1.25f};
+  float L_b[1] = {1.4f};
+  float mu_old_b[1] = {0.0f};
+  write_belief_prior(d, base_b, dim, eta_b, L_b, mu_old_b);
+  uint32_t msg_b = 0x940;
+  spm_write_word(d, msg_b + 0, f2u(-1.0f));
+  spm_write_word(d, msg_b + 1, f2u(-0.5f));
+
+  clear_msg_bases(d);
+  set_msg_base(d, 0, msg_a);
+  issue_command(d, node_a, dim, 1, 3, base_a);
+  bool ok_a = wait_done(d, 5000);
+  check(ok_a, "seq_belief_deg1: first done_valid_o asserted");
+  if (ok_a) check(d->done_node_id_o == node_a, "seq_belief_deg1: first done_node_id");
+  for (int i = 0; i < 200; i++) tick(d);
+
+  clear_msg_bases(d);
+  set_msg_base(d, 0, msg_b);
+  issue_command(d, node_b, dim, 1, 3, base_b);
+  bool ok_b = wait_done(d, 5000);
+  check(ok_b, "seq_belief_deg1: second done_valid_o asserted");
+  if (ok_b) check(d->done_node_id_o == node_b, "seq_belief_deg1: second done_node_id");
+  for (int i = 0; i < 200; i++) tick(d);
+
+  return error_count > 0 ? 1 : 0;
+}
+
+
+// ============================================================
+static int test_belief_degree2_dim1(Vgbp_pe_compute_subsystem_top* d) {
+  std::printf("\n=== Compute Subsystem: belief degree-2 dim=1 ===\n");
+  reset_dut(d);
+  int dim = 1;
+  uint32_t node_id = 0x14;
+  uint32_t base    = 0x140;
+  float eta[1]     = {1.0f};
+  float L[1]       = {2.0f};
+  float mu_old[1]  = {0.0f};
+  write_belief_prior(d, base, dim, eta, L, mu_old);
+
+  uint32_t msg0 = 0x1c0;
+  uint32_t msg1 = 0x1d0;
+  spm_write_word(d, msg0 + 0, f2u(0.5f));
+  spm_write_word(d, msg0 + 1, f2u(1.0f));
+  spm_write_word(d, msg1 + 0, f2u(2.0f));
+  spm_write_word(d, msg1 + 1, f2u(3.0f));
+  clear_msg_bases(d);
+  set_msg_base(d, 0, msg0);
+  set_msg_base(d, 1, msg1);
+
+  issue_command(d, node_id, dim, 2, 3, base);
+
+  bool ok = wait_done(d, 5000);
+  check(ok, "belief_deg2: done_valid_o asserted");
+  if (!ok) return 1;
+  for (int i = 0; i < 200; i++) tick(d);
+
+  float eta_out = u2f(spm_read_word(d, base + 0));
+  float lam_out = u2f(spm_read_word(d, base + 1));
+  float mu_out = u2f(spm_read_word(d, base + 2));
+  std::printf("  belief_deg2: eta=%f lambda=%f mu=%f (expected 3.5, 6.0, 0.5833)\n", eta_out, lam_out, mu_out);
+  check(float_eq(eta_out, 3.5f, 0.05f), "belief_deg2: eta sum");
+  check(float_eq(lam_out, 6.0f, 0.05f), "belief_deg2: lambda sum");
+  check(float_eq(mu_out, 3.5f/6.0f, 0.05f), "belief_deg2: mu sum");
   return 0;
 }
 
@@ -311,6 +515,22 @@ int run_test(int argc, char** argv) {
 
   start_err = error_count;
   test_belief_degree1_dim1(dut);
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_belief_degree2_dim1(dut);
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_two_sequential_belief_dim1(dut);
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_two_sequential_belief_degree1_dim1(dut);
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_two_sequential_factor_dim1(dut);
   failures += (error_count > start_err);
 
   std::printf("\n========================================\n");

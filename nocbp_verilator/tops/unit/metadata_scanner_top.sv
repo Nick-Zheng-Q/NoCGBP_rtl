@@ -74,7 +74,7 @@ module metadata_scanner_top (
         spm_rd_data[15:10]  = 6'd1;      // neighbor_x
         spm_rd_data[20:16]  = 5'd0;      // neighbor_y (local: matches my_x=1,my_y=0)
       end
-      8'h13: begin
+      8'h14: begin
         spm_rd_data[9:0]    = 10'h030;  // neighbor_id
         spm_rd_data[15:10]  = 6'd2;      // neighbor_x
         spm_rd_data[20:16]  = 5'd1;      // neighbor_y (remote)
@@ -85,13 +85,13 @@ module metadata_scanner_top (
         spm_rd_data[9:0]    = 10'h020;  // node_id
         spm_rd_data[13:10]  = 4'd4;      // dof
         spm_rd_data[17:14]  = 4'd8;      // adj_count = MAX_ADJ_COUNT
-        spm_rd_data[35:18]  = 18'h22;    // adj_base (header at 0x20,0x21; adj at 0x22+)
+        spm_rd_data[35:18]  = 18'h50;    // adj_base (64-bit entries at 0x50,0x52,...)
         spm_rd_data[53:36]  = 18'h200;   // state_base
         spm_rd_data[59:54]  = 6'd8;      // state_words
       end
-      8'h22, 8'h23, 8'h24, 8'h25,
-      8'h26, 8'h27, 8'h28, 8'h29: begin
-        spm_rd_data[9:0]    = 10'h020 + (spm_rd_addr[3:0] - 4'd2);
+      8'h50, 8'h52, 8'h54, 8'h56,
+      8'h58, 8'h5a, 8'h5c, 8'h5e: begin
+        spm_rd_data[9:0]    = 10'h020 + ((spm_rd_addr[3:0] - 4'd0) >> 1);
         spm_rd_data[15:10]  = 6'd1;      // neighbor_x = my_x
         spm_rd_data[20:16]  = 5'd0;      // neighbor_y = my_y
       end
@@ -101,13 +101,13 @@ module metadata_scanner_top (
         spm_rd_data[9:0]    = 10'h030;  // node_id
         spm_rd_data[13:10]  = 4'd4;      // dof
         spm_rd_data[17:14]  = 4'd8;      // adj_count = MAX_ADJ_COUNT
-        spm_rd_data[35:18]  = 18'h32;    // adj_base (header at 0x30,0x31; adj at 0x32+)
+        spm_rd_data[35:18]  = 18'h70;    // adj_base (64-bit entries at 0x70,0x72,...)
         spm_rd_data[53:36]  = 18'h300;   // state_base
         spm_rd_data[59:54]  = 6'd8;      // state_words
       end
-      8'h32, 8'h33, 8'h34, 8'h35,
-      8'h36, 8'h37, 8'h38, 8'h39: begin
-        spm_rd_data[9:0]    = 10'h030 + (spm_rd_addr[3:0] - 4'd2);
+      8'h70, 8'h72, 8'h74, 8'h76,
+      8'h78, 8'h7a, 8'h7c, 8'h7e: begin
+        spm_rd_data[9:0]    = 10'h030 + ((spm_rd_addr[3:0] - 4'd0) >> 1);
         spm_rd_data[15:10]  = 6'd2;      // neighbor_x != my_x
         spm_rd_data[20:16]  = 5'd1;      // neighbor_y != my_y
       end
@@ -126,7 +126,7 @@ module metadata_scanner_top (
         spm_rd_data[15:10]  = 6'd3;      // neighbor_x
         spm_rd_data[20:16]  = 5'd2;      // neighbor_y
       end
-      8'h43: begin
+      8'h44: begin
         spm_rd_data[9:0]    = 10'h060;  // neighbor_id
         spm_rd_data[15:10]  = 6'd4;      // neighbor_x
         spm_rd_data[20:16]  = 5'd3;      // neighbor_y

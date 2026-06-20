@@ -524,8 +524,8 @@ module gbp_compute_core
   assign cav_start_valid = cav_start;
 
   // Packed accumulator / belief unpacker hookup
-  assign acc_start_valid = bop_prior_valid;
-  assign bop_prior_ready = acc_start_ready;
+  assign acc_start_valid = (state_r == ST_BEL_B1_PRIOR) && bop_prior_valid;
+  assign bop_prior_ready = (state_r == ST_BEL_B1_PRIOR) && acc_start_ready;
   assign acc_msg_valid   = bop_msg_valid;
   assign bop_msg_ready   = acc_msg_ready;
 
@@ -598,7 +598,6 @@ module gbp_compute_core
       p_i_r <= '0; p_o_r <= '0;
       nrhs_r <= '0;
       legal_r <= 1'b0;
-
       rsp_fail_r <= 1'b0;
       rsp_regularized_r <= 1'b0;
       rsp_nan_guard_r <= 1'b0;

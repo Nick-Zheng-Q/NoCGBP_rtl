@@ -31,10 +31,10 @@ module compute_unit_wrapper
     input  logic [31:0]  cmd_diag_lambda_i,
     input  logic [31:0]  cmd_pivot_eps_i,
     input  logic         cmd_regularize_en_i,
-    input  logic [7:0]        cmd_operand_desc_valid_i,
-    input  logic [8*4-1:0]    cmd_operand_desc_kind_i,
-    input  logic [8*32-1:0]   cmd_operand_desc_base_addr_i,
-    input  logic [8*16-1:0]   cmd_operand_desc_nbeats_i,
+    input  logic [8:0]        cmd_operand_desc_valid_i,
+    input  logic [9*4-1:0]    cmd_operand_desc_kind_i,
+    input  logic [9*32-1:0]   cmd_operand_desc_base_addr_i,
+    input  logic [9*16-1:0]   cmd_operand_desc_nbeats_i,
 
     // Read request to read stream engine (flattened)
     output logic         rd_req_valid_o,
@@ -104,7 +104,7 @@ module compute_unit_wrapper
     cmd_i.diag_lambda   = cmd_diag_lambda_i;
     cmd_i.pivot_eps     = cmd_pivot_eps_i;
     cmd_i.regularize_en = cmd_regularize_en_i;
-    for (int i = 0; i < 8; i++) begin
+    for (int i = 0; i < 9; i++) begin
       cmd_i.operand_desc[i].valid     = cmd_operand_desc_valid_i[i];
       cmd_i.operand_desc[i].kind      = operand_stream_kind_e'(cmd_operand_desc_kind_i[i*4 +: 4]);
       cmd_i.operand_desc[i].base_addr = cmd_operand_desc_base_addr_i[i*32 +: 32];
@@ -341,7 +341,7 @@ module compute_unit_wrapper
       cmd_r.diag_lambda   <= '0;
       cmd_r.pivot_eps     <= '0;
       cmd_r.regularize_en <= 1'b0;
-      for (int i = 0; i < 8; i++) begin
+      for (int i = 0; i < 9; i++) begin
         cmd_r.operand_desc[i].valid     <= 1'b0;
         cmd_r.operand_desc[i].kind      <= OST_MSG_STATIC;
         cmd_r.operand_desc[i].base_addr <= '0;
@@ -365,7 +365,7 @@ module compute_unit_wrapper
             // Handshake complete: clear request and advance descriptor index.
             rd_req_valid_r <= 1'b0;
             desc_idx_r     <= desc_idx_r + 4'd1;
-          end else if (!rd_req_valid_r && (desc_idx_r < 8)) begin
+          end else if (!rd_req_valid_r && (desc_idx_r < 9)) begin
             if (cmd_r.operand_desc[desc_idx_r].valid) begin
               // Load the next descriptor into the registered request.
               rd_req_valid_r              <= 1'b1;
@@ -378,7 +378,7 @@ module compute_unit_wrapper
               // Invalid descriptor slot, skip it.
               desc_idx_r <= desc_idx_r + 4'd1;
             end
-          end else if (desc_idx_r >= 8) begin
+          end else if (desc_idx_r >= 9) begin
             state_r <= W_STREAM_OPERANDS;
           end
         end

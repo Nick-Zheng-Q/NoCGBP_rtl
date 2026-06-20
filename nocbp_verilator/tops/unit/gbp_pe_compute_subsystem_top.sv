@@ -15,6 +15,7 @@ module gbp_pe_compute_subsystem_top (
     , input logic [gbp_pkg::STATE_WORDS_W-1:0] cmd_state_words_i
     , input logic [gbp_pkg::SPM_ADDR_W-1:0]  cmd_state_base_i
     , input logic [gbp_pkg::MAX_ADJ_COUNT-1:0][gbp_pkg::DOF_W-1:0] cmd_neighbor_dofs_i
+    , input logic [gbp_pkg::MAX_ADJ_COUNT-1:0][gbp_pkg::SPM_ADDR_W-1:0] cmd_msg_bases_i
     , output logic       cmd_ready_o
 
     // SPM read backpressure
@@ -90,6 +91,7 @@ module gbp_pe_compute_subsystem_top (
     ,.cmd_state_words_i(cmd_state_words_i)
     ,.cmd_state_base_i(cmd_state_base_i)
     ,.cmd_neighbor_dofs_i(cmd_neighbor_dofs_i)
+    ,.cmd_msg_bases_i(cmd_msg_bases_i)
     ,.ns_valid_i(1'b0)
     ,.ns_ready_o()
     ,.ns_data_i('0)

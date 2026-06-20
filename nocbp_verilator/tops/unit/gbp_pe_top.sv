@@ -15,6 +15,7 @@ module gbp_pe_top (
   , input  logic [3:0] wb_cmd_dof_i
   , input  logic [3:0] wb_cmd_adj_count_i
   , input  logic [7:0][2:0] wb_cmd_neighbor_dofs_i
+  , input  logic [7:0][17:0] wb_cmd_msg_bases_i
   , input  logic [5:0] wb_cmd_state_words_i
   , input  logic [7:0] wb_cmd_adj_is_local_i
   , input  logic wb_force_done_valid_i
@@ -112,6 +113,7 @@ module gbp_pe_top (
     ,.wb_cmd_dof_i(wb_cmd_dof_i)
     ,.wb_cmd_adj_count_i(wb_cmd_adj_count_i)
     ,.wb_cmd_neighbor_dofs_i(wb_cmd_neighbor_dofs_i)
+    ,.wb_cmd_msg_bases_i(wb_cmd_msg_bases_i)
     ,.wb_cmd_state_words_i(wb_cmd_state_words_i)
     ,.wb_cmd_adj_is_local_i(wb_cmd_adj_is_local_i)
     ,.wb_cmd_adj_neighbor_xs_i('0)

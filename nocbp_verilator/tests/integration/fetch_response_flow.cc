@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 
 #include "verilated.h"
 #include "Vfetch_response_flow_top.h"
@@ -10,6 +11,10 @@
 static void tick(Vfetch_response_flow_top* dut) {
   dut->clk = 0; dut->eval();
   dut->clk = 1; dut->eval();
+}
+
+static void eval_fall(Vfetch_response_flow_top* dut) {
+  dut->clk = 0; dut->eval();
 }
 
 static void reset_dut(Vfetch_response_flow_top* dut) {
@@ -111,22 +116,42 @@ static bool test_fetch_response_flow(Vfetch_response_flow_top* dut) {
   int remote_words = 0;
   uint32_t remote_data0 = 0, remote_data1 = 0;
   bool complete_seen = false;
+  bool dbg = std::getenv("NOCBP_FETCH_RESP_DEBUG") != nullptr;
 
+  uint32_t last_rd_addr = 0;
+  bool last_rd_valid = false;
   while (cycles < max_cycles) {
-    // Fake SPM: return data based on read address
-    uint32_t rd_addr = (uint32_t)dut->pe_a_spm_rd_addr;
-    if (rd_addr == NODE_N) {
+    // Fake one-cycle SPM: return data for the address whose request was
+    // observed in the previous cycle.
+    uint32_t rd_addr = last_rd_addr;
+    if (last_rd_valid && rd_addr == (NODE_N * 2)) {
       dut->pe_a_spm_data = make_header(STATE_BASE, STATE_WORDS);
-    } else if (rd_addr == STATE_BASE) {
-      dut->pe_a_spm_data = WORD0;
-    } else if (rd_addr == STATE_BASE + 1) {
-      dut->pe_a_spm_data = WORD1;
+    } else if (last_rd_valid && (rd_addr == STATE_BASE || rd_addr == STATE_BASE + 1)) {
+      dut->pe_a_spm_data = ((uint64_t)WORD1 << 32) | WORD0;
     } else {
       dut->pe_a_spm_data = 0;
     }
 
+    eval_fall(dut);
+    bool next_rd_valid = dut->pe_a_spm_rd_valid;
+    uint32_t next_rd_addr = (uint32_t)dut->pe_a_spm_rd_addr;
     tick(dut);
     cycles++;
+    last_rd_valid = next_rd_valid;
+    last_rd_addr = next_rd_addr;
+
+    if (dbg && (dut->dbg_pe_a_ps_tx_valid || dut->dbg_pe_a_noc_tx_busy
+        || dut->dbg_pe_b_noc_rx_valid || dut->pe_b_remote_valid
+        || dut->pe_b_complete_valid)) {
+      printf("\n    DBG c=%d rd=0x%x ps_v=%d ps_dv=%d ps_last=%d ps_data=%08x a_busy=%d "
+             "b_rx=%d b_dv=%d b_done=%d b_data=%08x remote=%d complete=%d",
+             cycles, last_rd_addr, dut->dbg_pe_a_ps_tx_valid,
+             dut->dbg_pe_a_ps_tx_data_valid, dut->dbg_pe_a_ps_tx_last,
+             dut->dbg_pe_a_ps_tx_data, dut->dbg_pe_a_noc_tx_busy,
+             dut->dbg_pe_b_noc_rx_valid, dut->dbg_pe_b_noc_rx_data_valid,
+             dut->dbg_pe_b_noc_rx_done_valid, dut->dbg_pe_b_noc_rx_data,
+             dut->pe_b_remote_valid, dut->pe_b_complete_valid);
+    }
 
     // Capture remote data from PE_B response_collector
     if (dut->pe_b_remote_valid) {
@@ -244,18 +269,25 @@ static bool test_single_word_response(Vfetch_response_flow_top* dut) {
   bool last_seen = false;
   int max_cycles = 200;
 
+  uint32_t last_rd_addr = 0;
+  bool last_rd_valid = false;
   while (cycles < max_cycles) {
-    uint32_t rd_addr = (uint32_t)dut->pe_a_spm_rd_addr;
-    if (rd_addr == NODE_N) {
+    uint32_t rd_addr = last_rd_addr;
+    if (last_rd_valid && rd_addr == (NODE_N * 2)) {
       dut->pe_a_spm_data = make_header(STATE_BASE, STATE_WORDS);
-    } else if (rd_addr == STATE_BASE) {
+    } else if (last_rd_valid && rd_addr == STATE_BASE) {
       dut->pe_a_spm_data = WORD0;
     } else {
       dut->pe_a_spm_data = 0;
     }
 
+    eval_fall(dut);
+    bool next_rd_valid = dut->pe_a_spm_rd_valid;
+    uint32_t next_rd_addr = (uint32_t)dut->pe_a_spm_rd_addr;
     tick(dut);
     cycles++;
+    last_rd_valid = next_rd_valid;
+    last_rd_addr = next_rd_addr;
 
     if (dut->pe_b_remote_valid) {
       remote_data0 = dut->pe_b_remote_data;
@@ -344,16 +376,23 @@ static bool test_zero_word_response(Vfetch_response_flow_top* dut) {
   bool complete_seen = false;
   int max_cycles = 200;
 
+  uint32_t last_rd_addr = 0;
+  bool last_rd_valid = false;
   while (cycles < max_cycles) {
-    uint32_t rd_addr = (uint32_t)dut->pe_a_spm_rd_addr;
-    if (rd_addr == NODE_N) {
+    uint32_t rd_addr = last_rd_addr;
+    if (last_rd_valid && rd_addr == (NODE_N * 2)) {
       dut->pe_a_spm_data = make_header(STATE_BASE, STATE_WORDS);
     } else {
       dut->pe_a_spm_data = 0;
     }
 
+    eval_fall(dut);
+    bool next_rd_valid = dut->pe_a_spm_rd_valid;
+    uint32_t next_rd_addr = (uint32_t)dut->pe_a_spm_rd_addr;
     tick(dut);
     cycles++;
+    last_rd_valid = next_rd_valid;
+    last_rd_addr = next_rd_addr;
 
     if (dut->pe_b_complete_valid) complete_seen = true;
     if (complete_seen && dut->pe_b_scoreboard_occupancy == 0) break;

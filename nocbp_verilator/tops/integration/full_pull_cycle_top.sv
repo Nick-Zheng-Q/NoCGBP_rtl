@@ -27,6 +27,7 @@ module full_pull_cycle_top (
     input logic        pe_a_spm_ready,
     input logic [gbp_pkg::BEAT_BITS-1:0] pe_a_spm_data,
     output logic [gbp_pkg::SPM_ADDR_W-1:0] pe_a_spm_rd_addr,
+    output logic       pe_a_spm_rd_valid,
 
     // PE_B adjacency registration
     input logic        pe_b_adj_valid,
@@ -111,9 +112,20 @@ module full_pull_cycle_top (
   logic                  pe_a_ps_tx_data_valid;
   logic                  pe_a_ps_tx_last;
   logic [gbp_pkg::TXN_ID_W-1:0]      pe_a_ps_tx_txn_id;
+  logic [gbp_pkg::X_CORD_W-1:0]      pe_a_ps_tx_target_x;
+  logic [gbp_pkg::Y_CORD_W-1:0]      pe_a_ps_tx_target_y;
 
   logic                  pe_a_ps_spm_rd_valid;
   logic [gbp_pkg::SPM_ADDR_W-1:0] pe_a_ps_spm_rd_addr_w;
+  logic                  pe_a_ps_spm_rd_ready;
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      pe_a_ps_spm_rd_ready <= 1'b0;
+    end else begin
+      pe_a_ps_spm_rd_ready <= pe_a_ps_spm_rd_valid;
+    end
+  end
 
   pull_server u_pe_a_pull_server (
     .clk_i(clk)
@@ -128,12 +140,14 @@ module full_pull_cycle_top (
     ,.req_txn_id_i(pe_a_noc_rx_fetch_req_txn_id)
     ,.spm_rd_valid_o(pe_a_ps_spm_rd_valid)
     ,.spm_rd_addr_o(pe_a_ps_spm_rd_addr_w)
-    ,.spm_rd_ready_i(pe_a_spm_ready)
+    ,.spm_rd_ready_i(pe_a_ps_spm_rd_ready)
     ,.spm_rd_data_i(pe_a_spm_data)
     ,.tx_fetch_resp_valid_o(pe_a_ps_tx_valid)
     ,.tx_fetch_resp_ready_i(pe_a_ps_tx_ready)
     ,.tx_fetch_resp_node_id_o(pe_a_ps_tx_node_id)
     ,.tx_fetch_resp_consumer_node_id_o(pe_a_ps_tx_consumer_node_id)
+    ,.tx_fetch_resp_target_x_o(pe_a_ps_tx_target_x)
+    ,.tx_fetch_resp_target_y_o(pe_a_ps_tx_target_y)
     ,.tx_fetch_resp_is_factor_o(pe_a_ps_tx_is_factor)
     ,.tx_fetch_resp_state_words_o(pe_a_ps_tx_state_words)
     ,.tx_fetch_resp_data_o(pe_a_ps_tx_data)
@@ -143,6 +157,7 @@ module full_pull_cycle_top (
   );
 
   assign pe_a_spm_rd_addr = pe_a_ps_spm_rd_addr_w;
+  assign pe_a_spm_rd_valid = pe_a_ps_spm_rd_valid;
 
   logic                  pe_a_noc_rx_fetch_req_valid;
   logic                  pe_a_noc_rx_fetch_req_ready;
@@ -183,6 +198,8 @@ module full_pull_cycle_top (
     ,.tx_fetch_resp_ready_o(pe_a_ps_tx_ready)
     ,.tx_fetch_resp_node_id_i(pe_a_ps_tx_node_id)
     ,.tx_fetch_resp_consumer_node_id_i(pe_a_ps_tx_consumer_node_id)
+    ,.tx_fetch_resp_target_x_i(pe_a_ps_tx_target_x)
+    ,.tx_fetch_resp_target_y_i(pe_a_ps_tx_target_y)
     ,.tx_fetch_resp_is_factor_i(pe_a_ps_tx_is_factor)
     ,.tx_fetch_resp_state_words_i(pe_a_ps_tx_state_words)
     ,.tx_fetch_resp_data_i(pe_a_ps_tx_data)

@@ -10,6 +10,7 @@
 #include <string>
 
 #include <svdpi.h>
+#include "../common/gbp_system_debug.hpp"
 #include "verilated.h"
 #include "Vmesh_2x2_gbp_top.h"
 
@@ -25,6 +26,11 @@ static constexpr int kRowsPerBank   = 4096; // 2^12
 static constexpr int kBankWords     = kRowsPerBank * kWordsPerBeat;
 
 static array<array<vector<uint32_t>, kNumBanks>, kNumPEs> g_dpi_bank_mem;
+static gbp_system_debug::EventTrace g_event_trace;
+static uint64_t g_cycle = 0;
+static array<bool, kNumPEs> g_suppress_next_compute_done;
+static void monitor_cmd_accepts(Vmesh_2x2_gbp_top* dut);
+static void monitor_post_edge_events(Vmesh_2x2_gbp_top* dut);
 
 static bool resolve_pe_and_bank_from_scope(int& pe, int& bank) {
   svScope scope = svGetScope();
@@ -71,6 +77,8 @@ extern "C" void pmem_write(int waddr, int wdata, char byte_num) {
   if (pe < 0 || pe >= kNumPEs) pe = 0;
   if (bank < 0 || bank >= kNumBanks) bank = 0;
   if (waddr < 0 || waddr >= static_cast<int>(g_dpi_bank_mem[pe][bank].size())) return;
+  g_event_trace.record_spm_byte_write(pe, bank, waddr, static_cast<uint32_t>(wdata),
+                                      static_cast<unsigned char>(byte_num));
   uint32_t shift = static_cast<uint32_t>(static_cast<unsigned char>(byte_num)) * 8u;
   uint32_t mask = 0xFFu << shift;
   g_dpi_bank_mem[pe][bank][waddr] = (g_dpi_bank_mem[pe][bank][waddr] & ~mask)
@@ -82,14 +90,41 @@ extern "C" void pmem_write(int waddr, int wdata, char byte_num) {
 // ---------------------------------------------------------------------------
 static inline void tick(Vmesh_2x2_gbp_top* dut) {
   dut->clk = 0; dut->eval();
+  g_event_trace.set_cycle(g_cycle);
+  monitor_cmd_accepts(dut);
   dut->clk = 1; dut->eval();
+  monitor_post_edge_events(dut);
+  ++g_cycle;
 }
 
 static void reset_dut(Vmesh_2x2_gbp_top* dut, int cycles = 10) {
   dut->rst_n = 0;
+  g_suppress_next_compute_done.fill(false);
   for (int i = 0; i < cycles; i++) tick(dut);
   dut->rst_n = 1;
   tick(dut);
+}
+
+
+static void clear_cmd_msg_bases(Vmesh_2x2_gbp_top* dut) {
+  for (int i = 0; i < 5; i++) {
+    dut->wb_cmd_msg_bases_pe0_i[i] = 0;
+    dut->wb_cmd_msg_bases_pe1_i[i] = 0;
+    dut->wb_cmd_msg_bases_pe2_i[i] = 0;
+    dut->wb_cmd_msg_bases_pe3_i[i] = 0;
+  }
+}
+
+static void set_cmd_msg_base_pe0(Vmesh_2x2_gbp_top* dut, int slot, uint32_t addr) {
+  const int SPM_ADDR_W = 18;
+  int bit = slot * SPM_ADDR_W;
+  int word = bit / 32;
+  int shift = bit % 32;
+  uint32_t mask = (uint32_t(1) << SPM_ADDR_W) - 1;
+  dut->wb_cmd_msg_bases_pe0_i[word] |= (addr & mask) << shift;
+  if (shift + SPM_ADDR_W > 32) {
+    dut->wb_cmd_msg_bases_pe0_i[word + 1] |= (addr & mask) >> (32 - shift);
+  }
 }
 
 static uint32_t float_to_bits(float f) {
@@ -277,6 +312,85 @@ static void decode_noc_packet(const VlWide<5>& link,
   payload  = (pkt_val >> 22) & 0xFFFFFFFF;
   op       = (pkt_val >> 59) & 0xF;
   addr     = (uint32_t)((pkt_val >> 63) & 0xFFFF);
+}
+
+static uint32_t get_cmd_node_id(const Vmesh_2x2_gbp_top* dut, int pe) {
+  switch (pe) {
+    case 0: return dut->wb_cmd_node_id_pe0_i;
+    case 1: return dut->wb_cmd_node_id_pe1_i;
+    case 2: return dut->wb_cmd_node_id_pe2_i;
+    case 3: return dut->wb_cmd_node_id_pe3_i;
+    default: return 0;
+  }
+}
+
+static const VlWide<5>& get_pe_link(const Vmesh_2x2_gbp_top* dut, int pe) {
+  switch (pe) {
+    case 0: return dut->pe0_link_sif_o;
+    case 1: return dut->pe1_link_sif_o;
+    case 2: return dut->pe2_link_sif_o;
+    case 3: return dut->pe3_link_sif_o;
+    default: return dut->pe0_link_sif_o;
+  }
+}
+
+static void monitor_cmd_accepts(Vmesh_2x2_gbp_top* dut) {
+  if (!dut->rst_n) return;
+
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    const uint32_t mask = 1u << pe;
+    const bool cmd_fire = ((dut->wb_cmd_valid_i & mask) != 0u)
+                       && ((dut->wb_cmd_ready_o & mask) != 0u);
+    if (cmd_fire) {
+      g_event_trace.record_cmd_accept(
+          pe, get_cmd_node_id(dut, pe), ((dut->wb_cmd_is_factor_i & mask) != 0u));
+    }
+  }
+}
+
+static void monitor_post_edge_events(Vmesh_2x2_gbp_top* dut) {
+  if (!dut->rst_n) return;
+
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    const uint32_t mask = 1u << pe;
+
+    const bool force_done = ((dut->wb_force_done_valid_i & mask) != 0u);
+    const bool compute_done = ((dut->wb_done_valid_o & mask) != 0u);
+    if (force_done) {
+      g_event_trace.record_done(pe);
+      g_suppress_next_compute_done[pe] = true;
+    } else if (compute_done && g_suppress_next_compute_done[pe]) {
+      g_event_trace.log(gbp_system_debug::COMPUTE_DONE, pe, 0, false, 0, 0,
+                        "suppressed_after_force_done");
+      g_suppress_next_compute_done[pe] = false;
+    } else if (compute_done) {
+      g_event_trace.record_done(pe);
+    }
+
+    const VlWide<5>& link = get_pe_link(dut, pe);
+    if (link_sif_fwd_v(link)) {
+      uint32_t addr = 0, op = 0, payload = 0, src_x = 0, src_y = 0, dst_x = 0, dst_y = 0;
+      decode_noc_packet(link, addr, op, payload, src_x, src_y, dst_x, dst_y);
+      char detail[96];
+      std::snprintf(detail, sizeof(detail), "op=0x%x src=(%u,%u) dst=(%u,%u)",
+                    op, src_x, src_y, dst_x, dst_y);
+      const bool fire = ((dut->pe_router_ready_o & mask) != 0u);
+      g_event_trace.log(fire ? gbp_system_debug::NOC_TX_FIRE
+                             : gbp_system_debug::NOC_TX_STALL,
+                        pe, 0, false, addr,
+                        gbp_system_debug::hash32(payload), detail);
+    }
+
+    if ((dut->rx_notif_valid_o & mask) != 0u) {
+      g_event_trace.log(gbp_system_debug::NOC_RX, pe, 0, false, 0, 0, "notification");
+    }
+    if ((dut->rx_fetch_req_valid_o & mask) != 0u) {
+      g_event_trace.log(gbp_system_debug::NOC_RX, pe, 0, false, 0, 0, "fetch_request");
+    }
+    if ((dut->rx_fetch_resp_valid_o & mask) != 0u) {
+      g_event_trace.log(gbp_system_debug::NOC_RX, pe, 0, false, 0, 0, "fetch_response");
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -710,6 +824,15 @@ static int tc_multi_round_local_compute(Vmesh_2x2_gbp_top* dut) {
   for (int round = 0; round < kRounds; round++) {
     printf("\n-- Round %d --\n", round + 1);
 
+    // Wait until all 4 PEs can accept a new whitebox command.
+    // Later rounds may still be draining writeback/notification state for a few cycles.
+    int ready_wait = 200;
+    while (((dut->wb_cmd_ready_o & 0xF) != 0xF) && ready_wait-- > 0) tick(dut);
+    if ((dut->wb_cmd_ready_o & 0xF) != 0xF) {
+      printf("FAIL: Round %d command ready timeout (ready=0x%X)\n", round + 1, dut->wb_cmd_ready_o & 0xF);
+      return 1;
+    }
+
     // Inject compute command to all 4 PEs simultaneously
     dut->wb_cmd_valid_i            = 0xF;  // all PEs
     dut->wb_cmd_node_id_pe0_i      = 0;
@@ -810,15 +933,16 @@ static int tc_variable_node_with_message(Vmesh_2x2_gbp_top* dut) {
     fill(g_dpi_bank_mem[0][b].begin(), g_dpi_bank_mem[0][b].end(), 0u);
   }
 
-  // SPM layout for node 0 (base=0, state_words=16):
-  // Words 0-1: state (eta, lambda)
-  // Words 2-7: padding (8-word beat alignment)
-  // Words 8-9: message 0 (eta_msg, lambda_msg)
-  // Words 10-15: padding
-  spm_write_state_word(0, 0, 1.0f);   // eta
-  spm_write_state_word(0, 1, 2.0f);   // lambda
-  spm_write_state_word(0, 8, 0.5f);   // msg eta
-  spm_write_state_word(0, 9, 1.0f);   // msg lambda
+  // Variable STATE stores only the variable belief.  The message lives in a
+  // separate factor-owned message slot and is supplied through cmd_msg_bases.
+  spm_write_state_word(0, 0, 1.0f);   // variable eta
+  spm_write_state_word(0, 1, 2.0f);   // variable lambda
+
+  uint32_t msg_base = 0x80;
+  spm_write_state_word(0, msg_base + 0, 0.5f);  // factor-owned message eta
+  spm_write_state_word(0, msg_base + 1, 1.0f);  // factor-owned message lambda
+  clear_cmd_msg_bases(dut);
+  set_cmd_msg_base_pe0(dut, 0, msg_base);
 
   // Trigger compute
   dut->wb_cmd_valid_i            = 1;  // PE0
@@ -834,9 +958,10 @@ static int tc_variable_node_with_message(Vmesh_2x2_gbp_top* dut) {
   dut->wb_cmd_dof_pe0_i          = 0;
   dut->wb_cmd_adj_count_pe0_i    = 0;
   dut->wb_cmd_state_words_pe0_i  = 0;
+  clear_cmd_msg_bases(dut);
 
   // Wait for done
-  int timeout = 50;
+  int timeout = 200;
   while (!dut->wb_done_valid_o && timeout-- > 0) tick(dut);
   if (timeout <= 0) {
     printf("FAIL: Compute timeout\n");
@@ -912,6 +1037,12 @@ static int tc_direction_c_chain(Vmesh_2x2_gbp_top* dut) {
     printf("\n-- Round %d --\n", round + 1);
     for (int i = 0; i < kNumNodes; i++) {
       uint32_t nid = nodes[i].id;
+      int ready_timeout = 200;
+      while (((dut->wb_cmd_ready_o & 0x1u) == 0u) && ready_timeout-- > 0) tick(dut);
+      if ((dut->wb_cmd_ready_o & 0x1u) == 0u) {
+        printf("FAIL: Node %d command ready timeout in round %d\n", nid, round + 1);
+        return 1;
+      }
       dut->wb_cmd_valid_i = 1;
       dut->wb_cmd_node_id_pe0_i = nid;
       dut->wb_cmd_is_factor_i = 0;
@@ -922,7 +1053,7 @@ static int tc_direction_c_chain(Vmesh_2x2_gbp_top* dut) {
       dut->wb_cmd_valid_i = 0;
 
       // Wait for compute done
-      int timeout = 50;
+      int timeout = 200;
       while (!dut->wb_done_valid_o && timeout-- > 0) tick(dut);
       if (timeout <= 0) {
         printf("FAIL: Node %d compute timeout in round %d\n", nid, round + 1);
@@ -981,6 +1112,13 @@ static int tc_direction_c_chain(Vmesh_2x2_gbp_top* dut) {
 }
 // ---------------------------------------------------------------------------
 int run_test(int argc, char** argv) {
+  (void)argc;
+  (void)argv;
+  g_cycle = 0;
+  g_event_trace.reset();
+  g_event_trace.init_from_env();
+  g_suppress_next_compute_done.fill(false);
+
   // Init DPI memory for all PEs / banks
   for (int pe = 0; pe < kNumPEs; pe++) {
     for (int b = 0; b < kNumBanks; b++) {
@@ -998,6 +1136,7 @@ int run_test(int argc, char** argv) {
   dut->wb_cmd_adj_is_local_pe1_i = 0xFF;
   dut->wb_cmd_adj_is_local_pe2_i = 0xFF;
   dut->wb_cmd_adj_is_local_pe3_i = 0xFF;
+  clear_cmd_msg_bases(dut);
 
   // Clear injection ports
   dut->wb_inject_fetch_resp_valid_i = 0;
@@ -1017,8 +1156,7 @@ int run_test(int argc, char** argv) {
   int rc = 0;
   rc |= tc_notification_routing(dut);
   if (rc != 0) {
-    delete dut;
-    return rc;
+    goto finish;
   }
 
   // Reset between test cases
@@ -1027,8 +1165,7 @@ int run_test(int argc, char** argv) {
 
   rc |= tc_full_gbp_iteration(dut);
   if (rc != 0) {
-    delete dut;
-    return rc;
+    goto finish;
   }
 
   // Reset between test cases
@@ -1037,8 +1174,7 @@ int run_test(int argc, char** argv) {
 
   rc |= tc_multi_round_local_compute(dut);
   if (rc != 0) {
-    delete dut;
-    return rc;
+    goto finish;
   }
 
   // Reset between test cases
@@ -1047,8 +1183,7 @@ int run_test(int argc, char** argv) {
 
   rc |= tc_direction_c_chain(dut);
   if (rc != 0) {
-    delete dut;
-    return rc;
+    goto finish;
   }
 
   // Reset between test cases
@@ -1057,6 +1192,17 @@ int run_test(int argc, char** argv) {
 
   rc |= tc_variable_node_with_message(dut);
 
+finish:
+  if (!g_event_trace.expect_all_commands_completed()) {
+    rc = 1;
+  }
+  if (g_event_trace.errors() != 0) {
+    rc = 1;
+  }
+  if (g_event_trace.enabled()) {
+    g_event_trace.print_summary();
+  }
+  g_event_trace.close();
   delete dut;
   return rc;
 }

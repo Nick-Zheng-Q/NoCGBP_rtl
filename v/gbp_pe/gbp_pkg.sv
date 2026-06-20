@@ -20,6 +20,10 @@ package gbp_pkg;
   // -- Graph / node parameters --
   parameter int unsigned NUM_NODES_PER_PE = 1024;
   parameter int unsigned NODE_ID_W        = $clog2(NUM_NODES_PER_PE); // 10
+  parameter int unsigned VAR_NODE_BASE    = 128;
+  parameter int unsigned FAC_NODE_BASE    = 512;
+  parameter int unsigned LOCAL_VAR_CAP    = FAC_NODE_BASE - VAR_NODE_BASE;
+  parameter int unsigned LOCAL_FAC_CAP    = NUM_NODES_PER_PE - FAC_NODE_BASE;
   parameter int unsigned MAX_ADJ_COUNT    = 8;
   parameter int unsigned ADJ_COUNT_W      = 4;  // >= $clog2(MAX_ADJ_COUNT)
   parameter int unsigned DOF_W            = 4;
@@ -41,6 +45,10 @@ package gbp_pkg;
   parameter int unsigned SCOREBOARD_DEPTH = 64;
   parameter int unsigned TXN_ID_W         = $clog2(SCOREBOARD_DEPTH); // 6
   parameter int unsigned FETCH_SERVER_MAX_PER_CYCLE = 1;
+  parameter int unsigned STAGING_BASE_WORD   = 18'h08000;
+  parameter int unsigned STAGING_ENTRY_WORDS = 64;
+  parameter int unsigned STAGING_ENTRIES     = 64;
+  parameter int unsigned STAGING_ENTRY_ID_W  = $clog2(STAGING_ENTRIES);
 
   // -- NoC coordinate parameters (overridden at top level) --
   parameter int unsigned X_CORD_W = 6;

@@ -34,13 +34,32 @@ module pull_server_top (
   logic         spm_rd_ready;
   logic [63:0] spm_rd_data;
 
-  // Combinational SPM with multiple test nodes
-  assign spm_rd_ready = spm_rd_valid;
+  // One-cycle SPM read model with multiple test nodes.  The real SPM arbiter
+  // pulses rd_ready one cycle after accepting rd_valid, with rd_data for the
+  // accepted address.
+  logic        spm_rd_ready_r;
+  logic [17:0] spm_rd_addr_r;
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      spm_rd_ready_r <= 1'b0;
+      spm_rd_addr_r <= '0;
+    end else begin
+      spm_rd_ready_r <= spm_rd_valid;
+      if (spm_rd_valid) begin
+        spm_rd_addr_r <= spm_rd_addr;
+      end
+    end
+  end
+
+  assign spm_rd_ready = spm_rd_ready_r;
+
   always_comb begin
     spm_rd_data = '0;
-    case (spm_rd_addr)
+    case (spm_rd_addr_r)
+      // Node headers live at node_id * 2.
       // Node 0x10 header: 2 state words at state_base=0x100
-      18'h010: begin
+      18'h020: begin
         spm_rd_data[9:0]    = 10'h010;
         spm_rd_data[13:10]  = 4'd3;
         spm_rd_data[17:14]  = 4'd2;
@@ -49,7 +68,7 @@ module pull_server_top (
         spm_rd_data[59:54]  = 6'd2;
       end
       // Node 0x11 header: 0 state words
-      18'h011: begin
+      18'h022: begin
         spm_rd_data[9:0]    = 10'h011;
         spm_rd_data[13:10]  = 4'd3;
         spm_rd_data[17:14]  = 4'd2;
@@ -58,7 +77,7 @@ module pull_server_top (
         spm_rd_data[59:54]  = 6'd0;
       end
       // Node 0x12 header: 4 state words at state_base=0x200
-      18'h012: begin
+      18'h024: begin
         spm_rd_data[9:0]    = 10'h012;
         spm_rd_data[13:10]  = 4'd3;
         spm_rd_data[17:14]  = 4'd2;
@@ -66,14 +85,15 @@ module pull_server_top (
         spm_rd_data[53:36]  = 18'h200;
         spm_rd_data[59:54]  = 6'd4;
       end
-      // State words for node 0x10
-      18'h100: spm_rd_data[31:0] = 32'hDEAD0000;
-      18'h101: spm_rd_data[31:0] = 32'hBEEF0001;
-      // State words for node 0x12
-      18'h200: spm_rd_data[31:0] = 32'hA0000000;
-      18'h201: spm_rd_data[31:0] = 32'hA0000001;
-      18'h202: spm_rd_data[31:0] = 32'hA0000002;
-      18'h203: spm_rd_data[31:0] = 32'hA0000003;
+      // State words for node 0x10.  Address 0x100 and 0x101 return the same
+      // 64-bit beat; pull_server selects low/high half by data_cnt[0].
+      18'h100,
+      18'h101: spm_rd_data = {32'hBEEF0001, 32'hDEAD0000};
+      // State words for node 0x12.
+      18'h200,
+      18'h201: spm_rd_data = {32'hA0000001, 32'hA0000000};
+      18'h202,
+      18'h203: spm_rd_data = {32'hA0000003, 32'hA0000002};
       default: spm_rd_data = '0;
     endcase
   end

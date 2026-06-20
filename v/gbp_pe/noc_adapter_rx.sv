@@ -2,9 +2,7 @@
 // GBP PE NoC Adapter - RX Path
 // Decodes incoming e_remote_store to GBP mailboxes:
 //   MBX_NOTIFICATION  (0x00) → rx_notif_*
-//   MBX_FETCH_REQ_0   (0x04) → latch {is_factor, consumer_node_id}
-//   MBX_FETCH_REQ_1   (0x08) → latch {target_node_id}
-//   MBX_FETCH_REQ_2   (0x0C) → latch {txn_id} → assert rx_fetch_req_valid
+//   MBX_FETCH_REQ_0   (0x04) → one-packet fetch request
 //   MBX_RESP_META     (0x10) → rx_fetch_resp_*
 //   MBX_RESP_DATA     (0x14) → rx_fetch_resp_data_*
 //   MBX_RESP_DONE     (0x18) → rx_fetch_resp_done_valid, rx_fetch_resp_txn_id
@@ -42,7 +40,7 @@ module noc_adapter_rx
     , output logic [x_cord_width_p-1:0] rx_notif_source_x_o
     , output logic [y_cord_width_p-1:0] rx_notif_source_y_o
 
-    // ── Fetch request RX (3-store latching) ──
+    // ── Fetch request RX (single-store skid) ──
     , output logic                 rx_fetch_req_valid_o
     , input  logic                 rx_fetch_req_ready_i
     , output logic [NODE_ID_W-1:0] rx_fetch_req_target_node_id_o
@@ -85,20 +83,26 @@ module noc_adapter_rx
                      && (in_addr_i < 16'(GBP_BASE_ADDR + 'h20));
   assign offset_w = in_addr_i - 16'(GBP_BASE_ADDR);
 
-  // ── Fetch request 3-store latch ──
-  logic [NODE_ID_W-1:0] req_latch_is_factor_r;
+  // ── Fetch request one-entry skid ──
+  logic                 req_pending_r;
+  logic                 req_latch_is_factor_r;
   logic [NODE_ID_W-1:0] req_latch_consumer_id_r;
   logic [NODE_ID_W-1:0] req_latch_target_id_r;
   logic [TXN_ID_W-1:0]  req_latch_txn_id_r;
   logic [x_cord_width_p-1:0] req_latch_src_x_r;
   logic [y_cord_width_p-1:0] req_latch_src_y_r;
-  logic [1:0] req_latch_count_r;
+  logic fetch_req_store_w;
+  logic req_cur_is_factor_w;
+  logic [NODE_ID_W-1:0] req_cur_consumer_id_w;
+  logic [NODE_ID_W-1:0] req_cur_target_id_w;
+  logic [TXN_ID_W-1:0] req_cur_txn_id_w;
 
   // ── Response state tracking ──
   logic resp_active_r;
   logic [STATE_WORDS_W-1:0] resp_state_words_r;
   logic [STATE_WORDS_W-1:0] resp_data_cnt_r;
   logic resp_is_factor_r;
+  logic [TXN_ID_W-1:0] resp_txn_id_r;
 
   // ── Output assignments ──
   // Notification
@@ -108,11 +112,17 @@ module noc_adapter_rx
   assign rx_notif_source_x_o = in_src_x_i;
   assign rx_notif_source_y_o = in_src_y_i;
 
-  // Fetch request - valid after all 3 stores received
-  assign rx_fetch_req_valid_o = (req_latch_count_r == 2'd3);
+  // Fetch request.  Payload layout is defined in noc_adapter_tx.sv.
+  assign fetch_req_store_w = is_gbp_w && (offset_w == 16'(MBX_FETCH_REQ_0));
+  assign req_cur_consumer_id_w = NODE_ID_W'(in_data_i[NODE_ID_W-1:0]);
+  assign req_cur_target_id_w = NODE_ID_W'(in_data_i[2*NODE_ID_W-1:NODE_ID_W]);
+  assign req_cur_txn_id_w = TXN_ID_W'(in_data_i[2*NODE_ID_W +: TXN_ID_W]);
+  assign req_cur_is_factor_w = in_data_i[2*NODE_ID_W+TXN_ID_W];
+
+  assign rx_fetch_req_valid_o = req_pending_r;
   assign rx_fetch_req_target_node_id_o = req_latch_target_id_r;
   assign rx_fetch_req_consumer_node_id_o = req_latch_consumer_id_r;
-  assign rx_fetch_req_is_factor_o = req_latch_is_factor_r[0];
+  assign rx_fetch_req_is_factor_o = req_latch_is_factor_r;
   assign rx_fetch_req_src_x_o = req_latch_src_x_r;
   assign rx_fetch_req_src_y_o = req_latch_src_y_r;
   assign rx_fetch_req_txn_id_o = req_latch_txn_id_r;
@@ -131,17 +141,26 @@ module noc_adapter_rx
   // DONE store payload: {txn_id, node_id, consumer_node_id}
   // consumer_node_id at LSB, node_id in middle, txn_id at MSB
   assign rx_fetch_resp_done_valid_o = is_gbp_w && (offset_w == 16'(MBX_RESP_DONE));
-  assign rx_fetch_resp_txn_id_o = TXN_ID_W'(in_data_i[data_width_p-1 -: TXN_ID_W]);
+  always_comb begin
+    if (offset_w == 16'(MBX_RESP_META)) begin
+      rx_fetch_resp_txn_id_o = TXN_ID_W'(in_data_i[data_width_p-2 -: TXN_ID_W]);
+    end else if (offset_w == 16'(MBX_RESP_DONE)) begin
+      rx_fetch_resp_txn_id_o = TXN_ID_W'(in_data_i[data_width_p-1 -: TXN_ID_W]);
+    end else begin
+      rx_fetch_resp_txn_id_o = resp_txn_id_r;
+    end
+  end
   assign rx_fetch_resp_node_id_o = NODE_ID_W'(in_data_i[NODE_ID_W-1:0]);
   assign rx_fetch_resp_consumer_node_id_o = NODE_ID_W'(in_data_i[2*NODE_ID_W-1:NODE_ID_W]);
 
-  // Accept all GBP writes
-  assign in_yumi_o = is_gbp_w;
+  // Accept all GBP writes except a new fetch request when the one-entry skid is
+  // full and the pull server is not accepting the pending request this cycle.
+  assign in_yumi_o = is_gbp_w && (!fetch_req_store_w || !req_pending_r || rx_fetch_req_ready_i);
 
-  // ── Fetch request latch FSM ──
+  // ── Fetch request skid ──
   always_ff @(posedge clk_i) begin
     if (reset_i) begin
-      req_latch_count_r <= '0;
+      req_pending_r <= 1'b0;
       req_latch_is_factor_r <= '0;
       req_latch_consumer_id_r <= '0;
       req_latch_target_id_r <= '0;
@@ -149,34 +168,18 @@ module noc_adapter_rx
       req_latch_src_x_r <= '0;
       req_latch_src_y_r <= '0;
     end else begin
-      // Clear latch after request is consumed
-      if (rx_fetch_req_valid_o && rx_fetch_req_ready_i) begin
-        req_latch_count_r <= '0;
+      if (req_pending_r && rx_fetch_req_ready_i && !(fetch_req_store_w && in_yumi_o)) begin
+        req_pending_r <= 1'b0;
       end
 
-      if (is_gbp_w) begin
-        case (offset_w)
-          16'(MBX_FETCH_REQ_0): begin
-            req_latch_is_factor_r <= NODE_ID_W'(in_data_i[data_width_p-1]);
-            req_latch_consumer_id_r <= NODE_ID_W'(in_data_i[NODE_ID_W-1:0]);
-            req_latch_src_x_r <= in_src_x_i;
-            req_latch_src_y_r <= in_src_y_i;
-            req_latch_count_r <= 2'd1;
-          end
-          16'(MBX_FETCH_REQ_1): begin
-            req_latch_target_id_r <= NODE_ID_W'(in_data_i[NODE_ID_W-1:0]);
-            if (req_latch_count_r == 2'd1) begin
-              req_latch_count_r <= 2'd2;
-            end
-          end
-          16'(MBX_FETCH_REQ_2): begin
-            req_latch_txn_id_r <= TXN_ID_W'(in_data_i);
-            if (req_latch_count_r == 2'd2) begin
-              req_latch_count_r <= 2'd3;
-            end
-          end
-          default: ;
-        endcase
+      if (fetch_req_store_w && in_yumi_o) begin
+        req_latch_is_factor_r <= req_cur_is_factor_w;
+        req_latch_consumer_id_r <= req_cur_consumer_id_w;
+        req_latch_target_id_r <= req_cur_target_id_w;
+        req_latch_txn_id_r <= req_cur_txn_id_w;
+        req_latch_src_x_r <= in_src_x_i;
+        req_latch_src_y_r <= in_src_y_i;
+        req_pending_r <= 1'b1;
       end
     end
   end
@@ -188,11 +191,13 @@ module noc_adapter_rx
       resp_state_words_r <= '0;
       resp_data_cnt_r <= '0;
       resp_is_factor_r <= 1'b0;
+      resp_txn_id_r <= '0;
     end else begin
       if (is_gbp_w) begin
         case (offset_w)
           16'(MBX_RESP_META): begin
             resp_is_factor_r <= in_data_i[data_width_p-1];
+            resp_txn_id_r <= TXN_ID_W'(in_data_i[data_width_p-2 -: TXN_ID_W]);
             resp_state_words_r <= STATE_WORDS_W'(in_data_i[STATE_WORDS_W-1:0]);
             resp_data_cnt_r <= '0;
             resp_active_r <= 1'b1;
@@ -205,7 +210,7 @@ module noc_adapter_rx
           16'(MBX_RESP_DONE): begin
             resp_active_r <= 1'b0;
             resp_data_cnt_r <= '0;
-          end
+                end
           default: ;
         endcase
       end

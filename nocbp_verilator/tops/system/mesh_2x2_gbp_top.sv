@@ -50,6 +50,11 @@ module mesh_2x2_gbp_top (
   , input  logic [gbp_pkg::STATE_WORDS_W-1:0] wb_cmd_state_words_pe2_i
   , input  logic [gbp_pkg::STATE_WORDS_W-1:0] wb_cmd_state_words_pe3_i
 
+  , input  logic [gbp_pkg::MAX_ADJ_COUNT-1:0][gbp_pkg::SPM_ADDR_W-1:0] wb_cmd_msg_bases_pe0_i
+  , input  logic [gbp_pkg::MAX_ADJ_COUNT-1:0][gbp_pkg::SPM_ADDR_W-1:0] wb_cmd_msg_bases_pe1_i
+  , input  logic [gbp_pkg::MAX_ADJ_COUNT-1:0][gbp_pkg::SPM_ADDR_W-1:0] wb_cmd_msg_bases_pe2_i
+  , input  logic [gbp_pkg::MAX_ADJ_COUNT-1:0][gbp_pkg::SPM_ADDR_W-1:0] wb_cmd_msg_bases_pe3_i
+
   , input  logic [gbp_pkg::MAX_ADJ_COUNT-1:0] wb_cmd_adj_is_local_pe0_i
   , input  logic [gbp_pkg::MAX_ADJ_COUNT-1:0] wb_cmd_adj_is_local_pe1_i
   , input  logic [gbp_pkg::MAX_ADJ_COUNT-1:0] wb_cmd_adj_is_local_pe2_i
@@ -83,6 +88,7 @@ module mesh_2x2_gbp_top (
 
   // ---- Debug: router->PE ready ----
   , output logic pe0_router_ready
+  , output logic [3:0] pe_router_ready_o
 );
 
   import bsg_manycore_pkg::*;
@@ -141,6 +147,7 @@ module mesh_2x2_gbp_top (
   logic [3:0][gbp_pkg::DOF_W-1:0]     wb_cmd_dof_i;
   logic [3:0][gbp_pkg::ADJ_COUNT_W-1:0]   wb_cmd_adj_count_i;
   logic [3:0][gbp_pkg::STATE_WORDS_W-1:0] wb_cmd_state_words_i;
+  logic [3:0][gbp_pkg::MAX_ADJ_COUNT-1:0][gbp_pkg::SPM_ADDR_W-1:0] wb_cmd_msg_bases_i;
   logic [3:0][gbp_pkg::MAX_ADJ_COUNT-1:0] wb_cmd_adj_is_local_i;
 
   assign wb_cmd_node_id_i[0] = wb_cmd_node_id_pe0_i;
@@ -158,16 +165,15 @@ module mesh_2x2_gbp_top (
   assign wb_cmd_adj_count_i[2] = wb_cmd_adj_count_pe2_i;
   assign wb_cmd_adj_count_i[3] = wb_cmd_adj_count_pe3_i;
 
-  always_ff @(posedge clk) begin
-    if (wb_cmd_valid_i[0]) begin
-      $display("TOP_DBG: PE0 wb_cmd_adj_count_pe0_i=%d", wb_cmd_adj_count_pe0_i);
-    end
-  end
-
   assign wb_cmd_state_words_i[0] = wb_cmd_state_words_pe0_i;
   assign wb_cmd_state_words_i[1] = wb_cmd_state_words_pe1_i;
   assign wb_cmd_state_words_i[2] = wb_cmd_state_words_pe2_i;
   assign wb_cmd_state_words_i[3] = wb_cmd_state_words_pe3_i;
+
+  assign wb_cmd_msg_bases_i[0] = wb_cmd_msg_bases_pe0_i;
+  assign wb_cmd_msg_bases_i[1] = wb_cmd_msg_bases_pe1_i;
+  assign wb_cmd_msg_bases_i[2] = wb_cmd_msg_bases_pe2_i;
+  assign wb_cmd_msg_bases_i[3] = wb_cmd_msg_bases_pe3_i;
 
   assign wb_cmd_adj_is_local_i[0] = wb_cmd_adj_is_local_pe0_i;
   assign wb_cmd_adj_is_local_i[1] = wb_cmd_adj_is_local_pe1_i;
@@ -233,11 +239,19 @@ module mesh_2x2_gbp_top (
         ,.my_y_i(y_subcord_width_lp'(r))
         ,.pod_x_i(pod_x_cord_width_p'(0))
         ,.pod_y_i(pod_y_cord_width_p'(0))
+        ,.sys_start_valid_i(1'b0)
+        ,.sys_start_ready_o()
+        ,.sys_start_node_id_i('0)
+        ,.sys_start_is_factor_i(1'b0)
+        ,.sys_done_valid_o()
+        ,.sys_done_node_id_o()
+        ,.sys_done_is_factor_o()
         ,.wb_cmd_valid_i(wb_cmd_valid_i[pe_idx])
         ,.wb_cmd_node_id_i(wb_cmd_node_id_i[pe_idx])
         ,.wb_cmd_is_factor_i(wb_cmd_is_factor_i[pe_idx])
         ,.wb_cmd_dof_i(wb_cmd_dof_i[pe_idx])
         ,.wb_cmd_adj_count_i(wb_cmd_adj_count_i[pe_idx])
+        ,.wb_cmd_msg_bases_i(wb_cmd_msg_bases_i[pe_idx])
         ,.wb_cmd_state_words_i(wb_cmd_state_words_i[pe_idx])
         ,.wb_cmd_adj_is_local_i(wb_cmd_adj_is_local_i[pe_idx])
         ,.wb_cmd_adj_neighbor_xs_i(wb_cmd_adj_neighbor_xs_i[pe_idx])
@@ -279,6 +293,10 @@ module mesh_2x2_gbp_top (
 
   // Debug: router->PE ready
   assign pe0_router_ready = pe_link_li[0][0].fwd.ready_and_rev;
+  assign pe_router_ready_o[0] = pe_link_li[0][0].fwd.ready_and_rev;
+  assign pe_router_ready_o[1] = pe_link_li[0][1].fwd.ready_and_rev;
+  assign pe_router_ready_o[2] = pe_link_li[1][0].fwd.ready_and_rev;
+  assign pe_router_ready_o[3] = pe_link_li[1][1].fwd.ready_and_rev;
 
   // --------------------------------------------------------------------------
   // Router instances (bsg_manycore_mesh_node)

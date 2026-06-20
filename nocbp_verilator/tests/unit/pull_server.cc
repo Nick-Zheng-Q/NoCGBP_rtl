@@ -147,19 +147,27 @@ static int test_fsm_idle(Vpull_server_top* dut) {
   tick(dut);
   dut->req_valid_i = 0;
 
-  // Wait for transaction to complete (tx_valid goes low after last cycle)
+  // Wait for the explicit done cycle, then for the FSM to return idle.  The
+  // server may deassert tx_valid between data words while it reads the next
+  // state word.
   int cycles = 0;
-  int tx_was_high = 0;
+  int done_seen = 0;
   while (cycles < 50) {
     eval_fall(dut);
-    if (dut->tx_fetch_resp_valid_o) tx_was_high = 1;
-    if (tx_was_high && !dut->tx_fetch_resp_valid_o) break;
+    if (dut->tx_fetch_resp_valid_o && !dut->tx_fetch_resp_data_valid_o) {
+      done_seen = 1;
+    }
+    if (done_seen && dut->req_ready_o) break;
     tick(dut);
     cycles++;
   }
 
   // req_ready should be 1 after transaction completes
   eval_fall(dut);
+  if (!done_seen) {
+    fprintf(stderr, "\n    FAIL: done cycle not seen before idle check");
+    pass = 0;
+  }
   if (!dut->req_ready_o) {
     fprintf(stderr, "\n    FAIL: req_ready=0 after transaction complete");
     pass = 0;
@@ -197,13 +205,19 @@ static int test_backpressure(Vpull_server_top* dut) {
     pass = 0;
   }
 
-  // Release backpressure
+  // Release backpressure.  The server can have bubbles between data words, so
+  // look for a valid beat over a short window.
   dut->tx_fetch_resp_ready_i = 1;
-  tick(dut);
-
-  // Data should flow
-  eval_fall(dut);
-  if (!dut->tx_fetch_resp_valid_o) {
+  int saw_valid_after_release = 0;
+  for (int i = 0; i < 10; ++i) {
+    tick(dut);
+    eval_fall(dut);
+    if (dut->tx_fetch_resp_valid_o) {
+      saw_valid_after_release = 1;
+      break;
+    }
+  }
+  if (!saw_valid_after_release) {
     fprintf(stderr, "\n    FAIL: tx_valid=0 after backpressure released");
     pass = 0;
   }

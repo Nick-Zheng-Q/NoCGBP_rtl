@@ -18,6 +18,7 @@ module gbp_pe
     , rev_fifo_els_p
     , barrier_dirs_p
     , ipoly_hashing_p
+    , explicit_start_only_p = 0
 
     , localparam x_subcord_width_lp = `BSG_SAFE_CLOG2(num_tiles_x_p)
     , localparam y_subcord_width_lp = `BSG_SAFE_CLOG2(num_tiles_y_p)
@@ -45,6 +46,16 @@ module gbp_pe
 
     , input [pod_x_cord_width_p-1:0] pod_x_i
     , input [pod_y_cord_width_p-1:0] pod_y_i
+
+    // System-level start/status port.  This only enqueues a node id;
+    // metadata, adjacency, operands, and writeback still come from SPM.
+    , input  logic sys_start_valid_i
+    , output logic sys_start_ready_o
+    , input  logic [NODE_ID_W-1:0] sys_start_node_id_i
+    , input  logic sys_start_is_factor_i
+    , output logic sys_done_valid_o
+    , output logic [NODE_ID_W-1:0] sys_done_node_id_o
+    , output logic sys_done_is_factor_o
 `ifdef GBP_WHITEBOX_TEST
     , input logic wb_cmd_valid_i
     , input logic [NODE_ID_W-1:0] wb_cmd_node_id_i
@@ -52,6 +63,7 @@ module gbp_pe
     , input logic [DOF_W-1:0] wb_cmd_dof_i
     , input logic [ADJ_COUNT_W-1:0] wb_cmd_adj_count_i
     , input logic [MAX_ADJ_COUNT-1:0][DOF_W-1:0] wb_cmd_neighbor_dofs_i
+    , input logic [MAX_ADJ_COUNT-1:0][SPM_ADDR_W-1:0] wb_cmd_msg_bases_i
     , input logic [STATE_WORDS_W-1:0] wb_cmd_state_words_i
     , input logic [MAX_ADJ_COUNT-1:0] wb_cmd_adj_is_local_i
     , input logic [MAX_ADJ_COUNT-1:0][X_CORD_W-1:0] wb_cmd_adj_neighbor_xs_i
@@ -122,6 +134,8 @@ module gbp_pe
   logic                 tx_fetch_resp_ready;
   logic [NODE_ID_W-1:0] tx_fetch_resp_node_id;
   logic [NODE_ID_W-1:0] tx_fetch_resp_consumer_node_id;
+  logic [x_cord_width_p-1:0] tx_fetch_resp_target_x;
+  logic [y_cord_width_p-1:0] tx_fetch_resp_target_y;
   logic                 tx_fetch_resp_is_factor;
   logic [STATE_WORDS_W-1:0] tx_fetch_resp_state_words;
   logic [data_width_p-1:0]  tx_fetch_resp_data;
@@ -196,6 +210,8 @@ module gbp_pe
     ,.tx_fetch_resp_ready_o(tx_fetch_resp_ready)
     ,.tx_fetch_resp_node_id_i(tx_fetch_resp_node_id)
     ,.tx_fetch_resp_consumer_node_id_i(tx_fetch_resp_consumer_node_id)
+    ,.tx_fetch_resp_target_x_i(tx_fetch_resp_target_x)
+    ,.tx_fetch_resp_target_y_i(tx_fetch_resp_target_y)
     ,.tx_fetch_resp_is_factor_i(tx_fetch_resp_is_factor)
     ,.tx_fetch_resp_state_words_i(tx_fetch_resp_state_words)
     ,.tx_fetch_resp_data_i(tx_fetch_resp_data)
@@ -246,6 +262,7 @@ module gbp_pe
   logic [STATE_WORDS_W-1:0] ctrl_cmd_state_words;
   logic [SPM_ADDR_W-1:0]  ctrl_cmd_state_base;
   logic [MAX_ADJ_COUNT-1:0][DOF_W-1:0] ctrl_cmd_neighbor_dofs;
+  logic [MAX_ADJ_COUNT-1:0][SPM_ADDR_W-1:0] ctrl_cmd_msg_bases;
 
   logic [ADJ_COUNT_W-1:0] ctrl_wb_adj_count;
   logic [MAX_ADJ_COUNT-1:0][NODE_ID_W-1:0] ctrl_wb_adj_neighbor_ids;
@@ -267,16 +284,19 @@ module gbp_pe
   logic                 ctrl_adj_is_local;
   logic                 ctrl_adj_last;
   logic [ADJ_COUNT_W-1:0] ctrl_adj_edge_idx;
+  logic [ADJ_COUNT_W-1:0] ctrl_adj_msg_slot;
+  logic [DOF_W-1:0]       ctrl_adj_neighbor_dof;
+  logic [NODE_ID_W-1:0]   ctrl_adj_current_node_id;
+  logic                   ctrl_adj_current_is_factor;
+  logic                   fetch_remote_base_valid;
+  logic [NODE_ID_W-1:0]   fetch_remote_base_consumer_node_id;
+  logic [ADJ_COUNT_W-1:0] fetch_remote_base_edge_idx;
+  logic [SPM_ADDR_W-1:0]  fetch_remote_base_addr;
 
   logic                 ctrl_spm_rd_valid;
   logic                 ctrl_spm_rd_ready;
   logic [SPM_ADDR_W-1:0] ctrl_spm_rd_addr;
   logic [BEAT_BITS-1:0] ctrl_spm_rd_data;
-
-  logic                 ctrl_local_valid;
-  logic                 ctrl_local_ready;
-  logic [FP32_W-1:0]   ctrl_local_data;
-  logic                 ctrl_local_last;
 
   logic                 ctrl_reset_valid;
   logic [NODE_ID_W-1:0] ctrl_reset_node_id;
@@ -287,13 +307,22 @@ module gbp_pe
   // Signals for reverse_index_lookup -> control_subsystem
   logic                 ri_affected_valid;
   logic [NODE_ID_W-1:0] ri_affected_local_id;
+  logic                 local_affected_valid;
+  logic [NODE_ID_W-1:0] local_affected_node_id;
 
-  gbp_pe_control_subsystem u_control_subsystem (
+  gbp_pe_control_subsystem #(
+    .EXPLICIT_START_ONLY(explicit_start_only_p != 0),
+    .READ_LOCAL_STATE_STREAM(1'b0)
+  ) u_control_subsystem (
     .clk(clk_i)
     ,.rst_n(rst_n)
     ,.node_ready_i(ctrl_node_ready)
-    ,.affected_valid_i(ri_affected_valid)
-    ,.affected_local_id_i(ri_affected_local_id)
+    ,.start_valid_i(sys_start_valid_i)
+    ,.start_ready_o(sys_start_ready_o)
+    ,.start_node_id_i(sys_start_node_id_i)
+    ,.start_is_factor_i(sys_start_is_factor_i)
+    ,.affected_valid_i(ri_affected_valid | local_affected_valid)
+    ,.affected_local_id_i(local_affected_valid ? local_affected_node_id : ri_affected_local_id)
     ,.wb_done_i(ctrl_wb_done)
     ,.cmd_valid_o(ctrl_cmd_valid)
     ,.cmd_ready_i(ctrl_cmd_ready)
@@ -304,6 +333,7 @@ module gbp_pe
     ,.cmd_state_words_o(ctrl_cmd_state_words)
     ,.cmd_state_base_o(ctrl_cmd_state_base)
     ,.cmd_neighbor_dofs_o(ctrl_cmd_neighbor_dofs)
+    ,.cmd_msg_bases_o(ctrl_cmd_msg_bases)
     ,.wb_adj_count_o(ctrl_wb_adj_count_ctrl)
     ,.wb_adj_neighbor_ids_o(ctrl_wb_adj_neighbor_ids_ctrl)
     ,.wb_adj_neighbor_xs_o(ctrl_wb_adj_neighbor_xs_ctrl)
@@ -317,6 +347,14 @@ module gbp_pe
     ,.adj_is_local_o(ctrl_adj_is_local)
     ,.adj_last_o(ctrl_adj_last)
     ,.adj_edge_idx_o(ctrl_adj_edge_idx)
+    ,.adj_msg_slot_o(ctrl_adj_msg_slot)
+    ,.adj_neighbor_dof_o(ctrl_adj_neighbor_dof)
+    ,.adj_current_node_id_o(ctrl_adj_current_node_id)
+    ,.adj_current_is_factor_o(ctrl_adj_current_is_factor)
+    ,.remote_base_valid_i(fetch_remote_base_valid)
+    ,.remote_base_consumer_node_id_i(fetch_remote_base_consumer_node_id)
+    ,.remote_base_edge_idx_i(fetch_remote_base_edge_idx)
+    ,.remote_base_addr_i(fetch_remote_base_addr)
     ,.reset_valid_i(ctrl_reset_valid)
     ,.reset_node_id_i(ctrl_reset_node_id)
     ,.reset_is_factor_i(ctrl_reset_is_factor)
@@ -341,10 +379,13 @@ module gbp_pe
     ,.spm_rd_ready_i(ctrl_spm_rd_ready)
     ,.spm_rd_addr_o(ctrl_spm_rd_addr)
     ,.spm_rd_data_i(ctrl_spm_rd_data)
-    ,.local_valid_o(ctrl_local_valid)
-    ,.local_ready_i(ctrl_local_ready)
-    ,.local_data_o(ctrl_local_data)
-    ,.local_last_o(ctrl_local_last)
+    // The descriptor-driven compute path reads operands directly from SPM.
+    // Drain the legacy local-neighbor stream; it is not part of the current
+    // top-level compute path.
+    ,.local_valid_o()
+    ,.local_ready_i(1'b1)
+    ,.local_data_o()
+    ,.local_last_o()
     ,.my_x_i(my_x_gbp)
     ,.my_y_i(my_y_gbp)
   );
@@ -360,6 +401,7 @@ module gbp_pe
   logic [X_CORD_W-1:0]  fetch_tx_fetch_req_target_x;
   logic [Y_CORD_W-1:0]  fetch_tx_fetch_req_target_y;
   logic [TXN_ID_W-1:0]  fetch_tx_fetch_req_txn_id;
+  logic [1:0]           fetch_tx_fetch_req_store_idx;
 
   logic                 fetch_spm_rd_valid;
   logic                 fetch_spm_rd_ready;
@@ -371,11 +413,6 @@ module gbp_pe
   logic [SPM_ADDR_W-1:0] fetch_spm_wr_addr;
   logic [BEAT_BITS-1:0] fetch_spm_wr_data;
   logic [WSTRB_W-1:0]   fetch_spm_wr_wstrb;
-
-  logic                 fetch_remote_valid;
-  logic                 fetch_remote_ready;
-  logic [data_width_p-1:0] fetch_remote_data;
-  logic                 fetch_remote_last;
 
   gbp_pe_fetch_subsystem u_fetch_subsystem (
     .clk(clk_i)
@@ -394,11 +431,19 @@ module gbp_pe
     ,.adj_is_local_i(ctrl_adj_is_local)
     ,.adj_last_i(ctrl_adj_last)
     ,.adj_edge_idx_i(ctrl_adj_edge_idx)
-    ,.adj_current_node_id_i(ctrl_cmd_node_id)
+    ,.adj_msg_slot_i(ctrl_adj_msg_slot)
+    ,.adj_neighbor_dof_i(ctrl_adj_neighbor_dof)
+    ,.adj_current_node_id_i(ctrl_adj_current_node_id)
+    ,.adj_current_is_factor_i(ctrl_adj_current_is_factor)
+    ,.remote_base_valid_o(fetch_remote_base_valid)
+    ,.remote_base_consumer_node_id_o(fetch_remote_base_consumer_node_id)
+    ,.remote_base_edge_idx_o(fetch_remote_base_edge_idx)
+    ,.remote_base_addr_o(fetch_remote_base_addr)
     ,.node_ready_o(ctrl_node_ready)
     ,.reset_valid_i(ctrl_reset_valid)
     ,.reset_node_id_i(ctrl_reset_node_id)
     ,.reset_is_factor_i(ctrl_reset_is_factor)
+    ,.clear_staging_i(1'b0)
     ,.tx_fetch_req_valid_o(fetch_tx_fetch_req_valid)
     ,.tx_fetch_req_ready_i(fetch_tx_fetch_req_ready)
     ,.tx_fetch_req_target_node_id_o(fetch_tx_fetch_req_target_node_id)
@@ -407,6 +452,7 @@ module gbp_pe
     ,.tx_fetch_req_target_x_o(fetch_tx_fetch_req_target_x)
     ,.tx_fetch_req_target_y_o(fetch_tx_fetch_req_target_y)
     ,.tx_fetch_req_txn_id_o(fetch_tx_fetch_req_txn_id)
+    ,.tx_fetch_req_store_idx_o(fetch_tx_fetch_req_store_idx)
     ,.rx_fetch_resp_valid_i(rx_fetch_resp_valid_mux)
     ,.rx_fetch_resp_is_factor_i(rx_fetch_resp_is_factor_mux)
     ,.rx_fetch_resp_state_words_i(rx_fetch_resp_state_words_mux)
@@ -426,10 +472,13 @@ module gbp_pe
     ,.spm_wr_addr_o(fetch_spm_wr_addr)
     ,.spm_wr_data_o(fetch_spm_wr_data)
     ,.spm_wr_wstrb_o(fetch_spm_wr_wstrb)
-    ,.remote_valid_o(fetch_remote_valid)
-    ,.remote_ready_i(fetch_remote_ready)
-    ,.remote_data_o(fetch_remote_data)
-    ,.remote_last_o(fetch_remote_last)
+    // Remote data is written into SPM by the fetch subsystem.  The current
+    // compute path consumes it later through operand descriptors, not through
+    // this legacy stream.
+    ,.remote_valid_o()
+    ,.remote_ready_i(1'b1)
+    ,.remote_data_o()
+    ,.remote_last_o()
     ,.batch_done_i(comp_batch_done)
   );
 
@@ -445,11 +494,7 @@ module gbp_pe
   logic [STATE_WORDS_W-1:0] comp_cmd_state_words;
   logic [SPM_ADDR_W-1:0]  comp_cmd_state_base;
   logic [MAX_ADJ_COUNT-1:0][DOF_W-1:0] comp_cmd_neighbor_dofs;
-
-  logic                 comp_ns_valid;
-  logic                 comp_ns_ready;
-  logic [FP32_W-1:0]   comp_ns_data;
-  logic                 comp_ns_last;
+  logic [MAX_ADJ_COUNT-1:0][SPM_ADDR_W-1:0] comp_cmd_msg_bases;
 
   logic                 comp_spm_rd0_valid;
   logic                 comp_spm_rd0_ready;
@@ -479,6 +524,7 @@ module gbp_pe
   assign comp_cmd_dof          = wb_cmd_dof_i;
   assign comp_cmd_adj_count    = wb_cmd_adj_count_i;
   assign comp_cmd_neighbor_dofs = wb_cmd_neighbor_dofs_i;
+  assign comp_cmd_msg_bases     = wb_cmd_msg_bases_i;
 
   assign comp_cmd_state_words  = wb_cmd_state_words_i;
   assign comp_cmd_state_base   = SPM_ADDR_W'(wb_cmd_node_id_i) << 4;
@@ -500,8 +546,8 @@ module gbp_pe
   //   - fetch subsystem auto-generates FETCH_REQUESTs after NOTIFICATIONs
   //   - testbench can inject FETCH_RESPONSEs via wb_inject_fetch_resp_* ports
   assign ctrl_cmd_ready        = 1'b0;
-  // ctrl_adj_ready, ctrl_spm_rd_ready, ctrl_local_ready, ctrl_wb_done,
-  // ctrl_node_ready remain driven by their respective submodules.
+  // ctrl_adj_ready, ctrl_spm_rd_ready, ctrl_wb_done, and ctrl_node_ready
+  // remain driven by their respective submodules.
   assign ctrl_wb_adj_count     = wb_cmd_adj_count_i;
   assign ctrl_wb_adj_is_local  = wb_cmd_adj_is_local_i;
   assign ctrl_wb_adj_neighbor_ids = '0;
@@ -539,6 +585,7 @@ module gbp_pe
   assign comp_cmd_state_words  = ctrl_cmd_state_words;
   assign comp_cmd_state_base   = ctrl_cmd_state_base;
   assign comp_cmd_neighbor_dofs = ctrl_cmd_neighbor_dofs;
+  assign comp_cmd_msg_bases     = ctrl_cmd_msg_bases;
   assign ctrl_cmd_ready        = comp_cmd_ready;
   assign ctrl_wb_adj_count     = ctrl_wb_adj_count_ctrl;
   assign ctrl_wb_adj_is_local  = ctrl_wb_adj_is_local_ctrl;
@@ -582,10 +629,11 @@ module gbp_pe
     ,.cmd_state_words_i(comp_cmd_state_words)
     ,.cmd_state_base_i(comp_cmd_state_base)
     ,.cmd_neighbor_dofs_i(comp_cmd_neighbor_dofs)
-    ,.ns_valid_i(comp_ns_valid)
-    ,.ns_ready_o(comp_ns_ready)
-    ,.ns_data_i(comp_ns_data)
-    ,.ns_last_i(comp_ns_last)
+    ,.cmd_msg_bases_i(comp_cmd_msg_bases)
+    ,.ns_valid_i(1'b0)
+    ,.ns_ready_o()
+    ,.ns_data_i('0)
+    ,.ns_last_i(1'b0)
     ,.spm_rd0_valid_o(comp_spm_rd0_valid)
     ,.spm_rd0_ready_i(comp_spm_rd0_ready)
     ,.spm_rd0_addr_o(comp_spm_rd0_addr)
@@ -603,29 +651,6 @@ module gbp_pe
     ,.done_node_id_o(comp_done_node_id)
     ,.done_is_factor_o(comp_done_is_factor)
     ,.batch_done_o(comp_batch_done)
-  );
-
-  // ========================================================================
-  // Neighbor State Accumulator
-  // ========================================================================
-  neighbor_state_accumulator u_accumulator (
-    .clk_i(clk_i)
-    ,.rst_n_i(rst_n)
-    ,.local_valid_i(ctrl_local_valid)
-    ,.local_ready_o(ctrl_local_ready)
-    ,.local_data_i(ctrl_local_data)
-    ,.local_last_i(ctrl_local_last)
-    ,.remote_valid_i(fetch_remote_valid)
-    ,.remote_ready_o(fetch_remote_ready)
-    ,.remote_data_i(fetch_remote_data)
-    ,.remote_last_i(fetch_remote_last)
-    ,.out_valid_o(comp_ns_valid)
-    ,.out_ready_i(comp_ns_ready)
-    ,.out_data_o(comp_ns_data)
-    ,.out_last_o(comp_ns_last)
-    ,.start_i(ctrl_cmd_valid && comp_cmd_ready)
-    ,.has_remote_i(~&ctrl_wb_adj_is_local)
-    ,.accumulator_done_o()
   );
 
   // ========================================================================
@@ -659,6 +684,8 @@ module gbp_pe
     ,.reset_valid_o(ctrl_reset_valid)
     ,.reset_node_id_o(ctrl_reset_node_id)
     ,.reset_is_factor_o(ctrl_reset_is_factor)
+    ,.local_affected_valid_o(local_affected_valid)
+    ,.local_affected_node_id_o(local_affected_node_id)
     ,.wb_done_o(ctrl_wb_done)
   );
 
@@ -781,7 +808,7 @@ module gbp_pe
   assign tx_fetch_req_target_x        = x_cord_width_p'(fetch_tx_fetch_req_target_x);
   assign tx_fetch_req_target_y        = y_cord_width_p'(fetch_tx_fetch_req_target_y);
   assign tx_fetch_req_txn_id          = fetch_tx_fetch_req_txn_id;
-  assign tx_fetch_req_store_idx       = '0; // single STAGING store
+  assign tx_fetch_req_store_idx       = fetch_tx_fetch_req_store_idx;
 
   // ========================================================================
   // Pull Server — serves FETCH_REQUEST from other PEs
@@ -810,6 +837,8 @@ module gbp_pe
     ,.tx_fetch_resp_ready_i(tx_fetch_resp_ready)
     ,.tx_fetch_resp_node_id_o(tx_fetch_resp_node_id)
     ,.tx_fetch_resp_consumer_node_id_o(tx_fetch_resp_consumer_node_id)
+    ,.tx_fetch_resp_target_x_o(tx_fetch_resp_target_x)
+    ,.tx_fetch_resp_target_y_o(tx_fetch_resp_target_y)
     ,.tx_fetch_resp_is_factor_o(tx_fetch_resp_is_factor)
     ,.tx_fetch_resp_state_words_o(tx_fetch_resp_state_words)
     ,.tx_fetch_resp_data_o(tx_fetch_resp_data)
@@ -817,6 +846,10 @@ module gbp_pe
     ,.tx_fetch_resp_last_o(tx_fetch_resp_last)
     ,.tx_fetch_resp_txn_id_o(tx_fetch_resp_txn_id)
   );
+
+  assign sys_done_valid_o     = comp_done_valid;
+  assign sys_done_node_id_o   = comp_done_node_id;
+  assign sys_done_is_factor_o = comp_done_is_factor;
 
   // ========================================================================
   // Barrier (unused)

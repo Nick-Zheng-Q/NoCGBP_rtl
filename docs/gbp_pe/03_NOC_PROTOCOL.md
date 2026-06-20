@@ -7,7 +7,7 @@ GBP messages are transported over the manycore NoC using `e_remote_store` operat
 | Message | Mailbox Address | Payload | Purpose |
 |---------|----------------|---------|---------|
 | NOTIFICATION | `MBX_NOTIFICATION` | `{is_factor, source_node_id, target_node_id}` | Tell consumer "my state changed" |
-| FETCH_REQUEST | `MBX_FETCH_REQ_*` (×3 stores) | `{is_factor, consumer_id}`, `{target_node_id}`, `{txn_id}` | Consumer requests current state |
+| FETCH_REQUEST | `MBX_FETCH_REQ_0` | `{is_factor, txn_id, target_node_id, consumer_node_id}` | Consumer requests current state |
 | FETCH_RESPONSE | `MBX_RESP_META` + `MBX_RESP_DATA`×N + `MBX_RESP_DONE` | metadata, data words, done signal | Producer sends requested state |
 
 All messages use `op = e_remote_store` in the `bsg_manycore_packet_s` format. See Section 6 for address map details.
@@ -52,44 +52,30 @@ NoC Adapter decodes in_addr == GBP_BASE_ADDR + MBX_NOTIFICATION:
 
 ## 3. Fetch Request
 
-Consumer requests current state from producer. Uses 3 stores to carry all required fields.
+Consumer requests current state from producer. The current RTL uses one store so requests from multiple source PEs cannot interleave partial fields at the producer.
 
-### 3.1 Store Format (3-store sequence)
+### 3.1 Store Format
 
-**Store 1:**
 ```
 op      = e_remote_store
 dst_x   = producer PE x_cord
 dst_y   = producer PE y_cord
 addr    = GBP_BASE_ADDR + MBX_FETCH_REQ_0
-payload = {is_factor, consumer_node_id[NODE_ID_W-1:0]}
+payload[NODE_ID_W-1:0]           = consumer_node_id
+payload[2*NODE_ID_W-1:NODE_ID_W] = target_node_id
+payload[2*NODE_ID_W +: TXN_ID_W] = txn_id
+payload[2*NODE_ID_W+TXN_ID_W]    = is_factor
 ```
 
-**Store 2:**
-```
-op      = e_remote_store (same destination)
-addr    = GBP_BASE_ADDR + MBX_FETCH_REQ_1
-payload = {target_node_id[NODE_ID_W-1:0]}
-```
-
-**Store 3:**
-```
-op      = e_remote_store (same destination)
-addr    = GBP_BASE_ADDR + MBX_FETCH_REQ_2
-payload = {txn_id[TXN_ID_W-1:0]}
-```
-
-`txn_id` is assigned by ScoreboardPrefetcher at request time. It is the global edge index within the per-PE scoreboard array. Used by Response Collector for STAGING lookup and by ScoreboardPrefetcher for edge matching on completion.
+`txn_id` is assigned by ScoreboardPrefetcher at request time. In the current RTL it is the STAGING entry id for the remote source. Response Collector derives the STAGING base from this id, and ScoreboardPrefetcher uses completion for this id to release every consumer edge waiting on the same remote source.
 
 ### 3.2 Send Logic (ScoreboardPrefetcher, on notification receipt)
 
 ```
 for each edge with state == NOTIFIED:
     (dst_x, dst_y) = edge.source_x, edge.source_y
-    txn_id = edge.edge_index   // per-node edge index
-    send store1(addr=MBX_FETCH_REQ_0, payload={is_factor, consumer_id}, dst=(dst_x, dst_y))
-    send store2(addr=MBX_FETCH_REQ_1, payload={target_id}, dst=(dst_x, dst_y))
-    send store3(addr=MBX_FETCH_REQ_2, payload={txn_id}, dst=(dst_x, dst_y))
+    txn_id = staging_entry_id  // fixed STAGING entry for this remote source
+    send store(addr=MBX_FETCH_REQ_0, payload={is_factor, txn_id, target_id, consumer_id}, dst=(dst_x, dst_y))
     edge.state = IN_FLIGHT
     add to Scoreboard
 ```
@@ -97,11 +83,9 @@ for each edge with state == NOTIFIED:
 ### 3.3 Receive Logic (on producer PE)
 
 ```
-NoC Adapter decodes in_addr:
-  MBX_FETCH_REQ_0:     latch {is_factor, consumer_node_id}
-  MBX_FETCH_REQ_1:     latch {target_node_id}
-  MBX_FETCH_REQ_2:     latch {txn_id}
-  → All three latched: assert rx_fetch_req_valid to Pull Server
+NoC Adapter decodes in_addr == MBX_FETCH_REQ_0:
+  → latch {is_factor, txn_id, target_node_id, consumer_node_id}
+  → assert rx_fetch_req_valid to Pull Server from the skid entry
   → Pull Server queues request for processing (max 1 per cycle)
   → txn_id is echoed in FETCH_RESPONSE for consumer-side matching
 ```
@@ -152,11 +136,11 @@ addr    = GBP_BASE_ADDR + MBX_RESP_DONE
 payload = {txn_id[TXN_ID_W-1:0], node_id[NODE_ID_W-1:0], consumer_node_id[NODE_ID_W-1:0]}
 ```
 
-Consumer uses `txn_id` to directly index into the ScoreboardPrefetcher edge array and STAGING transaction table. `node_id + consumer_node_id` are carried for debug/validation.
+Consumer uses `txn_id` as the STAGING entry id. `node_id + consumer_node_id` are carried for debug/validation.
 
 **Signal semantics:**
 - `rx_fetch_resp_done_valid`: asserted when NoC Adapter decodes a store to `MBX_RESP_DONE` address
-- `rx_fetch_resp_txn_id`: extracted from payload, used for edge matching and STAGING lookup
+- `rx_fetch_resp_txn_id`: carried in response metadata/done payloads, used as the STAGING entry id
 - This signal triggers `complete_valid` in Response Collector, which notifies ScoreboardPrefetcher
 
 ### 4.4 Total Store Count
@@ -201,7 +185,7 @@ PE_A updates node N:
 PE_B wants to update node M (adjacent to N on PE_A):
   1. ScoreboardPrefetcher receives NOTIFICATION from NoC Adapter.
      → Record on edge(M, N): notification = true.
-  2. Prefetcher issues FETCH_REQUEST via NoC Adapter (3 stores to MBX_FETCH_REQ_*).
+  2. Prefetcher issues FETCH_REQUEST via NoC Adapter (one store to MBX_FETCH_REQ_0).
      → edge(M, N): in_flight = true, notification = false.
      → txn_id = edge_index(M, N).
      → Add Scoreboard entry.
@@ -252,9 +236,9 @@ Base: GBP_BASE_ADDR = 0x1000
 Offset  Size   Name                 Direction    Description
 ------  ----   ----                 ---------    -----------
 0x00    4B     MBX_NOTIFICATION     RX           Notification mailbox
-0x04    4B     MBX_FETCH_REQ_0      RX           Fetch request store 1: {is_factor, consumer_node_id}
-0x08    4B     MBX_FETCH_REQ_1      RX           Fetch request store 2: {target_node_id}
-0x0C    4B     MBX_FETCH_REQ_2      RX           Fetch request store 3: {txn_id}
+0x04    4B     MBX_FETCH_REQ_0      RX           Fetch request: {is_factor, txn_id, target_node_id, consumer_node_id}
+0x08    4B     MBX_FETCH_REQ_1      RX           Reserved
+0x0C    4B     MBX_FETCH_REQ_2      RX           Reserved
 0x10    4B     MBX_RESP_META        RX           Response metadata (header)
 0x14    4B     MBX_RESP_DATA        RX           Response data (streamed)
 0x18    4B     MBX_RESP_DONE        RX           Response complete signal
@@ -284,18 +268,9 @@ op      = e_remote_store
 dst_x   = producer PE x_cord
 dst_y   = producer PE y_cord
 addr    = GBP_BASE_ADDR + MBX_FETCH_REQ_0
-payload = {is_factor, consumer_node_id[NODE_ID_W-1:0]}
-
-// target_node_id and txn_id sent in subsequent stores (see Section 3.1)
+payload = {is_factor, txn_id, target_node_id, consumer_node_id}
 ```
 
-Since `payload` is only 32 bits and FETCH_REQUEST needs multiple fields, use a 3-store sequence:
-
-```
-Store 1: addr = MBX_FETCH_REQ_0, payload = {is_factor, consumer_node_id}
-Store 2: addr = MBX_FETCH_REQ_1, payload = {target_node_id}
-Store 3: addr = MBX_FETCH_REQ_2, payload = {txn_id}
-```
 
 #### 6.3.3 FETCH_RESPONSE (multi-store)
 
@@ -319,7 +294,7 @@ Store N+1: addr = GBP_BASE_ADDR + MBX_RESP_DATA, payload = word[N-1]
 Store N+2: addr = GBP_BASE_ADDR + MBX_RESP_DONE, payload = {txn_id, node_id, consumer_node_id}
 ```
 
-The consumer PE uses repeated writes to `MBX_RESP_DATA` to stream data words. The `MBX_RESP_DONE` write signals completion and carries `txn_id` for direct edge/STAGING lookup.
+The consumer PE uses repeated writes to `MBX_RESP_DATA` to stream data words. `MBX_RESP_META` carries `txn_id` so Response Collector can choose the STAGING base before data arrives. `MBX_RESP_DONE` carries the same `txn_id` for completion.
 
 ### 6.4 Message Decoding (RX Path)
 

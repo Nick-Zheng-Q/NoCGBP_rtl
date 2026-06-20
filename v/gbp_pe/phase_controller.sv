@@ -48,21 +48,19 @@ module phase_controller
     end else begin
       no_schedulable_nodes_r <= no_schedulable_nodes_i;
 
-      // Clear visited mask whenever no_schedulable_nodes is asserted
-      // (matches original behavior; ensures mask is cleared even if
-      // sched_valid_i is still high from the previous cycle).
+      // Clear visited mask whenever no_schedulable_nodes is asserted.
+      // The phase switch is a boundary between passes, so a held scheduler
+      // output from the old pass must not re-mark the old node in the same
+      // cycle that the mask is cleared.
       if (no_schedulable_nodes_i) begin
         visited_mask_r <= '0;
+      end else if (sched_valid_i) begin
+        visited_mask_r[sched_node_id_i] <= 1'b1;
       end
 
       // Toggle phase only on rising edge of no_schedulable_nodes
       if (no_schedulable_nodes_i && !no_schedulable_nodes_r) begin
         phase_factor_r <= ~phase_factor_r;
-      end
-
-      // Track visited nodes (overrides the clear for the scheduled node)
-      if (sched_valid_i) begin
-        visited_mask_r[sched_node_id_i] <= 1'b1;
       end
     end
   end

@@ -146,9 +146,9 @@ Step 3: Stream RevEntryArray (rev_len cycles)
 
 ### 2.4 ScoreboardPrefetcher (Outstanding Pull Tracker)
 
-This module serves dual purpose: outstanding fetch tracker and node readiness arbiter.
+This module tracks remote source fetches, returns staged-message bases to the control path, and arbitrates node readiness.
 
-Coordinates with STAGING Allocator (inside Response Collector) before issuing pull requests. Both must agree: scoreboard has space AND STAGING has reservation.
+It keeps a tag table for staged remote sources. A remote edge that hits a valid tag reuses the existing STAGING entry. A remote edge that hits a filling tag waits for the in-flight fetch. A miss allocates a STAGING entry and issues one FETCH_REQUEST for that remote source.
 
 **Per-edge state fields:**
 
@@ -159,7 +159,8 @@ typedef struct packed {
     logic [NODE_ID_W-1:0]  source_node;   // neighbor node ID (target of fetch)
     logic [X_CORD_W-1:0]   source_x;      // NoC x coordinate of producer's PE
     logic [Y_CORD_W-1:0]   source_y;      // NoC y coordinate of producer's PE
-    logic                  is_factor;     // phase type from NOTIFICATION
+    logic                  is_factor;     // remote source type
+    logic [STAGING_ENTRY_ID_W-1:0] entry_id; // STAGING entry for this remote source
 } edge_entry_t;
 ```
 
@@ -190,14 +191,14 @@ capacity: SCOREBOARD_DEPTH         // max concurrent edges tracked
      increment node_pending
 2. issue_fetches():
    scan edge table for NOTIFIED edges
-   if scoreboard not full and staging available:
-     issue FETCH_REQUEST
+   if staging entry is available:
+     issue FETCH_REQUEST with txn_id = entry_id
      edge: NOTIFIED → IN_FLIGHT
      increment scoreboard occupancy
 3. on_fetch_complete(txn_id):
-   edge: IN_FLIGHT → READY
-   decrement scoreboard occupancy
-   decrement node_pending
+   entry_id = txn_id
+   mark every IN_FLIGHT edge with this entry_id READY
+   decrement scoreboard occupancy and each waiting consumer node's pending count
    if node_pending == 0: node_ready = 1
 4. reset_edges_after_compute(node_index):
    clear all edges for this node from table
@@ -242,8 +243,8 @@ Max fetch requests processed per cycle: 1. Pull Server FSM: IDLE → LOOKUP → 
 Receives FETCH_RESPONSE from NoC Adapter and **writes to STAGING region** of SPM. Uses batched staging with conservative reservation.
 
 ```
-1. Receive metadata store (MBX_RESP_META): {is_factor, state_words}.
-2. Allocate STAGING block: txn_table[txn_id].base = staging_bump; staging_bump += align2(state_words).
+1. Receive metadata store (MBX_RESP_META): {is_factor, txn_id, state_words}.
+2. Compute STAGING base from `txn_id`: `STAGING_BASE_WORD + txn_id * STAGING_ENTRY_WORDS`.
 3. Receive data stores (MBX_RESP_DATA × state_words): write each word to SPM[base + word_idx].
 4. Receive done store (MBX_RESP_DONE): {txn_id, node_id, consumer_node_id}.
 5. Notify ScoreboardPrefetcher: assert complete_valid with complete_txn_id, complete_node_id, complete_consumer_node_id.
@@ -251,7 +252,7 @@ Receives FETCH_RESPONSE from NoC Adapter and **writes to STAGING region** of SPM
 7. After batch compute: reset staging_bump to staging_base.
 ```
 
-STAGING allocation happens when PULL_RESP_HDR arrives (not when pull request is issued). Space is reserved conservatively at request time.
+The current RTL assigns a fixed STAGING entry before the fetch request is issued. Response Collector uses the response metadata `txn_id` to derive the write base, so response data and the compute descriptor use the same SPM address.
 
 ### 2.8 Neighbor State Accumulator
 

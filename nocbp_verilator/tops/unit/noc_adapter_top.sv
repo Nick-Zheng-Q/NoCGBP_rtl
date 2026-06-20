@@ -27,6 +27,8 @@ module noc_adapter_top (
     , input  logic        tx_fetch_resp_valid_i
     , input  logic [12:0] tx_fetch_resp_node_id_i
     , input  logic [12:0] tx_fetch_resp_consumer_node_id_i
+    , input  logic [2:0]  tx_fetch_resp_target_x_i
+    , input  logic [2:0]  tx_fetch_resp_target_y_i
     , input  logic        tx_fetch_resp_is_factor_i
     , input  logic [3:0]  tx_fetch_resp_state_words_i
     , input  logic [31:0] tx_fetch_resp_data_i
@@ -90,7 +92,7 @@ module noc_adapter_top (
   localparam int y_cord_width_lp = 3;
   localparam int data_width_lp   = 32;
   localparam int addr_width_lp   = 16;
-  localparam int NODE_ID_W_lp    = 13;
+  localparam int NODE_ID_W_lp    = 10;
   localparam int STATE_WORDS_W_lp = 4;
   localparam int SCOREBOARD_DEPTH_lp = 64;
   localparam int TXN_ID_W_lp     = $clog2(SCOREBOARD_DEPTH_lp);
@@ -190,6 +192,8 @@ module noc_adapter_top (
     ,.tx_fetch_resp_ready_o(tx_fetch_resp_ready_o)
     ,.tx_fetch_resp_node_id_i(tx_fetch_resp_node_id_i)
     ,.tx_fetch_resp_consumer_node_id_i(tx_fetch_resp_consumer_node_id_i)
+    ,.tx_fetch_resp_target_x_i(tx_fetch_resp_target_x_i)
+    ,.tx_fetch_resp_target_y_i(tx_fetch_resp_target_y_i)
     ,.tx_fetch_resp_is_factor_i(tx_fetch_resp_is_factor_i)
     ,.tx_fetch_resp_state_words_i(tx_fetch_resp_state_words_i)
     ,.tx_fetch_resp_data_i(tx_fetch_resp_data_i)

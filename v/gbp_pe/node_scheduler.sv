@@ -1,26 +1,38 @@
 // node_scheduler
-// Round-robin scheduler: selects first unvisited node that is ready or in pending queue.
+// Bitmap scheduler for autonomous GBP PE execution.
 //
-// v2 changes:
-//   - Removed discovery_mode and dirty_mask.
-//   - Added pending_queue FIFO fed by reverse_index_lookup.
-//   - Queue head has priority over round-robin scan.
+// Work source is not a FIFO.  Notifications set compact variable/factor
+// pending bits.  The scheduler round-robins over the current phase bitmap and
+// holds one selected node on a ready/valid output until the control pipeline
+// accepts it.
 
 module node_scheduler #(
     parameter int NUM_NODES = gbp_pkg::NUM_NODES_PER_PE,
     parameter int NODE_ID_W = gbp_pkg::NODE_ID_W,
+    parameter int LOCAL_VAR_CAP = gbp_pkg::LOCAL_VAR_CAP,
+    parameter int LOCAL_FAC_CAP = gbp_pkg::LOCAL_FAC_CAP,
+    parameter int VAR_NODE_BASE = gbp_pkg::VAR_NODE_BASE,
+    parameter int FAC_NODE_BASE = gbp_pkg::FAC_NODE_BASE,
     parameter int PENDING_Q_DEPTH = 16
 )(
     input  logic clk_i,
     input  logic rst_n_i,
 
     input  logic phase_factor_first_i,
+
+    // Legacy inputs kept for existing wrappers.  node_ready_i can still seed
+    // autonomous work in non-explicit tests; visited_mask_i is ignored because
+    // this module owns the compact visited bitmaps.
     input  logic [NUM_NODES-1:0] node_ready_i,
     input  logic [NUM_NODES-1:0] visited_mask_i,
 
-    // From reverse_index_lookup
+    // Affected node notification or explicit start.  affected_is_factor_i is
+    // used when the node id is outside the fixed var/factor ranges.
     input  logic                 affected_valid_i,
+    output logic                 affected_ready_o,
     input  logic [NODE_ID_W-1:0] affected_local_id_i,
+    input  logic                 affected_is_factor_i,
+    input  logic                 affected_force_legacy_i,
 
     input  logic sched_ready_i,
     output logic sched_valid_o,
@@ -28,114 +40,182 @@ module node_scheduler #(
     output logic sched_is_factor_o,
     output logic no_schedulable_nodes_o,
 
-    // Debug: queue overflow indication (sticky)
     output logic pending_q_overflow_o
 );
 
-  localparam Q_PTR_W = $clog2(PENDING_Q_DEPTH);
+  localparam int VAR_IDX_W = (LOCAL_VAR_CAP <= 1) ? 1 : $clog2(LOCAL_VAR_CAP);
+  localparam int FAC_IDX_W = (LOCAL_FAC_CAP <= 1) ? 1 : $clog2(LOCAL_FAC_CAP);
 
-  // =====================================================================
-  // Pending Queue (FIFO)
-  // =====================================================================
-  logic [NODE_ID_W-1:0] pending_q [PENDING_Q_DEPTH];
-  logic [Q_PTR_W:0]     q_wr_ptr, q_rd_ptr;
-  logic                 q_full, q_empty;
+  logic [LOCAL_VAR_CAP-1:0] var_valid_r, var_pending_r, var_visited_r;
+  logic [LOCAL_FAC_CAP-1:0] fac_valid_r, fac_pending_r, fac_visited_r;
+  logic [NUM_NODES-1:0] legacy_pending_r;
+  logic [NUM_NODES-1:0] legacy_is_factor_r;
+  logic [VAR_IDX_W-1:0] var_rr_r;
+  logic [FAC_IDX_W-1:0] fac_rr_r;
 
-  assign q_full  = (q_wr_ptr[Q_PTR_W] != q_rd_ptr[Q_PTR_W])
-                    && (q_wr_ptr[Q_PTR_W-1:0] == q_rd_ptr[Q_PTR_W-1:0]);
-  assign q_empty = (q_wr_ptr == q_rd_ptr);
+  wire affected_is_var_range_w = (affected_local_id_i >= NODE_ID_W'(VAR_NODE_BASE))
+                              && (affected_local_id_i <  NODE_ID_W'(FAC_NODE_BASE));
+  wire affected_is_fac_range_w = (affected_local_id_i >= NODE_ID_W'(FAC_NODE_BASE));
+  wire [VAR_IDX_W-1:0] affected_var_idx_w = VAR_IDX_W'(affected_local_id_i - NODE_ID_W'(VAR_NODE_BASE));
+  wire [FAC_IDX_W-1:0] affected_fac_idx_w = FAC_IDX_W'(affected_local_id_i - NODE_ID_W'(FAC_NODE_BASE));
+  wire accept_w = sched_valid_o && sched_ready_i;
 
-  // Sticky overflow flag: set when affected_valid arrives but queue is full
+  assign affected_ready_o = 1'b1;
+
+  logic [VAR_IDX_W-1:0] rr_var_selected;
+  logic                 rr_var_found;
+  logic [FAC_IDX_W-1:0] rr_fac_selected;
+  logic                 rr_fac_found;
+  logic [NODE_ID_W-1:0] rr_legacy_selected;
+  logic                 rr_legacy_found;
+
+  always_comb begin
+    rr_var_selected = '0;
+    rr_var_found = 1'b0;
+    for (int i = 0; i < LOCAL_VAR_CAP; i++) begin
+      logic [VAR_IDX_W-1:0] idx;
+      idx = var_rr_r + VAR_IDX_W'(i);
+      if (!rr_var_found && var_valid_r[idx] && var_pending_r[idx] && !var_visited_r[idx]
+          && !(accept_w && !sched_is_factor_o
+               && (sched_node_id_o == (NODE_ID_W'(VAR_NODE_BASE) + NODE_ID_W'(idx))))) begin
+        rr_var_found = 1'b1;
+        rr_var_selected = idx;
+      end
+    end
+  end
+
+  always_comb begin
+    rr_fac_selected = '0;
+    rr_fac_found = 1'b0;
+    for (int i = 0; i < LOCAL_FAC_CAP; i++) begin
+      logic [FAC_IDX_W-1:0] idx;
+      idx = fac_rr_r + FAC_IDX_W'(i);
+      if (!rr_fac_found && fac_valid_r[idx] && fac_pending_r[idx] && !fac_visited_r[idx]
+          && !(accept_w && sched_is_factor_o
+               && (sched_node_id_o == (NODE_ID_W'(FAC_NODE_BASE) + NODE_ID_W'(idx))))) begin
+        rr_fac_found = 1'b1;
+        rr_fac_selected = idx;
+      end
+    end
+  end
+
+
+  always_comb begin
+    rr_legacy_selected = '0;
+    rr_legacy_found = 1'b0;
+    for (int i = 0; i < NUM_NODES; i++) begin
+      if (!rr_legacy_found && legacy_pending_r[i]
+          && !(accept_w && (sched_node_id_o == NODE_ID_W'(i)))) begin
+        rr_legacy_found = 1'b1;
+        rr_legacy_selected = NODE_ID_W'(i);
+      end
+    end
+  end
+
+  wire selected_found_w = rr_legacy_found || (phase_factor_first_i ? rr_fac_found : rr_var_found);
+  wire [NODE_ID_W-1:0] selected_node_w = rr_legacy_found
+      ? rr_legacy_selected
+      : (phase_factor_first_i
+          ? (NODE_ID_W'(FAC_NODE_BASE) + NODE_ID_W'(rr_fac_selected))
+          : (NODE_ID_W'(VAR_NODE_BASE) + NODE_ID_W'(rr_var_selected)));
+  wire selected_is_factor_w = rr_legacy_found ? legacy_is_factor_r[rr_legacy_selected]
+                                               : phase_factor_first_i;
+
+  // The old overflow output now reports invalid affected ids.
   always_ff @(posedge clk_i) begin
     if (!rst_n_i) begin
       pending_q_overflow_o <= 1'b0;
-    end else if (affected_valid_i && q_full) begin
+    end else if (affected_valid_i && !affected_is_var_range_w && !affected_is_fac_range_w) begin
       pending_q_overflow_o <= 1'b1;
     end
   end
 
   always_ff @(posedge clk_i) begin
     if (!rst_n_i) begin
-      q_wr_ptr <= '0;
+      var_valid_r <= '0;
+      var_pending_r <= '0;
+      var_visited_r <= '0;
+      fac_valid_r <= '0;
+      fac_pending_r <= '0;
+      fac_visited_r <= '0;
+      legacy_pending_r <= '0;
+      legacy_is_factor_r <= '0;
+      var_rr_r <= '0;
+      fac_rr_r <= '0;
+      sched_valid_o <= 1'b0;
+      sched_node_id_o <= '0;
+      sched_is_factor_o <= 1'b0;
     end else begin
-      if (affected_valid_i && !q_full) begin
-        pending_q[q_wr_ptr[Q_PTR_W-1:0]] <= affected_local_id_i;
-        q_wr_ptr <= q_wr_ptr + 1;
+      // Legacy seed path for unit tests that drive node_ready_i directly.
+      // Autonomous system mode uses affected_valid_i notifications instead.
+      for (int i = 0; i < NUM_NODES; i++) begin
+        if (node_ready_i[i] && !visited_mask_i[i]) begin
+          legacy_pending_r[i] <= 1'b1;
+          legacy_is_factor_r[i] <= phase_factor_first_i;
+        end
+      end
+
+      if (affected_valid_i) begin
+        if (affected_force_legacy_i) begin
+          // Explicit host start path: preserve exact node id and requested
+          // node type.  This path is independent of the current phase so a
+          // host-started factor or variable cannot get stuck behind the other
+          // phase's compact bitmap.
+          legacy_pending_r[affected_local_id_i] <= 1'b1;
+          legacy_is_factor_r[affected_local_id_i] <= affected_is_factor_i;
+        end else if (affected_is_factor_i) begin
+          legacy_pending_r[affected_local_id_i] <= 1'b1;
+          legacy_is_factor_r[affected_local_id_i] <= 1'b1;
+        end else if (affected_is_var_range_w) begin
+          var_valid_r[affected_var_idx_w] <= 1'b1;
+          var_pending_r[affected_var_idx_w] <= 1'b1;
+        end else if (affected_is_fac_range_w) begin
+          fac_valid_r[affected_fac_idx_w] <= 1'b1;
+          fac_pending_r[affected_fac_idx_w] <= 1'b1;
+        end else begin
+          legacy_pending_r[affected_local_id_i] <= 1'b1;
+          legacy_is_factor_r[affected_local_id_i] <= affected_is_factor_i;
+        end
+      end
+
+      if (accept_w) begin
+        if (legacy_pending_r[sched_node_id_o]) begin
+          legacy_pending_r[sched_node_id_o] <= 1'b0;
+        end else if (sched_node_id_o >= NODE_ID_W'(FAC_NODE_BASE)) begin
+          fac_pending_r[FAC_IDX_W'(sched_node_id_o - NODE_ID_W'(FAC_NODE_BASE))] <= 1'b0;
+          fac_visited_r[FAC_IDX_W'(sched_node_id_o - NODE_ID_W'(FAC_NODE_BASE))] <= 1'b1;
+        end else if (sched_node_id_o >= NODE_ID_W'(VAR_NODE_BASE)) begin
+          var_pending_r[VAR_IDX_W'(sched_node_id_o - NODE_ID_W'(VAR_NODE_BASE))] <= 1'b0;
+          var_visited_r[VAR_IDX_W'(sched_node_id_o - NODE_ID_W'(VAR_NODE_BASE))] <= 1'b1;
+        end
+      end
+
+      // Phase boundary is detected from no eligible work and no held output.
+      if (no_schedulable_nodes_o) begin
+        if (phase_factor_first_i) begin
+          fac_visited_r <= '0;
+        end else begin
+          var_visited_r <= '0;
+        end
+      end
+
+      if (!sched_valid_o || sched_ready_i) begin
+        sched_valid_o <= selected_found_w;
+        sched_node_id_o <= selected_node_w;
+        sched_is_factor_o <= selected_is_factor_w;
+        if (selected_found_w) begin
+          if (!rr_legacy_found && phase_factor_first_i) begin
+            fac_rr_r <= rr_fac_selected + 1'b1;
+          end else if (!rr_legacy_found) begin
+            var_rr_r <= rr_var_selected + 1'b1;
+          end
+        end
       end
     end
   end
 
-  always_ff @(posedge clk_i) begin
-    if (!rst_n_i) begin
-      q_rd_ptr <= '0;
-    end else begin
-      if (sched_ready_i && !q_empty) begin
-        q_rd_ptr <= q_rd_ptr + 1;
-      end
-    end
-  end
+  assign no_schedulable_nodes_o = !sched_valid_o && !selected_found_w;
 
-  logic [NODE_ID_W-1:0] q_head;
-  assign q_head = pending_q[q_rd_ptr[Q_PTR_W-1:0]];
-
-  // Head valid only if not empty and not already visited
-  logic q_head_valid;
-  assign q_head_valid = !q_empty && !visited_mask_i[q_head];
-
-  // =====================================================================
-  // Round-robin fallback: scan for ready & unvisited nodes
-  // =====================================================================
-  logic [NODE_ID_W-1:0] next_index_r;
-  logic [NODE_ID_W-1:0] rr_selected;
-  logic                 rr_found;
-
-  always_comb begin
-    rr_selected = '0;
-    rr_found = 1'b0;
-    for (int i = 0; i < NUM_NODES; i++) begin
-      logic [NODE_ID_W-1:0] idx;
-      idx = next_index_r + NODE_ID_W'(i);
-      if (!rr_found && !visited_mask_i[idx] && node_ready_i[idx]) begin
-        rr_found = 1'b1;
-        rr_selected = idx;
-      end
-    end
-  end
-
-  // =====================================================================
-  // Output selection
-  // =====================================================================
-  logic [NODE_ID_W-1:0] selected_node;
-  logic                 found;
-
-  always_comb begin
-    if (q_head_valid) begin
-      selected_node = q_head;
-      found = 1'b1;
-    end else if (rr_found) begin
-      selected_node = rr_selected;
-      found = 1'b1;
-    end else begin
-      selected_node = '0;
-      found = 1'b0;
-    end
-  end
-
-  always_ff @(posedge clk_i) begin
-    if (!rst_n_i) begin
-      next_index_r   <= '0;
-      sched_valid_o  <= 1'b0;
-      sched_node_id_o<= '0;
-    end else begin
-      if (sched_ready_i) begin
-        next_index_r  <= selected_node + 1'b1;
-        sched_valid_o   <= found;
-        sched_node_id_o <= selected_node;
-      end
-    end
-  end
-
-  assign sched_is_factor_o = phase_factor_first_i;
-  assign no_schedulable_nodes_o = !found;
+  wire unused = ^visited_mask_i ^ affected_is_factor_i ^ affected_force_legacy_i;
 
 endmodule

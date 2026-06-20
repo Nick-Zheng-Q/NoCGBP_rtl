@@ -36,6 +36,7 @@ module metadata_scanner
     , output logic [X_CORD_W-1:0]  adj_neighbor_x_o
     , output logic [Y_CORD_W-1:0]  adj_neighbor_y_o
     , output logic [DOF_W-1:0]     adj_neighbor_dof_o
+    , output logic [ADJ_COUNT_W-1:0] adj_msg_slot_o
     , output logic                 adj_is_local_o
     , output logic                 adj_last_o
     , output logic [ADJ_COUNT_W-1:0] adj_edge_idx_o
@@ -101,6 +102,7 @@ module metadata_scanner
   logic [X_CORD_W-1:0]  adj_neighbor_x_r;
   logic [Y_CORD_W-1:0]  adj_neighbor_y_r;
   logic [DOF_W-1:0]     adj_neighbor_dof_r;
+  logic [ADJ_COUNT_W-1:0] adj_msg_slot_r;
 
   // SPM read request register
   logic                 spm_rd_pending_r;
@@ -110,8 +112,8 @@ module metadata_scanner
   // For simplicity, header_base = 0 (META region starts at address 0)
   wire [SPM_ADDR_W-1:0] header_addr_w = SPM_ADDR_W'(cmd_node_id_i) * HEADER_WORDS;
 
-  // AdjEntry address: adj_base + adj_idx
-  wire [SPM_ADDR_W-1:0] adj_addr_w = hdr_adj_base_r + SPM_ADDR_W'(adj_idx_r);
+  // AdjEntry address: adj_base + 2*adj_idx because each AdjEntry is one 64-bit beat.
+  wire [SPM_ADDR_W-1:0] adj_addr_w = hdr_adj_base_r + (SPM_ADDR_W'(adj_idx_r) << 1);
 
   // Local/remote classification
   wire is_local_w = (adj_neighbor_x_r == my_x_i) && (adj_neighbor_y_r == my_y_i);
@@ -127,6 +129,7 @@ module metadata_scanner
   assign adj_neighbor_x_o  = adj_neighbor_x_r;
   assign adj_neighbor_y_o  = adj_neighbor_y_r;
   assign adj_neighbor_dof_o = adj_neighbor_dof_r;
+  assign adj_msg_slot_o    = adj_msg_slot_r;
   assign adj_is_local_o    = is_local_w;
   assign adj_last_o        = (adj_idx_r == hdr_adj_count_r - 1);
   assign adj_edge_idx_o    = adj_idx_r;
@@ -154,6 +157,7 @@ module metadata_scanner
       adj_neighbor_x_r <= '0;
       adj_neighbor_y_r <= '0;
       adj_neighbor_dof_r <= '0;
+      adj_msg_slot_r <= '0;
     end else begin
       case (state_r)
         S_IDLE: begin
@@ -198,6 +202,7 @@ module metadata_scanner
             adj_neighbor_x_r   <= spm_rd_data_i[NODE_ID_W +: X_CORD_W];
             adj_neighbor_y_r   <= spm_rd_data_i[NODE_ID_W + X_CORD_W +: Y_CORD_W];
             adj_neighbor_dof_r <= spm_rd_data_i[NODE_ID_W + X_CORD_W + Y_CORD_W +: DOF_W];
+            adj_msg_slot_r     <= spm_rd_data_i[NODE_ID_W + X_CORD_W + Y_CORD_W + DOF_W +: ADJ_COUNT_W];
             state_r <= S_OUTPUT_ADJ;
           end
         end
@@ -210,7 +215,7 @@ module metadata_scanner
             end else begin
               // Next entry
               adj_idx_r <= adj_idx_r + 1;
-              spm_rd_addr_r <= hdr_adj_base_r + SPM_ADDR_W'(adj_idx_r + 1);
+              spm_rd_addr_r <= hdr_adj_base_r + (SPM_ADDR_W'(adj_idx_r + 1) << 1);
               spm_rd_pending_r <= 1'b1;
               state_r <= S_RD_ADJ;
             end

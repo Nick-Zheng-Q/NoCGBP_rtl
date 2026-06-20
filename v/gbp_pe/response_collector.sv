@@ -46,6 +46,8 @@ module response_collector
     // STAGING Allocator coordination (from ScoreboardPrefetcher)
     , input  logic                     staging_reserve_valid_i
     , input  logic [STATE_WORDS_W-1:0] staging_reserve_words_i
+    , input  logic [TXN_ID_W-1:0]      staging_reserve_txn_id_i
+    , input  logic [SPM_ADDR_W-1:0]    staging_reserve_base_i
     , output logic                     staging_reserve_ready_o
 
     // Batch control
@@ -70,18 +72,38 @@ module response_collector
   logic [STATE_WORDS_W-1:0] txn_words_r;
   logic [STATE_WORDS_W-1:0] txn_received_r;
   logic [TXN_ID_W-1:0]      txn_id_r;
+  logic                         drain_active_r;
+  logic [SPM_ADDR_W-1:0] txn_base_table_r [1 << TXN_ID_W];
+
+  // Complete only after the final staged SPM write has been accepted.
+  // Otherwise the control path can mark the consumer node ready in the same
+  // cycle that the last remote word is still being written.
+  logic                 done_pending_r;
+  logic [TXN_ID_W-1:0]  done_txn_id_r;
+  logic [NODE_ID_W-1:0] done_node_id_r;
+  logic [NODE_ID_W-1:0] done_consumer_node_id_r;
 
   // Data write state
   logic writing_r;
 
-  // 32 -> 64 beat assembly
+  // 32 -> 64 beat assembly plus a small beat FIFO.  The NoC RX path
+  // currently cannot be backpressured, so the collector must absorb a burst of
+  // response data beats while the SPM arbiter accepts writes.
   logic [DATA_WIDTH-1:0]    beat_hold_r;
-  logic                     beat_pending_r;
   logic [SPM_ADDR_W-1:0]    beat_addr_r;
-  logic                     beat_last_r; // flush pending on last
 
-  // STAGING reservation: always accept if space available
-  localparam STAGING_REGION_WORDS = 64;  // parameterize later
+  localparam int BEAT_FIFO_DEPTH = 8;
+  localparam int BEAT_FIFO_PTR_W = $clog2(BEAT_FIFO_DEPTH);
+  logic [BEAT_FIFO_PTR_W-1:0] beat_fifo_wr_ptr_r;
+  logic [BEAT_FIFO_PTR_W-1:0] beat_fifo_rd_ptr_r;
+  logic [BEAT_FIFO_PTR_W:0]   beat_fifo_count_r;
+  logic [BEAT_FIFO_DEPTH-1:0][BEAT_WIDTH-1:0]  beat_fifo_data_r;
+  logic [BEAT_FIFO_DEPTH-1:0][SPM_ADDR_W-1:0]  beat_fifo_addr_r;
+  logic [BEAT_FIFO_DEPTH-1:0][WSTRB_W-1:0]     beat_fifo_wstrb_r;
+
+  // STAGING reservation: response data is written to the base assigned by
+  // scoreboard_prefetcher for this txn_id.
+  localparam STAGING_REGION_WORDS = gbp_pkg::STAGING_ENTRIES * gbp_pkg::STAGING_ENTRY_WORDS;
   wire [SPM_ADDR_W-1:0] reserve_words = SPM_ADDR_W'(staging_reserve_words_i);
   assign staging_reserve_ready_o = (staging_reserved_r + reserve_words <= STAGING_REGION_WORDS);
 
@@ -97,22 +119,27 @@ module response_collector
   assign remote_data_o  = rx_fetch_resp_data_i;
   assign remote_last_o  = rx_fetch_resp_last_i;
 
-  // rx_ready: always ready
+  // The current NoC RX adapter consumes mailbox stores immediately, so this
+  // ready is informational until the adapter grows response backpressure.
   assign rx_fetch_resp_ready_o = 1'b1;
 
-  // Completion
-  assign complete_valid_o = rx_fetch_resp_done_valid_i;
-  assign complete_txn_id_o = rx_fetch_resp_txn_id_i;
-  assign complete_node_id_o = rx_fetch_resp_node_id_i;
-  assign complete_consumer_node_id_o = rx_fetch_resp_consumer_node_id_i;
+  wire rx_meta_accept_w = rx_fetch_resp_valid_i
+                        && !rx_fetch_resp_data_valid_i && !rx_fetch_resp_done_valid_i;
+  wire rx_data_accept_w = rx_fetch_resp_valid_i && rx_fetch_resp_data_valid_i;
+  wire rx_done_accept_w = rx_fetch_resp_valid_i && rx_fetch_resp_done_valid_i;
 
-  // STAGING write: output from beat assembly (registered)
-  // beat_pending_r is set whenever a complete or final half-beat is ready.
-  // Simplified: no backpressure on RX path; assumes SPM accepts before next beat.
-  assign staging_wr_valid_o = beat_pending_r;
-  assign staging_wr_data_o  = BEAT_WIDTH'(beat_hold_r);
-  assign staging_wr_addr_o  = beat_addr_r;
-  assign staging_wr_wstrb_o = beat_last_r ? WSTRB_W'(4'b1111) : {WSTRB_W{1'b1}};
+  // Completion.  The pulse is delayed until no staged write is pending.
+  assign complete_valid_o = done_pending_r && (beat_fifo_count_r == '0);
+  assign complete_txn_id_o = done_txn_id_r;
+  assign complete_node_id_o = done_node_id_r;
+  assign complete_consumer_node_id_o = done_consumer_node_id_r;
+
+  // STAGING write: drain the assembled beat FIFO into the SPM arbiter.
+  assign staging_wr_valid_o = drain_active_r && (beat_fifo_count_r != '0);
+  wire beat_fifo_pop_w = staging_wr_valid_o && staging_wr_ready_i;
+  assign staging_wr_data_o  = beat_fifo_data_r[beat_fifo_rd_ptr_r];
+  assign staging_wr_addr_o  = txn_base_r + beat_fifo_addr_r[beat_fifo_rd_ptr_r];
+  assign staging_wr_wstrb_o = beat_fifo_wstrb_r[beat_fifo_rd_ptr_r];
 
   always_ff @(posedge clk_i) begin
     if (rst_i) begin
@@ -124,29 +151,50 @@ module response_collector
       txn_words_r <= '0;
       txn_received_r <= '0;
       txn_id_r <= '0;
+      drain_active_r <= 1'b0;
+      done_pending_r <= 1'b0;
+      done_txn_id_r <= '0;
+      done_node_id_r <= '0;
+      done_consumer_node_id_r <= '0;
       writing_r <= 1'b0;
       beat_hold_r <= '0;
-      beat_pending_r <= 1'b0;
       beat_addr_r <= '0;
-      beat_last_r <= 1'b0;
+      beat_fifo_wr_ptr_r <= '0;
+      beat_fifo_rd_ptr_r <= '0;
+      beat_fifo_count_r <= '0;
+      beat_fifo_data_r <= '0;
+      beat_fifo_addr_r <= '0;
+      beat_fifo_wstrb_r <= '0;
+      for (int i = 0; i < (1 << TXN_ID_W); i++) begin
+        txn_base_table_r[i] <= '0;
+      end
     end else begin
-      // Clear pending when accepted
-      if (staging_wr_valid_o && staging_wr_ready_i) begin
-        beat_pending_r <= 1'b0;
-        beat_last_r <= 1'b0;
+      // Drain one assembled beat when the SPM arbiter accepts it.
+      if (beat_fifo_pop_w) begin
+        beat_fifo_rd_ptr_r <= beat_fifo_rd_ptr_r + 1'b1;
+        beat_fifo_count_r <= beat_fifo_count_r - 1'b1;
+      end
+
+      if (complete_valid_o) begin
+        done_pending_r <= 1'b0;
+        drain_active_r <= 1'b0;
       end
 
       // Handle reservation
       if (staging_reserve_valid_i && staging_reserve_ready_o) begin
+        txn_base_table_r[staging_reserve_txn_id_i] <= staging_reserve_base_i;
         staging_reserved_r <= staging_reserved_r + reserve_words;
         batch_outstanding_r <= batch_outstanding_r + 1;
       end
 
       // Handle response metadata
-      if (rx_fetch_resp_valid_i && !rx_fetch_resp_data_valid_i && !rx_fetch_resp_done_valid_i) begin
-        // Metadata store: allocate STAGING block
+      if (rx_meta_accept_w) begin
+        // Metadata starts a response.  The transaction id tags the staging
+        // entry, so the base address is derived directly from the id.  The
+        // reservation table is still filled for debug and range accounting.
         txn_valid_r <= 1'b1;
-        txn_base_r <= staging_bump_r;
+        txn_base_r <= gbp_pkg::SPM_ADDR_W'(gbp_pkg::STAGING_BASE_WORD)
+                    + (SPM_ADDR_W'(rx_fetch_resp_txn_id_i) * SPM_ADDR_W'(gbp_pkg::STAGING_ENTRY_WORDS));
         txn_words_r <= rx_fetch_resp_state_words_i;
         txn_received_r <= '0;
         txn_id_r <= rx_fetch_resp_txn_id_i;
@@ -155,16 +203,18 @@ module response_collector
       end
 
       // Handle data words
-      if (rx_fetch_resp_data_valid_i && writing_r) begin
+      if (rx_data_accept_w && writing_r) begin
         if (txn_received_r[0] == 1'b0) begin
           // First word of 64-bit beat
           beat_hold_r <= rx_fetch_resp_data_i;
-          beat_addr_r <= txn_base_r + SPM_ADDR_W'(txn_received_r >> 1);
+          beat_addr_r <= txn_base_r + SPM_ADDR_W'((txn_received_r >> 1) << 1);
         end else begin
-          // Second word: assemble full beat and mark ready
-          beat_hold_r <= {rx_fetch_resp_data_i, beat_hold_r};
-          beat_pending_r <= 1'b1;
-          beat_last_r <= rx_fetch_resp_last_i; // final beat if this is last word
+          // Second word: assemble full beat and enqueue it for SPM write.
+          beat_fifo_data_r[beat_fifo_wr_ptr_r] <= {rx_fetch_resp_data_i, beat_hold_r};
+          beat_fifo_addr_r[beat_fifo_wr_ptr_r] <= SPM_ADDR_W'((txn_received_r >> 1) << 1);
+          beat_fifo_wstrb_r[beat_fifo_wr_ptr_r] <= {WSTRB_W{1'b1}};
+          beat_fifo_wr_ptr_r <= beat_fifo_wr_ptr_r + 1'b1;
+          beat_fifo_count_r <= beat_fifo_count_r + 1'b1 - {{BEAT_FIFO_PTR_W{1'b0}}, beat_fifo_pop_w};
         end
 
         txn_received_r <= txn_received_r + 1;
@@ -172,16 +222,25 @@ module response_collector
         if (rx_fetch_resp_last_i) begin
           writing_r <= 1'b0;
           if (txn_received_r[0] == 1'b0) begin
-            // Odd word count: flush single 32-bit word in lower half
-            beat_pending_r <= 1'b1;
-            beat_last_r <= 1'b1;
+            // Odd word count: flush single 32-bit word in lower half.
+            beat_fifo_data_r[beat_fifo_wr_ptr_r] <= BEAT_WIDTH'(rx_fetch_resp_data_i);
+            beat_fifo_addr_r[beat_fifo_wr_ptr_r] <= SPM_ADDR_W'((txn_received_r >> 1) << 1);
+            beat_fifo_wstrb_r[beat_fifo_wr_ptr_r] <= WSTRB_W'(4'b1111);
+            beat_fifo_wr_ptr_r <= beat_fifo_wr_ptr_r + 1'b1;
+            beat_fifo_count_r <= beat_fifo_count_r + 1'b1 - {{BEAT_FIFO_PTR_W{1'b0}}, beat_fifo_pop_w};
           end
         end
       end
 
-      // Handle done
-      if (rx_fetch_resp_done_valid_i) begin
+      // Handle done.  Latch completion fields, but do not notify the
+      // scoreboard until any assembled SPM write has drained.
+      if (rx_done_accept_w) begin
         txn_valid_r <= 1'b0;
+        drain_active_r <= 1'b1;
+        done_pending_r <= 1'b1;
+        done_txn_id_r <= rx_fetch_resp_txn_id_i;
+        done_node_id_r <= rx_fetch_resp_node_id_i;
+        done_consumer_node_id_r <= rx_fetch_resp_consumer_node_id_i;
         if (batch_outstanding_r > 0) begin
           batch_outstanding_r <= batch_outstanding_r - 1;
         end

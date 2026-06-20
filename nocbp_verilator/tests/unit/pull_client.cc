@@ -151,10 +151,16 @@ static int test_backpressure(Vpull_client_top* dut) {
   dut->tx_fetch_req_ready_i = 1;
   tick(dut);
 
-  // Now store 0 consumed, store 1 should appear
+  // Store 0 consumed; implementation inserts one idle cycle before store 1.
   eval_fall(dut);
-  if (dut->tx_fetch_req_store_idx_o != 1) {
-    fprintf(stderr, "\n    FAIL: store_idx=%d after release, expected 1", dut->tx_fetch_req_store_idx_o);
+  if (dut->tx_fetch_req_valid_o) {
+    fprintf(stderr, "\n    FAIL: tx_valid=1 during inter-store gap");
+    pass = 0;
+  }
+  tick(dut);
+  eval_fall(dut);
+  if (!dut->tx_fetch_req_valid_o || dut->tx_fetch_req_store_idx_o != 1) {
+    fprintf(stderr, "\n    FAIL: store_idx=%d after gap, expected valid store 1", dut->tx_fetch_req_store_idx_o);
     pass = 0;
   }
 

@@ -33,6 +33,7 @@ module gbp_pe_compute_subsystem
     input  logic [STATE_WORDS_W-1:0]            cmd_state_words_i,
     input  logic [   SPM_ADDR_W-1:0]            cmd_state_base_i,
     input  logic [MAX_ADJ_COUNT-1:0][DOF_W-1:0] cmd_neighbor_dofs_i,
+    input  logic [MAX_ADJ_COUNT-1:0][SPM_ADDR_W-1:0] cmd_msg_bases_i,
 
     // Neighbor state from accumulator (legacy port; unused in V0 new-core path)
     input  logic              ns_valid_i,
@@ -107,7 +108,10 @@ module gbp_pe_compute_subsystem
     cu_cmd.op_id             = {{32 - NODE_ID_W{1'b0}}, cmd_node_id_i};
     cu_cmd.node_id           = {{32 - NODE_ID_W{1'b0}}, cmd_node_id_i};
     cu_cmd.factor_id         = '0;
-    cu_cmd.dst_addr          = {32'(SPM_ADDR_W'(cmd_node_id_i) << 4)};
+    // Write results back to the current node's STATE.  For factor nodes this
+    // is the factor-owned per-edge message slot at state_base.  For variable
+    // nodes this is the variable belief STATE.
+    cu_cmd.dst_addr          = {{32 - SPM_ADDR_W{1'b0}}, cmd_state_base_i};
     cu_cmd.aux_addr          = '0;
     cu_cmd.damping           = '0;
     cu_cmd.diag_lambda       = '0;
@@ -148,7 +152,7 @@ module gbp_pe_compute_subsystem
       };
       cu_cmd.operand_desc[3].nbeats = cu_cmd_nbeats_per_stream;
 
-      for (int i = 4; i < 8; i++) begin
+      for (int i = 4; i < 9; i++) begin
         cu_cmd.operand_desc[i].valid     = 1'b0;
         cu_cmd.operand_desc[i].kind      = OST_MSG_STATIC;
         cu_cmd.operand_desc[i].base_addr = '0;
@@ -161,18 +165,13 @@ module gbp_pe_compute_subsystem
       cu_cmd.operand_desc[0].base_addr = {{32 - SPM_ADDR_W{1'b0}}, cmd_state_base_i};
       cu_cmd.operand_desc[0].nbeats    = (16'(cmd_state_words_i) + 16'd15) / 16'd16;
 
-      cu_cmd.operand_desc[1].valid     = (cmd_adj_count_i != '0);
-      cu_cmd.operand_desc[1].kind      = OST_BELIEF_MSG;
-      cu_cmd.operand_desc[1].base_addr = {
-        {32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + cu_cmd_e_i)
-      };
-      cu_cmd.operand_desc[1].nbeats    = cu_cmd_nbeats_per_stream;
-
-      for (int i = 2; i < 8; i++) begin
-        cu_cmd.operand_desc[i].valid     = 1'b0;
-        cu_cmd.operand_desc[i].kind      = OST_MSG_STATIC;
-        cu_cmd.operand_desc[i].base_addr = '0;
-        cu_cmd.operand_desc[i].nbeats    = '0;
+      for (int i = 1; i < 9; i++) begin
+        cu_cmd.operand_desc[i].valid     = (cmd_adj_count_i >= ADJ_COUNT_W'(i));
+        cu_cmd.operand_desc[i].kind      = OST_BELIEF_MSG;
+        cu_cmd.operand_desc[i].base_addr = {
+          {32 - SPM_ADDR_W{1'b0}}, cmd_msg_bases_i[i-1]
+        };
+        cu_cmd.operand_desc[i].nbeats    = cu_cmd_nbeats_per_stream;
       end
     end
   end
@@ -211,6 +210,9 @@ module gbp_pe_compute_subsystem
   logic wrapper_done_valid, wrapper_done_ready;
   logic [31:0] wrapper_done_node_id;
   logic [ 3:0] wrapper_done_op;
+  logic done_pending_r;
+  logic [NODE_ID_W-1:0] done_node_id_r;
+  logic done_is_factor_r;
 
   // Reconstruct writeback_record_t for wb_to_wse_adapter
   always_comb begin
@@ -224,9 +226,12 @@ module gbp_pe_compute_subsystem
     wrapper_wb.payload[i] = wrapper_wb_payload_flat[i*32+:32];
   end
 
-  // Command: pass through; wrapper latches on cmd_ready
-  assign wrapper_cmd_valid = cmd_valid_i;
-  assign cmd_ready_o       = wrapper_cmd_ready;
+  // Accept one compute command at a time until its writeback commit has been
+  // reported.  The wrapper can finish before write_stream_engine commits the
+  // SPM beat, so allowing another command here can overwrite the single done
+  // context before the previous writeback commit is visible.
+  assign wrapper_cmd_valid = cmd_valid_i && !done_pending_r;
+  assign cmd_ready_o       = wrapper_cmd_ready && !done_pending_r;
 
   // Descriptor FIFO: wrapper issues all operand descriptors up-front; the
   // single operand_stream_assembler consumes them one at a time.
@@ -295,6 +300,7 @@ module gbp_pe_compute_subsystem
       .cmd_pivot_eps_i(cu_cmd.pivot_eps),
       .cmd_regularize_en_i(cu_cmd.regularize_en),
       .cmd_operand_desc_valid_i({
+        cu_cmd.operand_desc[8].valid,
         cu_cmd.operand_desc[7].valid,
         cu_cmd.operand_desc[6].valid,
         cu_cmd.operand_desc[5].valid,
@@ -305,6 +311,7 @@ module gbp_pe_compute_subsystem
         cu_cmd.operand_desc[0].valid
       }),
       .cmd_operand_desc_kind_i({
+        cu_cmd.operand_desc[8].kind,
         cu_cmd.operand_desc[7].kind,
         cu_cmd.operand_desc[6].kind,
         cu_cmd.operand_desc[5].kind,
@@ -315,6 +322,7 @@ module gbp_pe_compute_subsystem
         cu_cmd.operand_desc[0].kind
       }),
       .cmd_operand_desc_base_addr_i({
+        cu_cmd.operand_desc[8].base_addr,
         cu_cmd.operand_desc[7].base_addr,
         cu_cmd.operand_desc[6].base_addr,
         cu_cmd.operand_desc[5].base_addr,
@@ -325,6 +333,7 @@ module gbp_pe_compute_subsystem
         cu_cmd.operand_desc[0].base_addr
       }),
       .cmd_operand_desc_nbeats_i({
+        cu_cmd.operand_desc[8].nbeats,
         cu_cmd.operand_desc[7].nbeats,
         cu_cmd.operand_desc[6].nbeats,
         cu_cmd.operand_desc[5].nbeats,
@@ -384,6 +393,7 @@ module gbp_pe_compute_subsystem
   logic [          15:0] wse_desc_word_count;
   logic wse_word_valid, wse_word_ready;
   logic [FP32_W-1:0] wse_word_data;
+  logic wse_done_valid;
 
   wb_to_wse_adapter u_wb_adapter (
       .clk_i            (clk),
@@ -414,19 +424,43 @@ module gbp_pe_compute_subsystem
       .spm_wr_ready_i,
       .spm_wr_addr_o,
       .spm_wr_data_o,
-      .spm_wr_wstrb_o
+      .spm_wr_wstrb_o,
+      .done_valid_o(wse_done_valid)
   );
+
+  // Report completion only after the write stream engine has committed the
+  // last SPM beat.  This makes sys_done a writeback commit point, so C++ tests
+  // can safely read SPM immediately after observing done.
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      done_pending_r <= 1'b0;
+      done_node_id_r <= '0;
+      done_is_factor_r <= 1'b0;
+    end else begin
+      if (wse_done_valid && done_pending_r) begin
+        done_pending_r <= 1'b0;
+      end
+      if (wrapper_done_valid) begin
+        done_pending_r <= 1'b1;
+        done_node_id_r <= NODE_ID_W'(wrapper_done_node_id);
+        done_is_factor_r <= (gbp_op_e'(wrapper_done_op) == OP_MSG_F2V);
+      end
+    end
+  end
 
   // Done -> legacy completion
   assign wrapper_done_ready = 1'b1;
-  assign done_valid_o       = wrapper_done_valid;
-  assign done_node_id_o     = NODE_ID_W'(wrapper_done_node_id);
-  assign done_is_factor_o   = (gbp_op_e'(wrapper_done_op) == OP_MSG_F2V);
-  assign batch_done_o       = wrapper_done_valid;
+  assign done_valid_o       = wse_done_valid && done_pending_r;
+  assign done_node_id_o     = done_node_id_r;
+  assign done_is_factor_o   = done_is_factor_r;
+  assign batch_done_o       = done_valid_o;
 
   // Unused legacy / V0 ports
   assign spm_rd1_valid_o    = 1'b0;
   assign spm_rd1_addr_o     = '0;
-  assign ns_ready_o         = 1'b0;
+  // The current descriptor-driven compute path reads message operands from SPM.
+  // Drain the neighbor-state stream so the control pipeline can finish metadata
+  // scanning for local adjacencies.
+  assign ns_ready_o         = 1'b1;
 
 endmodule

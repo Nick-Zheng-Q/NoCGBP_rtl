@@ -12,6 +12,10 @@ static void tick(Vfull_pull_cycle_top* dut) {
   dut->clk = 1; dut->eval();
 }
 
+static void eval_fall(Vfull_pull_cycle_top* dut) {
+  dut->clk = 0; dut->eval();
+}
+
 static void reset_dut(Vfull_pull_cycle_top* dut) {
   dut->rst_n = 0;
   dut->pe_a_done_valid = 0;
@@ -79,13 +83,37 @@ static bool test_full_pull_cycle(Vfull_pull_cycle_top* dut) {
   int scoreboard_nonempty_cycle = -1;
   int fetch_sent_cycle = -1;
   int complete_seen_cycle = -1;
-  int spm_ready_set = 0;
+  uint32_t last_rd_addr = 0;
+  bool last_rd_valid = false;
   int cycles = 0;
   int max_cycles = 5000;
 
   while (cycles < max_cycles) {
+    if (last_rd_valid && last_rd_addr == (NODE_N * 2)) {
+      uint64_t header = 0;
+      header |= ((uint64_t)NODE_N & 0x3FF) << 0;
+      header |= ((uint64_t)4 & 0xF) << 10;
+      header |= ((uint64_t)1 & 0xF) << 14;
+      header |= ((uint64_t)0 & 0x3FFFF) << 18;
+      header |= ((uint64_t)0x100 & 0x3FFFF) << 36;
+      header |= ((uint64_t)8 & 0x3F) << 54;
+      dut->pe_a_spm_data = header;
+      dut->pe_a_spm_ready = 1;
+    } else if (last_rd_valid) {
+      dut->pe_a_spm_data = 0xDEADBEEF00000000ULL | (uint64_t)(last_rd_addr & 0xFFFF);
+      dut->pe_a_spm_ready = 1;
+    } else {
+      dut->pe_a_spm_data = 0;
+      dut->pe_a_spm_ready = 0;
+    }
+
+    eval_fall(dut);
+    bool next_rd_valid = dut->pe_a_spm_rd_valid;
+    uint32_t next_rd_addr = (uint32_t)dut->pe_a_spm_rd_addr;
     tick(dut);
     cycles++;
+    last_rd_valid = next_rd_valid;
+    last_rd_addr = next_rd_addr;
 
     // Monitor scoreboard occupancy
     if (dut->pe_b_scoreboard_occupancy > 0 && scoreboard_nonempty_cycle < 0) {
@@ -111,28 +139,6 @@ static bool test_full_pull_cycle(Vfull_pull_cycle_top* dut) {
       if (dut->pe_b_scoreboard_occupancy == 0) {
         break;
       }
-    }
-
-    // Provide SPM data when PE_A requests it
-    uint32_t rd_addr = (uint32_t)dut->pe_a_spm_rd_addr;
-    if (rd_addr != 0 && !spm_ready_set) {
-      dut->pe_a_spm_ready = 1;
-      // NodeHeader layout:
-      // node_id[9:0], dof[13:10], adj_count[17:14], adj_base[35:18],
-      // state_base[53:36], state_words[59:54]
-      uint64_t header = 0;
-      header |= ((uint64_t)NODE_N & 0x3FF) << 0;
-      header |= ((uint64_t)4 & 0xF) << 10;          // dof=4
-      header |= ((uint64_t)1 & 0xF) << 14;          // adj_count=1
-      header |= ((uint64_t)0 & 0x3FFFF) << 18;      // adj_base
-      header |= ((uint64_t)0x100 & 0x3FFFF) << 36;  // state_base
-      header |= ((uint64_t)8 & 0x3F) << 54;         // state_words=8
-      dut->pe_a_spm_data = header;
-      spm_ready_set = 1;
-    } else if (spm_ready_set && dut->pe_a_spm_ready) {
-      dut->pe_a_spm_data = 0xDEADBEEF00000000ULL | (uint64_t)(rd_addr & 0xFFFF);
-    } else {
-      dut->pe_a_spm_ready = 0;
     }
   }
 
@@ -202,31 +208,37 @@ static bool test_remote_data_flow(Vfull_pull_cycle_top* dut) {
   int remote_words = 0;
   uint32_t remote_data0 = 0, remote_data1 = 0;
   bool remote_last_seen = false;
-  int spm_ready_set = 0;
+  uint32_t last_rd_addr = 0;
+  bool last_rd_valid = false;
   int cycles = 0;
   int max_cycles = 5000;
 
   while (cycles < max_cycles) {
-    uint32_t rd_addr = (uint32_t)dut->pe_a_spm_rd_addr;
-    if (rd_addr != 0 && !spm_ready_set) {
-      dut->pe_a_spm_ready = 1;
+    if (last_rd_valid && last_rd_addr == (NODE_N * 2)) {
       uint64_t header = 0;
       header |= ((uint64_t)NODE_N & 0x3FF) << 0;
       header |= ((uint64_t)4 & 0xF) << 10;
       header |= ((uint64_t)1 & 0xF) << 14;
       header |= ((uint64_t)0 & 0x3FFFF) << 18;
       header |= ((uint64_t)0x100 & 0x3FFFF) << 36;
-      header |= ((uint64_t)2 & 0x3F) << 54;  // state_words=2
+      header |= ((uint64_t)2 & 0x3F) << 54;
       dut->pe_a_spm_data = header;
-      spm_ready_set = 1;
-    } else if (spm_ready_set && dut->pe_a_spm_ready) {
-      dut->pe_a_spm_data = (rd_addr == 0x100) ? WORD0 : WORD1;
+      dut->pe_a_spm_ready = 1;
+    } else if (last_rd_valid && (last_rd_addr == 0x100 || last_rd_addr == 0x101)) {
+      dut->pe_a_spm_data = ((uint64_t)WORD1 << 32) | WORD0;
+      dut->pe_a_spm_ready = 1;
     } else {
+      dut->pe_a_spm_data = 0;
       dut->pe_a_spm_ready = 0;
     }
 
+    eval_fall(dut);
+    bool next_rd_valid = dut->pe_a_spm_rd_valid;
+    uint32_t next_rd_addr = (uint32_t)dut->pe_a_spm_rd_addr;
     tick(dut);
     cycles++;
+    last_rd_valid = next_rd_valid;
+    last_rd_addr = next_rd_addr;
 
     if (dut->pe_b_remote_valid) {
       if (remote_words == 0) remote_data0 = dut->pe_b_remote_data;

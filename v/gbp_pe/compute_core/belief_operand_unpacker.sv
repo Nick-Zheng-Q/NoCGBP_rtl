@@ -78,9 +78,9 @@ module belief_operand_unpacker
   // marks the final message.
   logic [4:0] msg_subcnt_r;
 
-  // Last-beat tracking for msg_last_o propagation
-  logic             last_beat_last_r;
-  logic [PTR_W-1:0] last_scalar_ptr_r;
+  // Each OST_BELIEF_MSG descriptor may carry one message.  The final message
+  // for the accumulator is determined by degree_i rather than by the read
+  // descriptor's local last bit.
 
   // ----------------------------------------------------------
   // FSM
@@ -106,8 +106,10 @@ module belief_operand_unpacker
   assign beat_room_enough = room >= msg_rem;
 
   // Scalars available in current beat to write (min(16, remaining))
+  logic [5:0] first_prior_rem;
   logic [5:0] prior_rem;
   logic [4:0] msg_rem;
+  assign first_prior_rem = (prior_total > 6'd16) ? 6'd16 : prior_total;
   assign prior_rem = (prior_total > 6'(prior_cnt_r))
                        ? ((prior_total - 6'(prior_cnt_r)) > 6'd16 ? 6'd16 : (prior_total - 6'(prior_cnt_r)))
                        : 6'd0;
@@ -120,10 +122,7 @@ module belief_operand_unpacker
                      : 5'd0;
 
   // Whether a complete message is available to emit.
-  // If we have already seen the last beat, do not emit past the last valid scalar.
-  wire [PTR_W-1:0] msg_last_scalar_ptr = rd_ptr_r + PTR_W'(e_i) - 1'b1;
-  wire msg_avail = (buf_cnt_r >= e_i) && (msg_out_cnt_r < degree_i)
-                   && (!last_beat_last_r || (msg_last_scalar_ptr <= last_scalar_ptr_r));
+  wire msg_avail = (buf_cnt_r >= e_i) && (msg_out_cnt_r < degree_i);
 
   // ----------------------------------------------------------
   // Sequential logic
@@ -138,8 +137,6 @@ module belief_operand_unpacker
       msg_in_cnt_r   <= '0;
       msg_out_cnt_r  <= '0;
       msg_subcnt_r   <= '0;
-      last_beat_last_r <= 1'b0;
-      last_scalar_ptr_r <= '0;
       stream_error_o <= 1'b0;
       for (int i = 0; i < BUF_DEPTH; i++) buf_data[i] <= '0;
     end else begin
@@ -153,18 +150,18 @@ module belief_operand_unpacker
               stream_error_o <= 1'b1;
             end else begin
               // First prior beat: write into buffer
-              wr_ptr_r      <= PTR_W'(prior_rem);
+              wr_ptr_r      <= PTR_W'(first_prior_rem);
               rd_ptr_r      <= '0;
-              buf_cnt_r     <= OPERAND_STREAM_WIDTH'(prior_rem);
-              prior_cnt_r   <= 6'(prior_rem);
+              buf_cnt_r     <= OPERAND_STREAM_WIDTH'(first_prior_rem);
+              prior_cnt_r   <= first_prior_rem;
               msg_in_cnt_r  <= '0;
               msg_out_cnt_r <= '0;
               for (int i = 0; i < OPERAND_STREAM_WIDTH; i++) begin
-                if (5'(i) < prior_rem) begin
+                if (5'(i) < first_prior_rem) begin
                   buf_data[i] <= beat_data_flat_i[i*32+:32];
                 end
               end
-              if (6'(prior_rem) >= prior_total) state_r <= ST_PRIOR_WAIT;
+              if (first_prior_rem >= prior_total) state_r <= ST_PRIOR_WAIT;
               else state_r <= ST_PRIOR;
             end
           end
@@ -204,8 +201,6 @@ module belief_operand_unpacker
             msg_in_cnt_r      <= '0;
             msg_out_cnt_r     <= '0;
             msg_subcnt_r      <= '0;
-            last_beat_last_r  <= 1'b0;
-            last_scalar_ptr_r <= '0;
             if (degree_i == 16'd0) state_r <= ST_IDLE;
             else state_r <= ST_MSG;
           end
@@ -239,10 +234,6 @@ module belief_operand_unpacker
                 msg_subcnt_r <= '0;
               else
                 msg_subcnt_r <= msg_subcnt_r + msg_rem;
-              if (beat_last_i) begin
-                last_beat_last_r  <= 1'b1;
-                last_scalar_ptr_r <= wr_ptr_r + PTR_W'(msg_rem) - 1'b1;
-              end
             end
           end
         end
@@ -284,10 +275,8 @@ module belief_operand_unpacker
 
   assign msg_valid_o = (state_r == ST_MSG) && msg_avail;
   assign msg_dim_o   = dim_i;
-  // The last message is the one whose final scalar came from the last beat.
-  // For a well-formed stream this coincides with msg_out_cnt_r + 1 == degree_i.
-  assign msg_last_o  = (state_r == ST_MSG) && msg_avail && last_beat_last_r
-                       && (rd_ptr_r + PTR_W'(e_i) - 1'b1 == last_scalar_ptr_r);
+  assign msg_last_o  = (state_r == ST_MSG) && msg_avail
+                       && (msg_out_cnt_r + 16'd1 >= degree_i);
 
   always_comb begin
     for (int i = 0; i < GBP_MAX_VAR_DIM; i++) begin

@@ -221,8 +221,8 @@ static bool test_spm_read_triggered(Vfetch_request_flow_top* dut) {
       for (int i = 0; i < 10 && cycles < max_cycles; ++i) {
         if (dut->pe_a_spm_rd_addr != 0) {
           spm_read_seen = 1;
-          if (dut->pe_a_spm_rd_addr != 0x10) {
-            fprintf(stderr, "\n    FAIL: spm_rd_addr=%x, expected 0x10",
+          if (dut->pe_a_spm_rd_addr != 0x20) {
+            fprintf(stderr, "\n    FAIL: spm_rd_addr=%x, expected 0x20",
                     (uint32_t)dut->pe_a_spm_rd_addr);
             pass = false;
           }

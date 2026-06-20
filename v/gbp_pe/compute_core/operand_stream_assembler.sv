@@ -79,6 +79,7 @@ module operand_stream_assembler
   logic                 [                             15:0]             total_beats_r;
   logic                 [                             15:0]             beat_idx_r;
   logic                 [$clog2(RSE_BEATS_PER_OPERAND)-1:0]             rse_beat_cnt_r;
+  logic                 [$clog2(OPERAND_STREAM_WIDTH+1)-1:0]             word_idx_r;
   operand_stream_kind_e                                                 kind_r;
   logic                 [                             31:0]             op_id_r;
   logic                 [         OPERAND_STREAM_WIDTH-1:0][FP32_W-1:0] data_buffer_r;
@@ -98,8 +99,10 @@ module operand_stream_assembler
   // We are ready for a new descriptor only when idle
   assign desc_ready_o        = (state_r == S_IDLE);
 
-  // Accept SPM beats once the descriptor has been issued.
-  assign rse_beat_ready      = ((state_r == S_ISSUE) || (state_r == S_STREAM)) && !operand_valid_r;
+  // Accept SPM beats only when the stream state can store them.
+  // S_ISSUE only hands the descriptor to read_stream_engine; accepting a beat
+  // there would drop it because the buffer update happens in S_STREAM.
+  assign rse_beat_ready      = (state_r == S_STREAM) && !operand_valid_r;
 
   // ------------------------------------------------------------------
   // Output assembly
@@ -124,6 +127,7 @@ module operand_stream_assembler
       total_beats_r        <= '0;
       beat_idx_r           <= '0;
       rse_beat_cnt_r       <= '0;
+      word_idx_r           <= '0;
       kind_r               <= OST_MSG_STATIC;
       op_id_r              <= '0;
       data_buffer_r        <= '0;
@@ -138,6 +142,7 @@ module operand_stream_assembler
             total_beats_r        <= desc_nbeats_i;
             beat_idx_r           <= '0;
             rse_beat_cnt_r       <= '0;
+            word_idx_r           <= '0;
             kind_r               <= desc_kind_i;
             op_id_r              <= desc_op_id_i;
             data_buffer_r        <= '0;
@@ -164,16 +169,19 @@ module operand_stream_assembler
           // Accept 64-bit SPM beats and pack them into the operand buffer
           if (rse_beat_valid && rse_beat_ready) begin
             for (int i = 0; i < WORDS_PER_RSE_BEAT; i++) begin
-              data_buffer_r[rse_beat_cnt_r*WORDS_PER_RSE_BEAT[2:0] + i[2:0]]
-                  <= rse_beat_data[i*FP32_W +: FP32_W];
+              if (word_idx_r + i[$bits(word_idx_r)-1:0] < OPERAND_STREAM_WIDTH)
+                data_buffer_r[word_idx_r + i[$bits(word_idx_r)-1:0]]
+                    <= rse_beat_data[i*FP32_W +: FP32_W];
             end
 
-            if (rse_beat_cnt_r == RSE_BEATS_PER_OPERAND - 1) begin
+            if (word_idx_r + WORDS_PER_RSE_BEAT[$bits(word_idx_r)-1:0] >= OPERAND_STREAM_WIDTH[$bits(word_idx_r)-1:0]) begin
               // This beat completes one 16-word operand
               operand_valid_r <= 1'b1;
               rse_beat_cnt_r  <= '0;
+              word_idx_r      <= '0;
             end else begin
               rse_beat_cnt_r <= rse_beat_cnt_r + 1'b1;
+              word_idx_r     <= word_idx_r + WORDS_PER_RSE_BEAT[$bits(word_idx_r)-1:0];
             end
           end
         end

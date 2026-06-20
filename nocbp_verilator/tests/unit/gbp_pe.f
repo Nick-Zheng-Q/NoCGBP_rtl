@@ -51,7 +51,6 @@
 ../v/gbp_pe/pull_client.sv
 ../v/gbp_pe/response_collector.sv
 ../v/gbp_pe/writeback_controller.sv
-../v/gbp_pe/neighbor_state_accumulator.sv
 
 ../v/gbp_pe/agu.sv
 ../v/gbp_pe/read_stream_engine.sv
@@ -118,6 +117,7 @@
 ../imports/HardFloat/source/isSigNaNRecFN.v
 ../imports/HardFloat/source/fNToRecFN.v
 ../imports/HardFloat/source/recFNToFN.v
+../imports/HardFloat/source/mulAddRecFN.v
 ../imports/HardFloat/source/divSqrtRecFN_small.v
 ../imports/HardFloat/source/divSqrtRecFN_medium.v
 ../imports/HardFloat/source/divSqrtRecFN.v

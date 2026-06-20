@@ -23,12 +23,21 @@ module gbp_pe_fetch_subsystem_top (
     , input logic        adj_is_local_i
     , input logic        adj_last_i
     , input logic [gbp_pkg::ADJ_COUNT_W-1:0] adj_edge_idx_i
+    , input logic [gbp_pkg::ADJ_COUNT_W-1:0] adj_msg_slot_i
+    , input logic [gbp_pkg::DOF_W-1:0]       adj_neighbor_dof_i
     , input logic [gbp_pkg::NODE_ID_W-1:0] adj_current_node_id_i
+    , input logic        adj_current_is_factor_i
+
+    , output logic       remote_base_valid_o
+    , output logic [gbp_pkg::NODE_ID_W-1:0] remote_base_consumer_node_id_o
+    , output logic [gbp_pkg::ADJ_COUNT_W-1:0] remote_base_edge_idx_o
+    , output logic [gbp_pkg::SPM_ADDR_W-1:0] remote_base_addr_o
 
     // Fetch request TX (observation)
     , output logic       tx_fetch_req_valid_o
     , input  logic       tx_fetch_req_ready_i
     , output logic [gbp_pkg::NODE_ID_W-1:0] tx_fetch_req_target_node_id_o
+    , output logic [1:0] tx_fetch_req_store_idx_o
 
     // Fetch response RX (for response full-path testing)
     , input  logic        rx_fetch_resp_valid_i
@@ -76,11 +85,19 @@ module gbp_pe_fetch_subsystem_top (
     ,.adj_is_local_i(adj_is_local_i)
     ,.adj_last_i(adj_last_i)
     ,.adj_edge_idx_i(adj_edge_idx_i)
+    ,.adj_msg_slot_i(adj_msg_slot_i)
+    ,.adj_neighbor_dof_i(adj_neighbor_dof_i)
     ,.adj_current_node_id_i(adj_current_node_id_i)
+    ,.adj_current_is_factor_i(adj_current_is_factor_i)
+    ,.remote_base_valid_o(remote_base_valid_o)
+    ,.remote_base_consumer_node_id_o(remote_base_consumer_node_id_o)
+    ,.remote_base_edge_idx_o(remote_base_edge_idx_o)
+    ,.remote_base_addr_o(remote_base_addr_o)
     ,.node_ready_o()
     ,.reset_valid_i(1'b0)
     ,.reset_node_id_i('0)
     ,.reset_is_factor_i(1'b0)
+    ,.clear_staging_i(1'b0)
     ,.tx_fetch_req_valid_o(tx_fetch_req_valid_o)
     ,.tx_fetch_req_ready_i(tx_fetch_req_ready_i)
     ,.tx_fetch_req_target_node_id_o(tx_fetch_req_target_node_id_o)
@@ -89,6 +106,7 @@ module gbp_pe_fetch_subsystem_top (
     ,.tx_fetch_req_target_x_o()
     ,.tx_fetch_req_target_y_o()
     ,.tx_fetch_req_txn_id_o()
+    ,.tx_fetch_req_store_idx_o(tx_fetch_req_store_idx_o)
     ,.rx_fetch_resp_valid_i(rx_fetch_resp_valid_i)
     ,.rx_fetch_resp_is_factor_i(rx_fetch_resp_is_factor_i)
     ,.rx_fetch_resp_state_words_i(rx_fetch_resp_state_words_i)

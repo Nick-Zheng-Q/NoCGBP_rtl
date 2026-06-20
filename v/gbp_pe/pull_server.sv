@@ -41,6 +41,8 @@ module pull_server
     , input  logic                     tx_fetch_resp_ready_i
     , output logic [NODE_ID_W-1:0]     tx_fetch_resp_node_id_o
     , output logic [NODE_ID_W-1:0]     tx_fetch_resp_consumer_node_id_o
+    , output logic [X_CORD_W-1:0]      tx_fetch_resp_target_x_o
+    , output logic [Y_CORD_W-1:0]      tx_fetch_resp_target_y_o
     , output logic                     tx_fetch_resp_is_factor_o
     , output logic [STATE_WORDS_W-1:0] tx_fetch_resp_state_words_o
     , output logic [DATA_WIDTH-1:0]    tx_fetch_resp_data_o
@@ -50,10 +52,13 @@ module pull_server
 );
 
   // FSM states
-  localparam S_IDLE      = 3'd0;
-  localparam S_LOOKUP    = 3'd1;  // read NodeHeader
-  localparam S_SEND_DATA = 3'd2;  // stream state words
-  localparam S_SEND_DONE = 3'd3;  // send done signal
+  localparam S_IDLE        = 3'd0;
+  localparam S_LOOKUP      = 3'd1;  // issue NodeHeader read
+  localparam S_LOOKUP_WAIT = 3'd2;  // wait for NodeHeader read response
+  localparam S_REQ_DATA    = 3'd3;  // issue one state-word read
+  localparam S_WAIT_DATA   = 3'd4;  // wait for one state-word read response
+  localparam S_SEND_DATA   = 3'd5;  // send the captured state word
+  localparam S_SEND_DONE   = 3'd6;  // send done signal
 
   logic rst_i;
   assign rst_i = ~rst_n_i;
@@ -74,9 +79,12 @@ module pull_server
 
   // Data word counter
   logic [STATE_WORDS_W-1:0] data_cnt_r;
+  logic [DATA_WIDTH-1:0] data_word_r;
 
-  // Header address: node_id * HEADER_WORDS (HEADER_WORDS=1)
-  wire [SPM_ADDR_W-1:0] header_addr_w = SPM_ADDR_W'(req_target_node_id_i);
+  // Header address from the latched request.  The ingress request can be a
+  // one-cycle handshake; after S_IDLE accepts it, S_LOOKUP must not depend on
+  // the live request input bus.
+  wire [SPM_ADDR_W-1:0] header_addr_w = SPM_ADDR_W'(target_node_id_r) * SPM_ADDR_W'(2);
 
   // State data address: state_base + data_cnt
   wire [SPM_ADDR_W-1:0] state_addr_w = state_base_r + SPM_ADDR_W'(data_cnt_r);
@@ -85,16 +93,18 @@ module pull_server
   assign req_ready_o = (state_r == S_IDLE);
 
   // SPM read
-  assign spm_rd_valid_o = (state_r == S_LOOKUP) || (state_r == S_SEND_DATA);
+  assign spm_rd_valid_o = (state_r == S_LOOKUP) || (state_r == S_REQ_DATA);
   assign spm_rd_addr_o  = (state_r == S_LOOKUP) ? header_addr_w : state_addr_w;
 
   // TX output
   assign tx_fetch_resp_valid_o           = (state_r == S_SEND_DATA) || (state_r == S_SEND_DONE);
   assign tx_fetch_resp_node_id_o         = target_node_id_r;
   assign tx_fetch_resp_consumer_node_id_o = consumer_node_id_r;
+  assign tx_fetch_resp_target_x_o        = src_x_r;
+  assign tx_fetch_resp_target_y_o        = src_y_r;
   assign tx_fetch_resp_is_factor_o       = is_factor_r;
   assign tx_fetch_resp_state_words_o     = state_words_r;
-  assign tx_fetch_resp_data_o            = spm_rd_data_i[DATA_WIDTH-1:0];  // low bits of SPM beat
+  assign tx_fetch_resp_data_o            = data_word_r;
   assign tx_fetch_resp_data_valid_o      = (state_r == S_SEND_DATA);
   assign tx_fetch_resp_last_o            = (state_r == S_SEND_DATA) && (data_cnt_r == state_words_r - 1);
   assign tx_fetch_resp_txn_id_o          = txn_id_r;
@@ -112,6 +122,7 @@ module pull_server
       state_base_r <= '0;
       state_words_r <= '0;
       data_cnt_r <= '0;
+      data_word_r <= '0;
     end else begin
       case (state_r)
         S_IDLE: begin
@@ -128,7 +139,15 @@ module pull_server
         end
 
         S_LOOKUP: begin
-          // Wait for SPM to return header
+          // Issue exactly one header read.  The SPM arbiter returns data on
+          // spm_rd_ready_i in a later cycle.
+          state_r <= S_LOOKUP_WAIT;
+        end
+
+        S_LOOKUP_WAIT: begin
+          // Wait for SPM to return header.  If the one-cycle request was not
+          // granted, retry it instead of holding valid high and issuing
+          // duplicate reads.
           if (spm_rd_ready_i) begin
             // Parse header: same layout as metadata_scanner
             // NodeHeader layout (packed):
@@ -147,17 +166,36 @@ module pull_server
               // No state words, go directly to DONE
               state_r <= S_SEND_DONE;
             end else begin
-              state_r <= S_SEND_DATA;
+              state_r <= S_REQ_DATA;
             end
+          end else begin
+            state_r <= S_LOOKUP;
+          end
+        end
+
+        S_REQ_DATA: begin
+          // Issue exactly one state read.
+          state_r <= S_WAIT_DATA;
+        end
+
+        S_WAIT_DATA: begin
+          if (spm_rd_ready_i) begin
+            data_word_r <= data_cnt_r[0]
+                           ? spm_rd_data_i[2*DATA_WIDTH-1:DATA_WIDTH]
+                           : spm_rd_data_i[DATA_WIDTH-1:0];
+            state_r <= S_SEND_DATA;
+          end else begin
+            state_r <= S_REQ_DATA;
           end
         end
 
         S_SEND_DATA: begin
-          if (tx_fetch_resp_ready_i && spm_rd_ready_i) begin
-            data_cnt_r <= data_cnt_r + 1;
+          if (tx_fetch_resp_ready_i) begin
             if (data_cnt_r == state_words_r - 1) begin
-              // Last data word sent, next is DONE
               state_r <= S_SEND_DONE;
+            end else begin
+              data_cnt_r <= data_cnt_r + 1;
+              state_r <= S_REQ_DATA;
             end
           end
         end

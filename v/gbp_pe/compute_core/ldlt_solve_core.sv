@@ -3,7 +3,9 @@
 // Solves A * X = B for SPD matrices with optional diagonal loading.
 // Source: docs/gbp_pe/08_NEW_COMPUTE_UNIT.md §13
 //
-// V0 implementation: sequential, one FP op at a time. Correctness first.
+// V1 incremental optimization: keeps the sequential FSM, computes one
+// reciprocal per pivot D[k], and replaces repeated division by D[k] with
+// multiplication by invD[k].
 // Uses bsg_fpu_add_sub, bsg_fpu_mul, and HardFloat divSqrtFN.
 
 `include "HardFloat_consts.vi"
@@ -40,6 +42,8 @@ module ldlt_solve_core
 
   localparam int FP_E = 8;
   localparam int FP_M = 23;
+  localparam logic [31:0] FP32_ONE = 32'h3F80_0000;
+  localparam int SOLVE_LANES = 8;
 
   // ----------------------------------------------------------
   // Dimension decode
@@ -58,12 +62,16 @@ module ldlt_solve_core
   // ----------------------------------------------------------
   fp32_t A                                         [GBP_MAX_VAR_DIM] [GBP_MAX_VAR_DIM];
   fp32_t L                                         [GBP_MAX_VAR_DIM] [GBP_MAX_VAR_DIM];
+  fp32_t LD                                        [GBP_MAX_VAR_DIM] [GBP_MAX_VAR_DIM];
   fp32_t D                                         [GBP_MAX_VAR_DIM];
+  fp32_t invD                                      [GBP_MAX_VAR_DIM];
   fp32_t B                                         [GBP_MAX_VAR_DIM] [    GBP_MAX_RHS];
 
   // Working registers
   fp32_t acc_r;
   fp32_t f0_r;  // latch for intermediate FP result
+  fp32_t acc_vec_r[GBP_MAX_RHS];
+  fp32_t f0_vec_r [GBP_MAX_RHS];
 
   // Status
   logic  fail_r;
@@ -74,54 +82,83 @@ module ldlt_solve_core
   // ----------------------------------------------------------
   // FSM
   // ----------------------------------------------------------
-  typedef enum logic [5:0] {
+  typedef enum logic [3:0] {
     ST_IDLE,
     ST_LOAD_A,
     ST_LOAD_B,
     ST_REGULARIZE,
-    ST_REG_WAIT,
-    ST_FACTOR_D_INIT,
-    ST_FACTOR_D_MUL1,
-    ST_FACTOR_D_MUL1_WAIT,
-    ST_FACTOR_D_MUL2,
-    ST_FACTOR_D_MUL2_WAIT,
-    ST_FACTOR_D_SUB,
-    ST_FACTOR_D_SUB_WAIT,
-    ST_FACTOR_D_FINISH,
-    ST_FACTOR_L_INIT,
-    ST_FACTOR_L_MUL1,
-    ST_FACTOR_L_MUL1_WAIT,
-    ST_FACTOR_L_MUL2,
-    ST_FACTOR_L_MUL2_WAIT,
-    ST_FACTOR_L_SUB,
-    ST_FACTOR_L_SUB_WAIT,
-    ST_FACTOR_L_DIV,
-    ST_FACTOR_L_DIV_WAIT,
-    ST_FACTOR_L_FINISH,
-    ST_FORWARD_INIT,
-    ST_FORWARD_MUL,
-    ST_FORWARD_MUL_WAIT,
-    ST_FORWARD_SUB,
-    ST_FORWARD_SUB_WAIT,
-    ST_FORWARD_FINISH,
-    ST_DIAG_DIV,
-    ST_DIAG_DIV_WAIT,
-    ST_DIAG_FINISH,
-    ST_BACKWARD_INIT,
-    ST_BACKWARD_MUL,
-    ST_BACKWARD_MUL_WAIT,
-    ST_BACKWARD_SUB,
-    ST_BACKWARD_SUB_WAIT,
-    ST_BACKWARD_FINISH,
+    ST_FACTOR,
+    ST_FORWARD,
+    ST_DIAG,
+    ST_BACKWARD,
     ST_PACK,
     ST_DONE
   } state_e;
 
+  typedef enum logic [5:0] {
+    UOP_NONE,
+    UOP_REG_ADD,
+    UOP_FACTOR_D_INIT,
+    UOP_FACTOR_D_MUL1,
+    UOP_FACTOR_D_MUL2,
+    UOP_FACTOR_D_REDUCE,
+    UOP_FACTOR_D_SUB_SUM,
+    UOP_FACTOR_D_SUB,
+    UOP_FACTOR_D_FINISH,
+    UOP_FACTOR_D_RECIP,
+    UOP_FACTOR_D_RECIP_WAIT,
+    UOP_FACTOR_L_INIT,
+    UOP_FACTOR_L_MUL1,
+    UOP_FACTOR_L_MUL2,
+    UOP_FACTOR_L_SUB,
+    UOP_FACTOR_L_SCALE,
+    UOP_FACTOR_L_FINISH,
+    UOP_FACTOR_LD_MUL,
+    UOP_FACTOR_L_COL_INIT,
+    UOP_FACTOR_L_COL_MUL1,
+    UOP_FACTOR_L_COL_MUL2,
+    UOP_FACTOR_L_COL_SUB,
+    UOP_FACTOR_L_COL_SCALE,
+    UOP_FORWARD_INIT,
+    UOP_FORWARD_MUL,
+    UOP_FORWARD_FINISH,
+    UOP_DIAG_SCALE,
+    UOP_DIAG_FINISH,
+    UOP_BACKWARD_INIT,
+    UOP_BACKWARD_MUL,
+    UOP_BACKWARD_FINISH
+  } uop_e;
+
+  typedef enum logic [3:0] {
+    WAIT_NONE,
+    WAIT_ADD,
+    WAIT_MUL,
+    WAIT_DIV,
+    WAIT_VEC_ADD,
+    WAIT_VEC_MUL,
+    WAIT_D_VEC_MUL,
+    WAIT_D_VEC_ADD,
+    WAIT_LCOL_VEC_ADD,
+    WAIT_LCOL_VEC_MUL,
+    WAIT_REG_VEC_ADD,
+    WAIT_DIV_LD_MUL,
+    WAIT_FMA
+  } fpu_wait_e;
+
   state_e state_r, next_state;
+  uop_e uop_r, wait_uop_r;
+  fpu_wait_e wait_kind_r, wait_start;
+  logic fpu_wait_done;
+  logic recip_launch;
+  logic recip_pending_r;
+  logic [2:0] recip_k_r;
+  logic [GBP_MAX_VAR_DIM-1:0] invD_valid_r;
 
   // Counters
-  logic [4:0] k_r;
+  logic [5:0] k_r;
   logic [2:0] i_r, j_r, r_r;
+  logic [2:0] d_red_count_r;
+
 
   // ----------------------------------------------------------
   // FP add/sub unit
@@ -180,6 +217,107 @@ module ldlt_solve_core
   );
 
   // ----------------------------------------------------------
+  // RHS-parallel FP units
+  //
+  // These lanes are used by diagonal regularization and by the
+  // triangular solve.  Factorization still uses the scalar FP units
+  // for loop-carried multiply/subtract work.
+  // ----------------------------------------------------------
+  logic  [GBP_MAX_RHS-1:0] add_vec_v_i, add_vec_ready, add_vec_v_o;
+  fp32_t                   add_vec_a_i[GBP_MAX_RHS];
+  fp32_t                   add_vec_b_i[GBP_MAX_RHS];
+  fp32_t                   add_vec_z_o[GBP_MAX_RHS];
+  logic  [GBP_MAX_RHS-1:0] add_vec_sub_i;
+  logic  [GBP_MAX_RHS-1:0] add_vec_yumi;
+
+  logic  [GBP_MAX_RHS-1:0] mul_vec_v_i, mul_vec_ready, mul_vec_v_o;
+  fp32_t                   mul_vec_a_i[GBP_MAX_RHS];
+  fp32_t                   mul_vec_b_i[GBP_MAX_RHS];
+  fp32_t                   mul_vec_z_o[GBP_MAX_RHS];
+  logic  [GBP_MAX_RHS-1:0] mul_vec_yumi;
+  logic                    mul_vec_ready_all;
+  logic                    mul_vec_done_all;
+  logic                    add_vec_ready_all;
+  logic                    add_vec_done_all;
+  logic                    lcol_vec_ready_all;
+  logic                    lcol_vec_done_all;
+  logic                    d_vec_ready_all;
+  logic                    d_vec_done_all;
+  logic                    d_add_ready_all;
+  logic                    d_add_done_all;
+
+  // 8-lane FMA/MAC cluster. Used for row-parallel accumulation,
+  // diagonal scaling, and small factorization reductions/scales.
+  logic  [SOLVE_LANES-1:0] fma_v_i, fma_v_o, fma_active_r, fma_active_d;
+  logic  [2:0]             fma_op_i[SOLVE_LANES];
+  fp32_t                   fma_a_i[SOLVE_LANES];
+  fp32_t                   fma_b_i[SOLVE_LANES];
+  fp32_t                   fma_c_i[SOLVE_LANES];
+  fp32_t                   fma_z_o[SOLVE_LANES];
+  logic                    fma_done_all;
+
+  for (genvar rhs_lane = 0; rhs_lane < GBP_MAX_RHS; rhs_lane++) begin : gen_rhs_fpu
+    bsg_fpu_add_sub #(
+        .e_p(FP_E),
+        .m_p(FP_M)
+    ) u_add_vec (
+        .clk_i(clk_i),
+        .reset_i(reset_i),
+        .en_i(1'b1),
+        .v_i(add_vec_v_i[rhs_lane]),
+        .a_i(add_vec_a_i[rhs_lane]),
+        .b_i(add_vec_b_i[rhs_lane]),
+        .sub_i(add_vec_sub_i[rhs_lane]),
+        .ready_and_o(add_vec_ready[rhs_lane]),
+        .v_o(add_vec_v_o[rhs_lane]),
+        .z_o(add_vec_z_o[rhs_lane]),
+        .unimplemented_o(),
+        .invalid_o(),
+        .overflow_o(),
+        .underflow_o(),
+        .yumi_i(add_vec_yumi[rhs_lane])
+    );
+
+    bsg_fpu_mul #(
+        .e_p(FP_E),
+        .m_p(FP_M)
+    ) u_mul_vec (
+        .clk_i(clk_i),
+        .reset_i(reset_i),
+        .en_i(1'b1),
+        .v_i(mul_vec_v_i[rhs_lane]),
+        .a_i(mul_vec_a_i[rhs_lane]),
+        .b_i(mul_vec_b_i[rhs_lane]),
+        .ready_and_o(mul_vec_ready[rhs_lane]),
+        .v_o(mul_vec_v_o[rhs_lane]),
+        .z_o(mul_vec_z_o[rhs_lane]),
+        .unimplemented_o(),
+        .invalid_o(),
+        .overflow_o(),
+        .underflow_o(),
+        .yumi_i(mul_vec_yumi[rhs_lane])
+    );
+  end
+
+
+  for (genvar fma_lane = 0; fma_lane < SOLVE_LANES; fma_lane++) begin : gen_fma_pipe
+    fp32_fma_pipe u_fma (
+        .clk_i(clk_i),
+        .reset_i(reset_i),
+        .v_i(fma_v_i[fma_lane]),
+        .op_i(fma_op_i[fma_lane]),
+        .a_i(fma_a_i[fma_lane]),
+        .b_i(fma_b_i[fma_lane]),
+        .c_i(fma_c_i[fma_lane]),
+        .ready_and_o(),
+        .v_o(fma_v_o[fma_lane]),
+        .z_o(fma_z_o[fma_lane])
+    );
+  end
+
+
+
+  // ----------------------------------------------------------
   // FP div unit (HardFloat)
   // ----------------------------------------------------------
   logic div_in_ready, div_in_valid, div_out_valid;
@@ -218,6 +356,9 @@ module ldlt_solve_core
   always_comb begin
     // Defaults
     next_state   = state_r;
+    wait_start   = WAIT_NONE;
+    fpu_wait_done = 1'b0;
+    recip_launch  = 1'b0;
     add_v_i      = 1'b0;
     add_a_i      = '0;
     add_b_i      = '0;
@@ -230,321 +371,405 @@ module ldlt_solve_core
     div_in_valid = 1'b0;
     div_a_i      = '0;
     div_b_i      = '0;
+    add_vec_v_i   = '0;
+    add_vec_sub_i = '0;
+    add_vec_yumi  = '0;
+    mul_vec_v_i   = '0;
+    mul_vec_yumi  = '0;
+    fma_v_i        = '0;
+    fma_active_d   = '0;
+    for (int ll = 0; ll < SOLVE_LANES; ll++) begin
+      fma_op_i[ll] = 3'b000;
+      fma_a_i[ll]  = '0;
+      fma_b_i[ll]  = '0;
+      fma_c_i[ll]  = '0;
+    end
+    for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+      add_vec_a_i[rr] = '0;
+      add_vec_b_i[rr] = '0;
+      mul_vec_a_i[rr] = '0;
+      mul_vec_b_i[rr] = '0;
+    end
 
-    case (state_r)
-      ST_IDLE: begin
-        if (req_valid_i && req_ready_o) next_state = ST_LOAD_A;
+    mul_vec_ready_all = 1'b1;
+    mul_vec_done_all  = 1'b1;
+    add_vec_ready_all  = 1'b1;
+    add_vec_done_all   = 1'b1;
+    lcol_vec_ready_all = 1'b1;
+    lcol_vec_done_all  = 1'b1;
+    d_vec_ready_all    = 1'b1;
+    d_vec_done_all     = 1'b1;
+    d_add_ready_all    = 1'b1;
+    d_add_done_all     = 1'b1;
+    fma_done_all        = 1'b1;
+    for (int ll = 0; ll < SOLVE_LANES; ll++) begin
+      if (fma_active_r[ll]) fma_done_all &= fma_v_o[ll];
+    end
+    for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+      if (rr < req_nrhs_i) begin
+        mul_vec_ready_all &= mul_vec_ready[rr];
+        mul_vec_done_all  &= mul_vec_v_o[rr];
+        add_vec_ready_all &= add_vec_ready[rr];
+        add_vec_done_all  &= add_vec_v_o[rr];
       end
-
-      ST_LOAD_A: begin
-        if (k_r >= p_d) next_state = ST_LOAD_B;
+      if (k_r + 1 + rr < d) begin
+        lcol_vec_ready_all &= mul_vec_ready[rr] & add_vec_ready[rr];
+        lcol_vec_done_all  &= (wait_kind_r == WAIT_LCOL_VEC_ADD) ? add_vec_v_o[rr] : mul_vec_v_o[rr];
       end
-
-      ST_LOAD_B: begin
-        next_state = ST_REGULARIZE;
+      if (rr < k_r) begin
+        d_vec_ready_all &= mul_vec_ready[rr];
+        d_vec_done_all  &= mul_vec_v_o[rr];
       end
+      if (rr < (d_red_count_r >> 1)) begin
+        d_add_ready_all &= add_vec_ready[rr];
+        d_add_done_all  &= add_vec_v_o[rr];
+      end
+    end
 
-      ST_REGULARIZE: begin
-        if (k_r >= d) next_state = ST_FACTOR_D_INIT;
-        else if (req_regularize_en_i) begin
-          if (add_ready) begin
-            add_v_i = 1'b1;
-            add_a_i = A[k_r][k_r];
-            add_b_i = req_diag_lambda_i;
-            add_sub_i = 1'b0;
-            next_state = ST_REG_WAIT;
-          end
-        end else begin
-          next_state = ST_FACTOR_D_INIT;
+    if (wait_kind_r != WAIT_NONE) begin
+      unique case (wait_kind_r)
+        WAIT_ADD: begin
+          fpu_wait_done = add_v_o;
+          if (add_v_o) add_yumi = 1'b1;
         end
-      end
+        WAIT_MUL: begin
+          fpu_wait_done = mul_v_o;
+          if (mul_v_o) mul_yumi = 1'b1;
+        end
+        WAIT_DIV: begin
+          fpu_wait_done = div_out_valid;
+        end
+        WAIT_DIV_LD_MUL: begin
+          fpu_wait_done = div_out_valid & d_vec_done_all;
+          if (div_out_valid & d_vec_done_all) begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (rr < k_r) mul_vec_yumi[rr] = 1'b1;
+            end
+          end
+        end
+        WAIT_FMA: begin
+          fpu_wait_done = fma_done_all;
+        end
+        WAIT_VEC_ADD: begin
+          fpu_wait_done = add_vec_done_all;
+          if (add_vec_done_all) begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (rr < req_nrhs_i) add_vec_yumi[rr] = 1'b1;
+            end
+          end
+        end
+        WAIT_VEC_MUL: begin
+          fpu_wait_done = mul_vec_done_all;
+          if (mul_vec_done_all) begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (rr < req_nrhs_i) mul_vec_yumi[rr] = 1'b1;
+            end
+          end
+        end
+        WAIT_REG_VEC_ADD: begin
+          fpu_wait_done = 1'b1;
+          for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+            if (rr < d) fpu_wait_done &= add_vec_v_o[rr];
+          end
+          if (fpu_wait_done) begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (rr < d) add_vec_yumi[rr] = 1'b1;
+            end
+          end
+        end
+        WAIT_D_VEC_MUL: begin
+          fpu_wait_done = d_vec_done_all;
+          if (d_vec_done_all) begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (rr < k_r) mul_vec_yumi[rr] = 1'b1;
+            end
+          end
+        end
+        WAIT_D_VEC_ADD: begin
+          fpu_wait_done = d_add_done_all;
+          if (d_add_done_all) begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (rr < (d_red_count_r >> 1)) add_vec_yumi[rr] = 1'b1;
+            end
+          end
+        end
+        WAIT_LCOL_VEC_ADD: begin
+          fpu_wait_done = lcol_vec_done_all;
+          if (lcol_vec_done_all) begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (k_r + 1 + rr < d) add_vec_yumi[rr] = 1'b1;
+            end
+          end
+        end
+        WAIT_LCOL_VEC_MUL: begin
+          fpu_wait_done = lcol_vec_done_all;
+          if (lcol_vec_done_all) begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (k_r + 1 + rr < d) mul_vec_yumi[rr] = 1'b1;
+            end
+          end
+        end
+        default: ;
+      endcase
+    end else begin
+      unique case (state_r)
+        ST_IDLE: begin
+          if (req_valid_i && req_ready_o) next_state = ST_REGULARIZE;
+        end
 
-      ST_REG_WAIT: begin
-        if (add_v_o) begin
-          add_yumi   = 1'b1;
+        ST_LOAD_A: begin
+          next_state = ST_LOAD_B;
+        end
+
+        ST_LOAD_B: begin
           next_state = ST_REGULARIZE;
         end
-      end
 
-      // --------------------------------------------------
-      // D[k] = A[k][k] - sum_{j<k} L[k][j]^2 * D[j]
-      // --------------------------------------------------
-      ST_FACTOR_D_INIT: begin
-        next_state = ST_FACTOR_D_MUL1;
-      end
-
-      ST_FACTOR_D_MUL1: begin
-        if (j_r < k_r) begin
-          if (mul_ready) begin
-            mul_v_i = 1'b1;
-            mul_a_i = L[k_r][j_r];
-            mul_b_i = L[k_r][j_r];
-            next_state = ST_FACTOR_D_MUL1_WAIT;
+        ST_REGULARIZE: begin
+          if (!req_regularize_en_i) begin
+            next_state = ST_FACTOR;
+          end else if (add_vec_ready_all) begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (rr < d) begin
+                add_vec_v_i[rr]   = 1'b1;
+                add_vec_a_i[rr]   = A[rr][rr];
+                add_vec_b_i[rr]   = req_diag_lambda_i;
+                add_vec_sub_i[rr] = 1'b0;
+              end
+            end
+            wait_start = WAIT_REG_VEC_ADD;
           end
-        end else begin
-          next_state = ST_FACTOR_D_FINISH;
         end
-      end
 
-      ST_FACTOR_D_MUL1_WAIT: begin
-        if (mul_v_o) begin
-          mul_yumi   = 1'b1;
-          next_state = ST_FACTOR_D_MUL2;
+        ST_FACTOR: begin
+          unique case (uop_r)
+            UOP_FACTOR_D_MUL1: begin
+              if (j_r < k_r) begin
+                for (int ll = 0; ll < SOLVE_LANES; ll++) begin
+                  if (ll < k_r) begin
+                    fma_v_i[ll]      = 1'b1;
+                    fma_active_d[ll] = 1'b1;
+                    fma_op_i[ll]     = 3'b010;  // c - L[k][j] * LD[k][j]
+                    fma_a_i[ll]      = L[k_r][ll];
+                    fma_b_i[ll]      = LD[k_r][ll];
+                    fma_c_i[ll]      = (ll == 0) ? acc_r : '0;
+                  end
+                end
+                wait_start = WAIT_FMA;
+              end
+            end
+            UOP_FACTOR_D_MUL2: begin
+              if (d_vec_ready_all) begin
+                for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                  if (rr < k_r) begin
+                    mul_vec_v_i[rr] = 1'b1;
+                    mul_vec_a_i[rr] = f0_vec_r[rr];
+                    mul_vec_b_i[rr] = D[rr];
+                  end
+                end
+                wait_start = WAIT_D_VEC_MUL;
+              end
+            end
+            UOP_FACTOR_D_REDUCE: begin
+              if (d_red_count_r > 3'd1) begin
+                for (int ll = 0; ll < SOLVE_LANES; ll++) begin
+                  if (ll < (d_red_count_r >> 1)) begin
+                    fma_v_i[ll]      = 1'b1;
+                    fma_active_d[ll] = 1'b1;
+                    fma_op_i[ll]     = 3'b000;  // f0[2*i] + f0[2*i+1]
+                    fma_a_i[ll]      = FP32_ONE;
+                    fma_b_i[ll]      = f0_vec_r[ll << 1];
+                    fma_c_i[ll]      = f0_vec_r[(ll << 1) + 1];
+                  end
+                end
+                wait_start = WAIT_FMA;
+              end
+            end
+            UOP_FACTOR_D_SUB_SUM: begin
+              if (add_ready) begin
+                add_v_i    = 1'b1;
+                add_a_i    = acc_r;
+                add_b_i    = f0_vec_r[0];
+                add_sub_i  = 1'b1;
+                wait_start = WAIT_ADD;
+              end
+            end
+            UOP_FACTOR_D_SUB: begin
+              if (add_ready) begin
+                add_v_i    = 1'b1;
+                add_a_i    = acc_r;
+                add_b_i    = f0_vec_r[j_r];
+                add_sub_i  = 1'b1;
+                wait_start = WAIT_ADD;
+              end
+            end
+            UOP_FACTOR_D_FINISH: begin
+              if (div_in_ready && !recip_pending_r) begin
+                div_in_valid = 1'b1;
+                div_a_i      = FP32_ONE;
+                div_b_i      = acc_r;
+                recip_launch = 1'b1;
+              end
+            end
+            UOP_FACTOR_D_RECIP: begin
+              if (div_in_ready && !recip_pending_r) begin
+                div_in_valid = 1'b1;
+                div_a_i      = FP32_ONE;
+                div_b_i      = D[k_r];
+                recip_launch = 1'b1;
+              end
+            end
+            UOP_FACTOR_L_MUL1: begin
+              if (j_r < k_r && mul_ready) begin
+                mul_v_i    = 1'b1;
+                mul_a_i    = L[i_r][j_r];
+                mul_b_i    = L[k_r][j_r];
+                wait_start = WAIT_MUL;
+              end
+            end
+            UOP_FACTOR_L_MUL2: begin
+              if (mul_ready) begin
+                mul_v_i    = 1'b1;
+                mul_a_i    = f0_r;
+                mul_b_i    = D[j_r];
+                wait_start = WAIT_MUL;
+              end
+            end
+            UOP_FACTOR_L_SUB: begin
+              if (add_ready) begin
+                add_v_i    = 1'b1;
+                add_a_i    = acc_r;
+                add_b_i    = f0_r;
+                add_sub_i  = 1'b1;
+                wait_start = WAIT_ADD;
+              end
+            end
+            UOP_FACTOR_L_SCALE: begin
+              if (mul_ready) begin
+                mul_v_i    = 1'b1;
+                mul_a_i    = acc_r;
+                mul_b_i    = invD[k_r];
+                wait_start = WAIT_MUL;
+              end
+            end
+            UOP_FACTOR_LD_MUL: begin
+              if (k_r > 0 && d_vec_ready_all) begin
+                for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                  if (rr < k_r) begin
+                    mul_vec_v_i[rr] = 1'b1;
+                    mul_vec_a_i[rr] = L[k_r][rr];
+                    mul_vec_b_i[rr] = D[rr];
+                  end
+                end
+                wait_start = WAIT_D_VEC_MUL;
+              end
+            end
+            UOP_FACTOR_L_COL_MUL1: begin
+              if (j_r < k_r) begin
+                for (int ll = 0; ll < SOLVE_LANES; ll++) begin
+                  if (k_r + 1 + ll < d) begin
+                    fma_v_i[ll]      = 1'b1;
+                    fma_active_d[ll] = 1'b1;
+                    fma_op_i[ll]     = 3'b010;  // acc - L[row][j] * LD[k][j]
+                    fma_a_i[ll]      = L[k_r + 1 + ll][j_r];
+                    fma_b_i[ll]      = LD[k_r][j_r];
+                    fma_c_i[ll]      = acc_vec_r[ll];
+                  end
+                end
+                wait_start = WAIT_FMA;
+              end
+            end
+            UOP_FACTOR_L_COL_SCALE: begin
+              if (invD_valid_r[k_r]) begin
+                for (int ll = 0; ll < SOLVE_LANES; ll++) begin
+                  if (k_r + 1 + ll < d) begin
+                    fma_v_i[ll]      = 1'b1;
+                    fma_active_d[ll] = 1'b1;
+                    fma_op_i[ll]     = 3'b000;  // numerator * invD[k] + 0
+                    fma_a_i[ll]      = acc_vec_r[ll];
+                    fma_b_i[ll]      = invD[k_r];
+                    fma_c_i[ll]      = '0;
+                  end
+                end
+                wait_start = WAIT_FMA;
+              end
+            end
+            default: ;
+          endcase
         end
-      end
 
-      ST_FACTOR_D_MUL2: begin
-        if (mul_ready) begin
-          mul_v_i = 1'b1;
-          mul_a_i = f0_r;  // L[k][j]^2
-          mul_b_i = D[j_r];
-          next_state = ST_FACTOR_D_MUL2_WAIT;
+        ST_FORWARD: begin
+          unique case (uop_r)
+            UOP_FORWARD_MUL: begin
+              if (j_r < i_r) begin
+                for (int rr = 0; rr < SOLVE_LANES; rr++) begin
+                  if (rr < req_nrhs_i) begin
+                    fma_v_i[rr]      = 1'b1;
+                    fma_active_d[rr] = 1'b1;
+                    fma_op_i[rr]     = 3'b010;  // acc - L[i][j] * B[j][rhs]
+                    fma_a_i[rr]      = L[i_r][j_r];
+                    fma_b_i[rr]      = B[j_r][rr];
+                    fma_c_i[rr]      = acc_vec_r[rr];
+                  end
+                end
+                wait_start = WAIT_FMA;
+              end
+            end
+            default: ;
+          endcase
         end
-      end
 
-      ST_FACTOR_D_MUL2_WAIT: begin
-        if (mul_v_o) begin
-          mul_yumi   = 1'b1;
-          next_state = ST_FACTOR_D_SUB;
-        end
-      end
-
-      ST_FACTOR_D_SUB: begin
-        if (add_ready) begin
-          add_v_i = 1'b1;
-          add_a_i = acc_r;
-          add_b_i = f0_r;  // L[k][j]^2 * D[j]
-          add_sub_i = 1'b1;
-          next_state = ST_FACTOR_D_SUB_WAIT;
-        end
-      end
-
-      ST_FACTOR_D_SUB_WAIT: begin
-        if (add_v_o) begin
-          add_yumi   = 1'b1;
-          next_state = ST_FACTOR_D_MUL1;
-        end
-      end
-
-      ST_FACTOR_D_FINISH: begin
-        if (k_r + 1 >= d) next_state = ST_FORWARD_INIT;
-        else next_state = ST_FACTOR_L_INIT;
-      end
-
-      // --------------------------------------------------
-      // L[i][k] = (A[i][k] - sum_{j<k} L[i][j]*L[k][j]*D[j]) / D[k]
-      // --------------------------------------------------
-      ST_FACTOR_L_INIT: begin
-        next_state = ST_FACTOR_L_MUL1;
-      end
-
-      ST_FACTOR_L_MUL1: begin
-        if (j_r < k_r) begin
-          if (mul_ready) begin
-            mul_v_i = 1'b1;
-            mul_a_i = L[i_r][j_r];
-            mul_b_i = L[k_r][j_r];
-            next_state = ST_FACTOR_L_MUL1_WAIT;
+        ST_DIAG: begin
+          if (uop_r == UOP_DIAG_SCALE && k_r < (d * req_nrhs_i)) begin
+            for (int ll = 0; ll < SOLVE_LANES; ll++) begin
+              automatic int task_idx = k_r + ll;
+              automatic int row_idx  = (req_nrhs_i == 0) ? 0 : (task_idx / req_nrhs_i);
+              automatic int rhs_idx  = (req_nrhs_i == 0) ? 0 : (task_idx % req_nrhs_i);
+              if (task_idx < (d * req_nrhs_i)) begin
+                fma_v_i[ll]      = 1'b1;
+                fma_active_d[ll] = 1'b1;
+                fma_op_i[ll]     = 3'b000;  // B[row][rhs] * invD[row] + 0
+                fma_a_i[ll]      = B[row_idx][rhs_idx];
+                fma_b_i[ll]      = invD[row_idx];
+                fma_c_i[ll]      = '0;
+              end
+            end
+            wait_start = WAIT_FMA;
           end
-        end else begin
-          next_state = ST_FACTOR_L_DIV;
         end
-      end
 
-      ST_FACTOR_L_MUL1_WAIT: begin
-        if (mul_v_o) begin
-          mul_yumi   = 1'b1;
-          next_state = ST_FACTOR_L_MUL2;
+        ST_BACKWARD: begin
+          unique case (uop_r)
+            UOP_BACKWARD_MUL: begin
+              if (j_r > i_r && j_r < d) begin
+                for (int rr = 0; rr < SOLVE_LANES; rr++) begin
+                  if (rr < req_nrhs_i) begin
+                    fma_v_i[rr]      = 1'b1;
+                    fma_active_d[rr] = 1'b1;
+                    fma_op_i[rr]     = 3'b010;  // acc - L[j][i] * B[j][rhs]
+                    fma_a_i[rr]      = L[j_r][i_r];
+                    fma_b_i[rr]      = B[j_r][rr];
+                    fma_c_i[rr]      = acc_vec_r[rr];
+                  end
+                end
+                wait_start = WAIT_FMA;
+              end
+            end
+            default: ;
+          endcase
         end
-      end
 
-      ST_FACTOR_L_MUL2: begin
-        if (mul_ready) begin
-          mul_v_i = 1'b1;
-          mul_a_i = f0_r;
-          mul_b_i = D[j_r];
-          next_state = ST_FACTOR_L_MUL2_WAIT;
+        ST_PACK: begin
+          next_state = ST_DONE;
         end
-      end
 
-      ST_FACTOR_L_MUL2_WAIT: begin
-        if (mul_v_o) begin
-          mul_yumi   = 1'b1;
-          next_state = ST_FACTOR_L_SUB;
+        ST_DONE: begin
+          if (rsp_ready_i) next_state = ST_IDLE;
         end
-      end
 
-      ST_FACTOR_L_SUB: begin
-        if (add_ready) begin
-          add_v_i = 1'b1;
-          add_a_i = acc_r;
-          add_b_i = f0_r;
-          add_sub_i = 1'b1;
-          next_state = ST_FACTOR_L_SUB_WAIT;
-        end
-      end
-
-      ST_FACTOR_L_SUB_WAIT: begin
-        if (add_v_o) begin
-          add_yumi   = 1'b1;
-          next_state = ST_FACTOR_L_MUL1;
-        end
-      end
-
-      ST_FACTOR_L_DIV: begin
-        if (div_in_ready) begin
-          div_in_valid = 1'b1;
-          div_a_i      = acc_r;
-          div_b_i      = D[k_r];
-          next_state   = ST_FACTOR_L_DIV_WAIT;
-        end
-      end
-
-      ST_FACTOR_L_DIV_WAIT: begin
-        if (div_out_valid) next_state = ST_FACTOR_L_FINISH;
-      end
-
-      ST_FACTOR_L_FINISH: begin
-        if (i_r + 1 < d) next_state = ST_FACTOR_L_INIT;
-        else if (k_r + 1 < d) next_state = ST_FACTOR_D_INIT;
-        else next_state = ST_FORWARD_INIT;
-      end
-
-      // --------------------------------------------------
-      // Forward solve L * y = B (y stored in B)
-      // y[i][r] = B[i][r] - sum_{j<i} L[i][j] * y[j][r]
-      // --------------------------------------------------
-      ST_FORWARD_INIT: begin
-        next_state = ST_FORWARD_MUL;
-      end
-
-      ST_FORWARD_MUL: begin
-        if (j_r < i_r) begin
-          if (mul_ready) begin
-            mul_v_i = 1'b1;
-            mul_a_i = L[i_r][j_r];
-            mul_b_i = B[j_r][r_r];
-            next_state = ST_FORWARD_MUL_WAIT;
-          end
-        end else begin
-          next_state = ST_FORWARD_FINISH;
-        end
-      end
-
-      ST_FORWARD_MUL_WAIT: begin
-        if (mul_v_o) begin
-          mul_yumi   = 1'b1;
-          next_state = ST_FORWARD_SUB;
-        end
-      end
-
-      ST_FORWARD_SUB: begin
-        if (add_ready) begin
-          add_v_i = 1'b1;
-          add_a_i = acc_r;
-          add_b_i = f0_r;
-          add_sub_i = 1'b1;
-          next_state = ST_FORWARD_SUB_WAIT;
-        end
-      end
-
-      ST_FORWARD_SUB_WAIT: begin
-        if (add_v_o) begin
-          add_yumi   = 1'b1;
-          next_state = ST_FORWARD_MUL;
-        end
-      end
-
-      ST_FORWARD_FINISH: begin
-        if (r_r + 1 < req_nrhs_i) next_state = ST_FORWARD_INIT;
-        else if (i_r + 1 < d) next_state = ST_FORWARD_INIT;
-        else next_state = ST_DIAG_DIV;
-      end
-
-      // --------------------------------------------------
-      // Diagonal scale: z = y / D
-      // --------------------------------------------------
-      ST_DIAG_DIV: begin
-        if (div_in_ready) begin
-          div_in_valid = 1'b1;
-          div_a_i      = B[i_r][r_r];
-          div_b_i      = D[i_r];
-          next_state   = ST_DIAG_DIV_WAIT;
-        end
-      end
-
-      ST_DIAG_DIV_WAIT: begin
-        if (div_out_valid) next_state = ST_DIAG_FINISH;
-      end
-
-      ST_DIAG_FINISH: begin
-        if (r_r + 1 < req_nrhs_i) next_state = ST_DIAG_DIV;
-        else if (i_r + 1 < d) next_state = ST_DIAG_DIV;
-        else next_state = ST_BACKWARD_INIT;
-      end
-
-      // --------------------------------------------------
-      // Backward solve L^T * x = z (x stored in B)
-      // x[i][r] = z[i][r] - sum_{j>i} L[j][i] * x[j][r]
-      // --------------------------------------------------
-      ST_BACKWARD_INIT: begin
-        next_state = ST_BACKWARD_MUL;
-      end
-
-      ST_BACKWARD_MUL: begin
-        if (j_r > i_r && j_r < d) begin
-          if (mul_ready) begin
-            mul_v_i = 1'b1;
-            mul_a_i = L[j_r][i_r];
-            mul_b_i = B[j_r][r_r];
-            next_state = ST_BACKWARD_MUL_WAIT;
-          end
-        end else begin
-          next_state = ST_BACKWARD_FINISH;
-        end
-      end
-
-      ST_BACKWARD_MUL_WAIT: begin
-        if (mul_v_o) begin
-          mul_yumi   = 1'b1;
-          next_state = ST_BACKWARD_SUB;
-        end
-      end
-
-      ST_BACKWARD_SUB: begin
-        if (add_ready) begin
-          add_v_i = 1'b1;
-          add_a_i = acc_r;
-          add_b_i = f0_r;
-          add_sub_i = 1'b1;
-          next_state = ST_BACKWARD_SUB_WAIT;
-        end
-      end
-
-      ST_BACKWARD_SUB_WAIT: begin
-        if (add_v_o) begin
-          add_yumi   = 1'b1;
-          next_state = ST_BACKWARD_MUL;
-        end
-      end
-
-      ST_BACKWARD_FINISH: begin
-        if (r_r + 1 < req_nrhs_i) next_state = ST_BACKWARD_INIT;
-        else if (i_r != 0) next_state = ST_BACKWARD_INIT;
-        else next_state = ST_PACK;
-      end
-
-      // --------------------------------------------------
-      ST_PACK: begin
-        next_state = ST_DONE;
-      end
-
-      ST_DONE: begin
-        if (rsp_ready_i) next_state = ST_IDLE;
-      end
-
-      default: next_state = ST_IDLE;
-    endcase
+        default: next_state = ST_IDLE;
+      endcase
+    end
   end
 
   // ----------------------------------------------------------
@@ -553,12 +778,20 @@ module ldlt_solve_core
   always_ff @(posedge clk_i) begin
     if (reset_i) begin
       state_r       <= ST_IDLE;
+      wait_kind_r   <= WAIT_NONE;
+      wait_uop_r    <= UOP_NONE;
+      uop_r         <= UOP_NONE;
       k_r           <= '0;
       i_r           <= '0;
       j_r           <= '0;
       r_r           <= '0;
       acc_r         <= '0;
       f0_r          <= '0;
+      d_red_count_r <= '0;
+      fma_active_r      <= '0;
+      recip_pending_r  <= 1'b0;
+      recip_k_r        <= '0;
+      invD_valid_r     <= '0;
       fail_r        <= 1'b0;
       regularized_r <= 1'b0;
       nan_guard_r   <= 1'b0;
@@ -567,223 +800,460 @@ module ldlt_solve_core
     end else begin
       state_r <= next_state;
 
-      case (state_r)
-        ST_IDLE: begin
-          if (req_valid_i && req_ready_o) begin
-            k_r           <= '0;
-            i_r           <= '0;
-            j_r           <= '0;
-            r_r           <= '0;
-            fail_r        <= 1'b0;
-            regularized_r <= req_regularize_en_i;
-            nan_guard_r   <= 1'b0;
-            min_pivot_r   <= '0;
-          end
-        end
+      if (recip_pending_r && div_out_valid) begin
+        invD[recip_k_r] <= div_z_o;
+        invD_valid_r[recip_k_r] <= 1'b1;
+        recip_pending_r <= 1'b0;
+        if (is_nan_or_inf(div_z_o)) nan_guard_r <= 1'b1;
+      end
 
-        ST_LOAD_A: begin
-          if (k_r < p_d) begin
-            A[i_r][j_r] <= req_A_flat_i[k_r*32+:32];
-            A[j_r][i_r] <= req_A_flat_i[k_r*32+:32];
-            if (is_nan_or_inf(req_A_flat_i[k_r*32+:32])) nan_guard_r <= 1'b1;
-
-            if (j_r + 1 < d) begin
-              j_r <= j_r + 1;
-            end else begin
-              i_r <= i_r + 1;
-              j_r <= i_r + 1;
+      if (wait_start != WAIT_NONE) begin
+        wait_kind_r  <= wait_start;
+        wait_uop_r   <= (state_r == ST_REGULARIZE) ? UOP_REG_ADD : uop_r;
+        fma_active_r   <= fma_active_d;
+      end else if (fpu_wait_done) begin
+        wait_kind_r  <= WAIT_NONE;
+        wait_uop_r   <= UOP_NONE;
+        fma_active_r   <= '0;
+        unique case (wait_uop_r)
+          UOP_REG_ADD: begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (rr < d) begin
+                A[rr][rr] <= add_vec_z_o[rr];
+                if (is_nan_or_inf(add_vec_z_o[rr])) nan_guard_r <= 1'b1;
+              end
             end
-            k_r <= k_r + 1;
-          end else begin
+            state_r <= ST_FACTOR;
+            k_r     <= '0;
+            i_r     <= '0;
+            j_r     <= '0;
+            uop_r   <= UOP_FACTOR_D_INIT;
+          end
+          UOP_FACTOR_D_MUL1: begin
+            for (int rr = 0; rr < SOLVE_LANES; rr++) begin
+              if (rr < k_r) f0_vec_r[rr] <= fma_z_o[rr];
+            end
+            j_r           <= '0;
+            d_red_count_r <= k_r[2:0];
+            if (k_r <= 1) acc_r <= fma_z_o[0];
+            uop_r         <= (k_r <= 1) ? UOP_FACTOR_D_FINISH : UOP_FACTOR_D_REDUCE;
+          end
+          UOP_FACTOR_D_MUL2: begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (rr < k_r) f0_vec_r[rr] <= mul_vec_z_o[rr];
+            end
+            j_r           <= '0;
+            d_red_count_r <= k_r[2:0];
+            uop_r         <= UOP_FACTOR_D_REDUCE;
+          end
+          UOP_FACTOR_D_REDUCE: begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (rr < (d_red_count_r >> 1)) f0_vec_r[rr] <= fma_z_o[rr];
+            end
+            if (d_red_count_r[0]) f0_vec_r[d_red_count_r >> 1] <= f0_vec_r[d_red_count_r - 1];
+            d_red_count_r <= (d_red_count_r >> 1) + d_red_count_r[0];
+            if (((d_red_count_r >> 1) + d_red_count_r[0]) <= 3'd1) begin
+              acc_r <= fma_z_o[0];
+              uop_r <= UOP_FACTOR_D_FINISH;
+            end else begin
+              uop_r <= UOP_FACTOR_D_REDUCE;
+            end
+          end
+          UOP_FACTOR_D_SUB_SUM: begin
+            acc_r <= add_z_o;
+            j_r   <= '0;
+            uop_r <= UOP_FACTOR_D_FINISH;
+          end
+          UOP_FACTOR_D_SUB: begin
+            acc_r <= add_z_o;
+            if (j_r + 1 < k_r) begin
+              j_r   <= j_r + 1;
+              uop_r <= UOP_FACTOR_D_SUB;
+            end else begin
+              j_r   <= '0;
+              uop_r <= UOP_FACTOR_D_FINISH;
+            end
+          end
+          UOP_FACTOR_D_RECIP: begin
+            invD[k_r] <= div_z_o;
+            invD_valid_r[k_r] <= 1'b1;
+            if (is_nan_or_inf(div_z_o)) nan_guard_r <= 1'b1;
+            j_r <= '0;
+            if (k_r + 1 >= d) begin
+              state_r <= ST_FORWARD;
+              k_r     <= '0;
+              i_r     <= '0;
+              r_r     <= '0;
+              uop_r   <= UOP_FORWARD_INIT;
+            end else begin
+              i_r   <= k_r + 1;
+              uop_r <= UOP_FACTOR_L_COL_INIT;
+            end
+          end
+          UOP_FACTOR_L_MUL1: begin
+            f0_r  <= mul_z_o;
+            uop_r <= UOP_FACTOR_L_MUL2;
+          end
+          UOP_FACTOR_L_MUL2: begin
+            f0_r  <= mul_z_o;
+            uop_r <= UOP_FACTOR_L_SUB;
+          end
+          UOP_FACTOR_L_SUB: begin
+            acc_r <= add_z_o;
+            j_r   <= j_r + 1;
+            uop_r <= UOP_FACTOR_L_MUL1;
+          end
+          UOP_FACTOR_L_SCALE: begin
+            L[i_r][k_r] <= mul_z_o;
+            if (is_nan_or_inf(mul_z_o)) nan_guard_r <= 1'b1;
+            uop_r <= UOP_FACTOR_L_FINISH;
+          end
+          UOP_FACTOR_LD_MUL: begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (rr < k_r) LD[k_r][rr] <= mul_vec_z_o[rr];
+            end
+            uop_r <= UOP_FACTOR_L_COL_INIT;
+          end
+          UOP_FACTOR_L_COL_MUL1: begin
+            for (int rr = 0; rr < SOLVE_LANES; rr++) begin
+              if (k_r + 1 + rr < d) acc_vec_r[rr] <= fma_z_o[rr];
+            end
+            j_r   <= j_r + 1;
+            uop_r <= UOP_FACTOR_L_COL_MUL1;
+          end
+          UOP_FACTOR_L_COL_MUL2: begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (k_r + 1 + rr < d) f0_vec_r[rr] <= mul_vec_z_o[rr];
+            end
+            uop_r <= UOP_FACTOR_L_COL_SUB;
+          end
+          UOP_FACTOR_L_COL_SUB: begin
+            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+              if (k_r + 1 + rr < d) acc_vec_r[rr] <= add_vec_z_o[rr];
+            end
+            j_r   <= j_r + 1;
+            uop_r <= UOP_FACTOR_L_COL_MUL1;
+          end
+          UOP_FACTOR_L_COL_SCALE: begin
+            for (int rr = 0; rr < SOLVE_LANES; rr++) begin
+              if (k_r + 1 + rr < d) begin
+                L[k_r + 1 + rr][k_r]  <= fma_z_o[rr];
+                LD[k_r + 1 + rr][k_r] <= acc_vec_r[rr];
+                if (is_nan_or_inf(fma_z_o[rr])) nan_guard_r <= 1'b1;
+              end
+            end
+            if (k_r + 1 < d) begin
+              k_r   <= k_r + 1;
+              i_r   <= k_r + 2;
+              j_r   <= '0;
+              uop_r <= UOP_FACTOR_D_INIT;
+            end else begin
+              state_r <= ST_FORWARD;
+              k_r     <= '0;
+              i_r     <= '0;
+              r_r     <= '0;
+              uop_r   <= UOP_FORWARD_INIT;
+            end
+          end
+          UOP_FORWARD_MUL: begin
+            for (int rr = 0; rr < SOLVE_LANES; rr++) begin
+              if (rr < req_nrhs_i) acc_vec_r[rr] <= fma_z_o[rr];
+            end
+            j_r <= j_r + 1;
+            uop_r <= UOP_FORWARD_MUL;
+          end
+          UOP_DIAG_SCALE: begin
+            for (int ll = 0; ll < SOLVE_LANES; ll++) begin
+              automatic int task_idx = k_r + ll;
+              automatic int row_idx  = (req_nrhs_i == 0) ? 0 : (task_idx / req_nrhs_i);
+              automatic int rhs_idx  = (req_nrhs_i == 0) ? 0 : (task_idx % req_nrhs_i);
+              if (task_idx < (d * req_nrhs_i)) begin
+                B[row_idx][rhs_idx] <= fma_z_o[ll];
+                if (is_nan_or_inf(fma_z_o[ll])) nan_guard_r <= 1'b1;
+              end
+            end
+            k_r <= k_r + SOLVE_LANES;
+            if (k_r + SOLVE_LANES >= (d * req_nrhs_i)) uop_r <= UOP_DIAG_FINISH;
+            else uop_r <= UOP_DIAG_SCALE;
+          end
+          UOP_BACKWARD_MUL: begin
+            for (int rr = 0; rr < SOLVE_LANES; rr++) begin
+              if (rr < req_nrhs_i) acc_vec_r[rr] <= fma_z_o[rr];
+            end
+            j_r <= j_r - 1;
+            uop_r <= UOP_BACKWARD_MUL;
+          end
+          default: ;
+        endcase
+      end else begin
+        unique case (state_r)
+          ST_IDLE: begin
+            if (req_valid_i && req_ready_o) begin
+              automatic int packed_idx;
+              packed_idx = 0;
+              k_r           <= '0;
+              i_r           <= '0;
+              j_r           <= '0;
+              r_r           <= '0;
+              d_red_count_r <= '0;
+              uop_r         <= UOP_NONE;
+              wait_kind_r   <= WAIT_NONE;
+              wait_uop_r    <= UOP_NONE;
+              recip_pending_r <= 1'b0;
+              recip_k_r       <= '0;
+              invD_valid_r <= '0;
+              fail_r        <= 1'b0;
+              regularized_r <= req_regularize_en_i;
+              nan_guard_r   <= 1'b0;
+              min_pivot_r   <= '0;
+              for (int ii = 0; ii < GBP_MAX_VAR_DIM; ii++) begin
+                for (int jj = 0; jj < GBP_MAX_VAR_DIM; jj++) begin
+                  if (ii < d && jj < d && jj >= ii) begin
+                    A[ii][jj] <= req_A_flat_i[packed_idx*32+:32];
+                    A[jj][ii] <= req_A_flat_i[packed_idx*32+:32];
+                    if (is_nan_or_inf(req_A_flat_i[packed_idx*32+:32])) nan_guard_r <= 1'b1;
+                    packed_idx = packed_idx + 1;
+                  end else if (ii < d && jj < d && jj < ii) begin
+                    // Symmetric entry is assigned by the jj >= ii case.
+                  end else begin
+                    A[ii][jj] <= '0;
+                  end
+                end
+              end
+              for (int ii = 0; ii < GBP_MAX_VAR_DIM; ii++) begin
+                for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                  if (ii < d && rr < req_nrhs_i) B[ii][rr] <= req_B_flat_i[(ii*GBP_MAX_RHS+rr)*32+:32];
+                  else B[ii][rr] <= '0;
+                end
+              end
+            end
+          end
+
+          ST_LOAD_A: begin
+            automatic int packed_idx;
+            packed_idx = 0;
+            for (int ii = 0; ii < GBP_MAX_VAR_DIM; ii++) begin
+              for (int jj = 0; jj < GBP_MAX_VAR_DIM; jj++) begin
+                if (ii < d && jj < d && jj >= ii) begin
+                  A[ii][jj] <= req_A_flat_i[packed_idx*32+:32];
+                  A[jj][ii] <= req_A_flat_i[packed_idx*32+:32];
+                  if (is_nan_or_inf(req_A_flat_i[packed_idx*32+:32])) nan_guard_r <= 1'b1;
+                  packed_idx = packed_idx + 1;
+                end else if (ii < d && jj < d && jj < ii) begin
+                  // Symmetric entry is assigned by the jj >= ii case.
+                end else begin
+                  A[ii][jj] <= '0;
+                end
+              end
+            end
             k_r <= '0;
             i_r <= '0;
             j_r <= '0;
           end
-        end
 
-        ST_LOAD_B: begin
-          for (int ii = 0; ii < GBP_MAX_VAR_DIM; ii++) begin
-            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
-              if (ii < d && rr < req_nrhs_i) B[ii][rr] <= req_B_flat_i[(ii*GBP_MAX_RHS+rr)*32+:32];
-              else B[ii][rr] <= '0;
+          ST_LOAD_B: begin
+            for (int ii = 0; ii < GBP_MAX_VAR_DIM; ii++) begin
+              for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                if (ii < d && rr < req_nrhs_i) B[ii][rr] <= req_B_flat_i[(ii*GBP_MAX_RHS+rr)*32+:32];
+                else B[ii][rr] <= '0;
+              end
             end
           end
-        end
 
-        ST_REG_WAIT: begin
-          if (add_v_o) begin
-            A[k_r][k_r] <= add_z_o;
-            if (is_nan_or_inf(add_z_o)) nan_guard_r <= 1'b1;
-          end
-        end
-
-        ST_FACTOR_D_INIT: begin
-          acc_r <= A[k_r][k_r];
-          j_r   <= '0;
-        end
-
-        ST_FACTOR_D_MUL1_WAIT: begin
-          if (mul_v_o) f0_r <= mul_z_o;
-        end
-
-        ST_FACTOR_D_MUL2_WAIT: begin
-          if (mul_v_o) f0_r <= mul_z_o;
-        end
-
-        ST_FACTOR_D_SUB_WAIT: begin
-          if (add_v_o) begin
-            acc_r <= add_z_o;
-            j_r   <= j_r + 1;
-          end
-        end
-
-        ST_FACTOR_D_FINISH: begin
-          D[k_r] <= acc_r;
-          if (!(acc_r > req_pivot_eps_i)) fail_r <= 1'b1;
-          else if (min_pivot_r == '0 || acc_r < min_pivot_r) min_pivot_r <= acc_r;
-          if (is_nan_or_inf(acc_r)) nan_guard_r <= 1'b1;
-
-          j_r <= '0;
-          if (k_r + 1 < d) begin
-            // Compute L[:,k] next, start at row k+1
-            i_r <= k_r + 1;
-          end else begin
-            // Last D done; prepare for forward solve
-            k_r <= '0;
-            i_r <= '0;
-            r_r <= '0;
-          end
-        end
-
-        ST_FACTOR_L_INIT: begin
-          acc_r <= A[i_r][k_r];
-          j_r   <= '0;
-        end
-
-        ST_FACTOR_L_MUL1_WAIT: begin
-          if (mul_v_o) f0_r <= mul_z_o;
-        end
-
-        ST_FACTOR_L_MUL2_WAIT: begin
-          if (mul_v_o) f0_r <= mul_z_o;
-        end
-
-        ST_FACTOR_L_SUB_WAIT: begin
-          if (add_v_o) begin
-            acc_r <= add_z_o;
-            j_r   <= j_r + 1;
-          end
-        end
-
-        ST_FACTOR_L_DIV_WAIT: begin
-          if (div_out_valid) begin
-            L[i_r][k_r] <= div_z_o;
-            if (is_nan_or_inf(div_z_o)) nan_guard_r <= 1'b1;
-          end
-        end
-
-        ST_FACTOR_L_FINISH: begin
-          j_r <= '0;
-          if (i_r + 1 < d) begin
-            i_r <= i_r + 1;
-          end else if (k_r + 1 < d) begin
-            k_r <= k_r + 1;
-            i_r <= k_r + 2;
-          end else begin
-            // All L computed, move to forward solve
-            k_r <= '0;
-            i_r <= '0;
-            r_r <= '0;
-          end
-        end
-
-        ST_FORWARD_INIT: begin
-          acc_r <= B[i_r][r_r];
-          j_r   <= '0;
-        end
-
-        ST_FORWARD_MUL_WAIT: begin
-          if (mul_v_o) f0_r <= mul_z_o;
-        end
-
-        ST_FORWARD_SUB_WAIT: begin
-          if (add_v_o) begin
-            acc_r <= add_z_o;
-            j_r   <= j_r + 1;
-          end
-        end
-
-        ST_FORWARD_FINISH: begin
-          B[i_r][r_r] <= acc_r;
-          if (is_nan_or_inf(acc_r)) nan_guard_r <= 1'b1;
-          if (r_r + 1 < req_nrhs_i) begin
-            r_r <= r_r + 1;
-          end else begin
-            r_r <= '0;
-            if (i_r + 1 < d) i_r <= i_r + 1;
-            else i_r <= '0;
-          end
-        end
-
-        ST_DIAG_DIV_WAIT: begin
-          if (div_out_valid) begin
-            B[i_r][r_r] <= div_z_o;
-            if (is_nan_or_inf(div_z_o)) nan_guard_r <= 1'b1;
-          end
-        end
-
-        ST_DIAG_FINISH: begin
-          if (r_r + 1 < req_nrhs_i) begin
-            r_r <= r_r + 1;
-          end else begin
-            r_r <= '0;
-            if (i_r + 1 < d) begin
-              i_r <= i_r + 1;
-            end else begin
-              // Last diagonal scale done; prepare to start backward solve at row d-1
-              i_r <= d - 1;
+          ST_REGULARIZE: begin
+            if (!req_regularize_en_i) begin
+              k_r   <= '0;
+              i_r   <= '0;
+              j_r   <= '0;
+              uop_r <= UOP_FACTOR_D_INIT;
+            end else if (wait_start == WAIT_REG_VEC_ADD) begin
+              uop_r <= UOP_REG_ADD;
             end
           end
-        end
 
-        ST_BACKWARD_INIT: begin
-          acc_r <= B[i_r][r_r];
-          j_r   <= d - 1;
-        end
-
-        ST_BACKWARD_MUL_WAIT: begin
-          if (mul_v_o) f0_r <= mul_z_o;
-        end
-
-        ST_BACKWARD_SUB_WAIT: begin
-          if (add_v_o) begin
-            acc_r <= add_z_o;
-            j_r   <= j_r - 1;
+          ST_FACTOR: begin
+            unique case (uop_r)
+              UOP_FACTOR_D_INIT: begin
+                acc_r <= A[k_r][k_r];
+                j_r   <= '0;
+                uop_r <= UOP_FACTOR_D_MUL1;
+              end
+              UOP_FACTOR_D_MUL1: begin
+                if (j_r >= k_r) uop_r <= UOP_FACTOR_D_FINISH;
+              end
+              UOP_FACTOR_D_REDUCE: begin
+                if (d_red_count_r <= 3'd1) uop_r <= UOP_FACTOR_D_FINISH;
+              end
+              UOP_FACTOR_D_FINISH: begin
+                if (recip_launch) begin
+                  D[k_r] <= acc_r;
+                  invD_valid_r[k_r] <= 1'b0;
+                  recip_pending_r <= 1'b1;
+                  recip_k_r       <= k_r[2:0];
+                  if (!(acc_r > req_pivot_eps_i)) fail_r <= 1'b1;
+                  else if (min_pivot_r == '0 || acc_r < min_pivot_r) min_pivot_r <= acc_r;
+                  if (is_nan_or_inf(acc_r)) nan_guard_r <= 1'b1;
+                  if (k_r + 1 >= d) begin
+                    uop_r <= UOP_FACTOR_D_RECIP_WAIT;
+                  end else begin
+                    i_r   <= k_r + 1;
+                    j_r   <= '0;
+                    uop_r <= UOP_FACTOR_L_COL_INIT;
+                  end
+                end
+              end
+              UOP_FACTOR_D_RECIP: begin
+                if (recip_launch) begin
+                  recip_pending_r <= 1'b1;
+                  recip_k_r       <= k_r[2:0];
+                  if (k_r + 1 >= d) begin
+                    uop_r <= UOP_FACTOR_D_RECIP_WAIT;
+                  end else begin
+                    i_r   <= k_r + 1;
+                    j_r   <= '0;
+                    uop_r <= UOP_FACTOR_L_COL_INIT;
+                  end
+                end
+              end
+              UOP_FACTOR_D_RECIP_WAIT: begin
+                if (!recip_pending_r || (div_out_valid && recip_k_r == k_r[2:0])) begin
+                  state_r <= ST_FORWARD;
+                  k_r     <= '0;
+                  i_r     <= '0;
+                  r_r     <= '0;
+                  uop_r   <= UOP_FORWARD_INIT;
+                end
+              end
+              UOP_FACTOR_L_INIT: begin
+                acc_r <= A[i_r][k_r];
+                j_r   <= '0;
+                uop_r <= UOP_FACTOR_L_MUL1;
+              end
+              UOP_FACTOR_L_COL_INIT: begin
+                for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                  if (k_r + 1 + rr < d) acc_vec_r[rr] <= A[k_r + 1 + rr][k_r];
+                  else acc_vec_r[rr] <= '0;
+                end
+                j_r               <= '0;
+                uop_r             <= (k_r == 0) ? UOP_FACTOR_L_COL_SCALE : UOP_FACTOR_L_COL_MUL1;
+              end
+              UOP_FACTOR_L_COL_MUL1: begin
+                if (j_r >= k_r) uop_r <= UOP_FACTOR_L_COL_SCALE;
+              end
+              UOP_FACTOR_L_MUL1: begin
+                if (j_r >= k_r) uop_r <= UOP_FACTOR_L_SCALE;
+              end
+              UOP_FACTOR_L_FINISH: begin
+                j_r <= '0;
+                if (i_r + 1 < d) begin
+                  i_r   <= i_r + 1;
+                  uop_r <= UOP_FACTOR_L_INIT;
+                end else if (k_r + 1 < d) begin
+                  k_r   <= k_r + 1;
+                  i_r   <= k_r + 2;
+                  uop_r <= UOP_FACTOR_D_INIT;
+                end else begin
+                  state_r <= ST_FORWARD;
+                  k_r     <= '0;
+                  i_r     <= '0;
+                  r_r     <= '0;
+                  uop_r   <= UOP_FORWARD_INIT;
+                end
+              end
+              default: ;
+            endcase
           end
-        end
 
-        ST_BACKWARD_FINISH: begin
-          B[i_r][r_r] <= acc_r;
-          if (is_nan_or_inf(acc_r)) nan_guard_r <= 1'b1;
-          if (r_r + 1 < req_nrhs_i) begin
-            r_r <= r_r + 1;
-          end else begin
-            r_r <= '0;
-            if (i_r != 0) i_r <= i_r - 1;
+          ST_FORWARD: begin
+            unique case (uop_r)
+              UOP_FORWARD_INIT: begin
+                for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                  if (rr < req_nrhs_i) acc_vec_r[rr] <= B[i_r][rr];
+                  else acc_vec_r[rr] <= '0;
+                end
+                j_r               <= '0;
+                uop_r             <= (i_r == 0) ? UOP_FORWARD_FINISH : UOP_FORWARD_MUL;
+              end
+              UOP_FORWARD_MUL: begin
+                if (j_r >= i_r) uop_r <= UOP_FORWARD_FINISH;
+              end
+              UOP_FORWARD_FINISH: begin
+                for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                  if (rr < req_nrhs_i) begin
+                    B[i_r][rr] <= acc_vec_r[rr];
+                    if (is_nan_or_inf(acc_vec_r[rr])) nan_guard_r <= 1'b1;
+                  end
+                end
+                r_r <= '0;
+                if (i_r + 1 < d) begin
+                  i_r   <= i_r + 1;
+                  uop_r <= UOP_FORWARD_INIT;
+                end else begin
+                  state_r <= ST_DIAG;
+                  k_r     <= '0;
+                  i_r     <= '0;
+                  uop_r   <= UOP_DIAG_SCALE;
+                end
+              end
+              default: ;
+            endcase
           end
-        end
 
-        ST_PACK: begin
-          for (int ii = 0; ii < GBP_MAX_VAR_DIM; ii++) begin
-            for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
-              if (ii < d && rr < req_nrhs_i) rsp_X_flat_o[(ii*GBP_MAX_RHS+rr)*32+:32] <= B[ii][rr];
-              else rsp_X_flat_o[(ii*GBP_MAX_RHS+rr)*32+:32] <= '0;
+          ST_DIAG: begin
+            if (uop_r == UOP_DIAG_FINISH) begin
+              r_r     <= '0;
+              k_r     <= '0;
+              state_r <= ST_BACKWARD;
+              i_r     <= d - 1;
+              uop_r   <= UOP_BACKWARD_INIT;
             end
           end
-        end
 
-        default: ;
-      endcase
+          ST_BACKWARD: begin
+            unique case (uop_r)
+              UOP_BACKWARD_INIT: begin
+                for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                  if (rr < req_nrhs_i) acc_vec_r[rr] <= B[i_r][rr];
+                  else acc_vec_r[rr] <= '0;
+                end
+                j_r               <= d - 1;
+                uop_r             <= (i_r + 1 >= d) ? UOP_BACKWARD_FINISH : UOP_BACKWARD_MUL;
+              end
+              UOP_BACKWARD_MUL: begin
+                if (!(j_r > i_r && j_r < d)) uop_r <= UOP_BACKWARD_FINISH;
+              end
+              UOP_BACKWARD_FINISH: begin
+                for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                  if (rr < req_nrhs_i) begin
+                    B[i_r][rr] <= acc_vec_r[rr];
+                    if (is_nan_or_inf(acc_vec_r[rr])) nan_guard_r <= 1'b1;
+                  end
+                end
+                r_r <= '0;
+                if (i_r != 0) begin
+                  i_r   <= i_r - 1;
+                  uop_r <= UOP_BACKWARD_INIT;
+                end else begin
+                  state_r <= ST_PACK;
+                  uop_r   <= UOP_NONE;
+                end
+              end
+              default: ;
+            endcase
+          end
+
+          ST_PACK: begin
+            for (int ii = 0; ii < GBP_MAX_VAR_DIM; ii++) begin
+              for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                if (ii < d && rr < req_nrhs_i) rsp_X_flat_o[(ii*GBP_MAX_RHS+rr)*32+:32] <= B[ii][rr];
+                else rsp_X_flat_o[(ii*GBP_MAX_RHS+rr)*32+:32] <= '0;
+              end
+            end
+          end
+
+          default: ;
+        endcase
+      end
     end
   end
 
@@ -799,4 +1269,65 @@ module ldlt_solve_core
   assign rsp_nan_guard_o = nan_guard_r;
   assign rsp_min_pivot_o = min_pivot_r;
 
+endmodule
+
+// ----------------------------------------------------------
+// FP32 fused multiply-add wrapper around HardFloat mulAddRecFN.
+// op_i follows HardFloat mulAddRecFN op[1:0]:
+//   3'b000: (a * b) + c
+//   3'b010: c - (a * b)
+// With pipelineStages={1,1}, v_o is delayed by two cycles.
+// ----------------------------------------------------------
+module fp32_fma_pipe (
+    input  logic        clk_i,
+    input  logic        reset_i,
+    input  logic        v_i,
+    input  logic [2:0]  op_i,
+    input  logic [31:0] a_i,
+    input  logic [31:0] b_i,
+    input  logic [31:0] c_i,
+    output logic        ready_and_o,
+    output logic        v_o,
+    output logic [31:0] z_o
+);
+  localparam int FP_E = 8;
+  localparam int FP_M = 24;
+
+  logic [32:0] rec_a, rec_b, rec_c, rec_z;
+  logic [4:0]  exception_flags;
+  logic [31:0] out_imul;
+  logic [1:0]  v_pipe_r;
+
+  assign ready_and_o = 1'b1;
+
+  fNToRecFN #(.expWidth(FP_E), .sigWidth(FP_M)) u_rec_a (.in(a_i), .out(rec_a));
+  fNToRecFN #(.expWidth(FP_E), .sigWidth(FP_M)) u_rec_b (.in(b_i), .out(rec_b));
+  fNToRecFN #(.expWidth(FP_E), .sigWidth(FP_M)) u_rec_c (.in(c_i), .out(rec_c));
+
+  mulAddRecFN #(
+      .expWidth(FP_E),
+      .sigWidth(FP_M),
+      .pipelineStages('{1, 1}),
+      .imulEn(1'b0)
+  ) u_fma (
+      .clock(clk_i),
+      .control(`flControl_default),
+      .op(op_i),
+      .a(rec_a),
+      .b(rec_b),
+      .c(rec_c),
+      .roundingMode(3'b000),
+      .out(rec_z),
+      .exceptionFlags(exception_flags),
+      .out_imul(out_imul)
+  );
+
+  recFNToFN #(.expWidth(FP_E), .sigWidth(FP_M)) u_unrec (.in(rec_z), .out(z_o));
+
+  always_ff @(posedge clk_i) begin
+    if (reset_i) v_pipe_r <= '0;
+    else v_pipe_r <= {v_pipe_r[0], v_i};
+  end
+
+  assign v_o = v_pipe_r[1];
 endmodule

@@ -15,15 +15,37 @@ static void tick(Vgbp_pe_fetch_subsystem_top* dut) {
   dut->eval();
 }
 
+static void eval_fall(Vgbp_pe_fetch_subsystem_top* dut) {
+  dut->clk = 0;
+  dut->eval();
+}
+
 static void reset_dut(Vgbp_pe_fetch_subsystem_top* dut) {
   dut->rst_n = 0;
   dut->adj_valid_i = 0;
+  dut->adj_msg_slot_i = 0;
+  dut->adj_neighbor_dof_i = 1;
+  dut->adj_current_is_factor_i = 0;
   dut->rx_notif_valid_i = 0;
   dut->tx_fetch_req_ready_i = 1;
   dut->remote_ready_i = 1;
   for (int i = 0; i < 5; ++i) tick(dut);
   dut->rst_n = 1;
   for (int i = 0; i < 3; ++i) tick(dut);
+}
+
+static int ready_bit_now(Vgbp_pe_fetch_subsystem_top* dut, int node_id) {
+  int word = node_id / 32;
+  int bit  = node_id % 32;
+  return (dut->node_ready_o[word] >> bit) & 1u;
+}
+
+static int wait_node_ready(Vgbp_pe_fetch_subsystem_top* dut, int node_id, int max_cycles = 50) {
+  for (int i = 0; i < max_cycles; ++i) {
+    if (ready_bit_now(dut, node_id)) return 1;
+    tick(dut);
+  }
+  return ready_bit_now(dut, node_id);
 }
 
 // ── Test 1: Remote adjacency + notification produces fetch request ──
@@ -231,8 +253,8 @@ static int test_response_full_path(Vgbp_pe_fetch_subsystem_top* dut) {
   dut->rx_fetch_resp_valid_i = 0;
   dut->rx_fetch_resp_done_valid_i = 0;
 
-  // Wait one cycle for completion to propagate
-  tick(dut);
+  // Completion is delayed until response data has been written to SPM.
+  wait_node_ready(dut, 0x10);
 
   // Verify node_ready_o[0x10] is high
   // node_ready_o is 1024 bits = 32 x 32-bit words. Node 16 is word 0 bit 16.
@@ -261,29 +283,46 @@ static int test_deduplication(Vgbp_pe_fetch_subsystem_top* dut) {
     dut->adj_last_i = (i == 2);
     dut->adj_edge_idx_i = i;
     dut->adj_current_node_id_i = 0x11;
+    int wait_cycles = 0;
+    eval_fall(dut);
+    while (!dut->adj_ready_o && wait_cycles < 20) {
+      tick(dut);
+      eval_fall(dut);
+      wait_cycles++;
+    }
     tick(dut);
   }
   dut->adj_valid_i = 0;
 
-  // Send one notification
-  dut->rx_notif_valid_i = 1;
-  dut->rx_notif_source_node_id_i = 0x30;
-  tick(dut);
-  dut->rx_notif_valid_i = 0;
+  // Hold TX while notifications are injected so the count window does not miss
+  // an early request.
+  dut->tx_fetch_req_ready_i = 0;
 
-  // Count fetch request rising edges over 30 cycles
+  // Send one notification per registered entry.  The scoreboard consumes a
+  // notification for one matching remote entry at a time.
+  for (int i = 0; i < 3; ++i) {
+    dut->rx_notif_valid_i = 1;
+    dut->rx_notif_source_node_id_i = 0x30;
+    tick(dut);
+  }
+  dut->rx_notif_valid_i = 0;
+  dut->tx_fetch_req_ready_i = 1;
+
+  // Count the first mailbox store of each fetch request.  Each request emits
+  // three mailbox stores, so only store_idx==0 is counted.
   int req_count = 0;
-  int prev_valid = 0;
-  for (int i = 0; i < 30; ++i) {
-    if (dut->tx_fetch_req_valid_o && !prev_valid) req_count++;
-    prev_valid = dut->tx_fetch_req_valid_o;
+  for (int i = 0; i < 100; ++i) {
+    if (dut->tx_fetch_req_valid_o && dut->tx_fetch_req_ready_i
+        && dut->tx_fetch_req_store_idx_o == 0) {
+      req_count++;
+    }
     tick(dut);
   }
 
-  // The scoreboard keeps 3 separate entries (one per edge registration),
-  // so 3 fetches should be issued, one per edge.
-  if (req_count != 3) {
-    fprintf(stderr, "\n    FAIL: %d fetch requests, expected 3", req_count);
+  // The scoreboard keeps 3 edges, but they share one remote source staging
+  // entry, so only one fetch should be issued.
+  if (req_count != 1) {
+    fprintf(stderr, "\n    FAIL: %d fetch requests, expected 1", req_count);
     pass = 0;
   }
 
@@ -327,15 +366,15 @@ static int test_notification_mismatch(Vgbp_pe_fetch_subsystem_top* dut) {
 static int node_ready_bit(Vgbp_pe_fetch_subsystem_top* dut, int node_id) {
   int word = node_id / 32;
   int bit  = node_id % 32;
-  return (dut->node_ready_o[word] >> bit) & 1u;
+  return ready_bit_now(dut, node_id);
 }
 
-// ── Test 7: Scoreboard Full ──
-// The response_collector closes the batch when OUTSTANDING_DEPTH (8) fetches
-// are in flight. Once the batch is closed, scoreboard_prefetcher deasserts
-// adj_ready_o and refuses new edges even though the edge table is not full.
+// ── Test 7: Serialized Remote Fetch Issue ──
+// The response path does not tag every DATA flit, so the prefetcher issues at
+// most one remote fetch per PE until response_collector supports interleaved
+// response streams.
 static int test_scoreboard_full(Vgbp_pe_fetch_subsystem_top* dut) {
-  printf("  Test 7: Scoreboard Full...");
+  printf("  Test 7: Serialized Remote Fetch Issue...");
   reset_dut(dut);
   int pass = 1;
 
@@ -366,24 +405,29 @@ static int test_scoreboard_full(Vgbp_pe_fetch_subsystem_top* dut) {
   }
   dut->rx_notif_valid_i = 0;
 
-  // Wait until all fetch requests have been issued and accepted
+  // Wait until the first fetch request has been issued and accepted.
   int cycles = 0;
-  while (dut->scoreboard_occupancy_o < BATCH_LIMIT && cycles < 200) {
+  while (dut->scoreboard_occupancy_o < 1 && cycles < 200) {
     tick(dut);
     cycles++;
   }
   if (cycles >= 200) {
-    fprintf(stderr, "\n    FAIL: occupancy=%d, expected %d", dut->scoreboard_occupancy_o, BATCH_LIMIT);
+    fprintf(stderr, "\n    FAIL: occupancy=%d, expected first in-flight fetch", dut->scoreboard_occupancy_o);
     pass = 0;
   }
 
-  // Batch should now be closed -> adj_ready_o must be 0
-  if (dut->adj_ready_o) {
-    fprintf(stderr, "\n    FAIL: adj_ready=1 when batch closed (full)");
+  if (dut->scoreboard_occupancy_o != 1) {
+    fprintf(stderr, "\n    FAIL: occupancy=%d, expected serialized occupancy 1", dut->scoreboard_occupancy_o);
     pass = 0;
   }
 
-  // Try to inject one more edge; scoreboard should reject it
+  if (!dut->adj_ready_o) {
+    fprintf(stderr, "\n    FAIL: adj_ready=0 while serialized fetch is in flight");
+    pass = 0;
+  }
+
+  // Try to inject one more edge; adjacency should still be accepted because
+  // serialization limits fetch issue, not descriptor scanning.
   int occ_before = dut->scoreboard_occupancy_o;
   dut->adj_valid_i = 1;
   dut->adj_neighbor_id_i = 0x400;
@@ -395,7 +439,7 @@ static int test_scoreboard_full(Vgbp_pe_fetch_subsystem_top* dut) {
   tick(dut);
 
   if (dut->scoreboard_occupancy_o != occ_before) {
-    fprintf(stderr, "\n    FAIL: occupancy changed from %d to %d after rejected adj", occ_before, dut->scoreboard_occupancy_o);
+    fprintf(stderr, "\n    FAIL: occupancy changed from %d to %d before completion", occ_before, dut->scoreboard_occupancy_o);
     pass = 0;
   }
 
@@ -496,8 +540,8 @@ static int test_node_ready_remote(Vgbp_pe_fetch_subsystem_top* dut) {
   dut->rx_fetch_resp_valid_i = 0;
   dut->rx_fetch_resp_done_valid_i = 0;
 
-  // Give scoreboard a cycle to decrement pending
-  tick(dut);
+  // Give response_collector/scoreboard time to publish completion.
+  wait_node_ready(dut, 0x30);
 
   if (!node_ready_bit(dut, 0x30)) {
     fprintf(stderr, "\n    FAIL: node_ready_o[0x30]=0 after remote completion");
@@ -570,7 +614,7 @@ static int test_node_ready_mixed(Vgbp_pe_fetch_subsystem_top* dut) {
   dut->rx_fetch_resp_valid_i = 0;
   dut->rx_fetch_resp_done_valid_i = 0;
 
-  tick(dut);
+  wait_node_ready(dut, 0x50);
 
   // Now both edges satisfied (local ready + remote complete) -> pending=0
   if (!node_ready_bit(dut, 0x50)) {

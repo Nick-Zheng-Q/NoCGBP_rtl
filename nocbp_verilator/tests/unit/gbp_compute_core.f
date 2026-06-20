@@ -36,6 +36,7 @@
 ../imports/HardFloat/source/isSigNaNRecFN.v
 ../imports/HardFloat/source/fNToRecFN.v
 ../imports/HardFloat/source/recFNToFN.v
+../imports/HardFloat/source/mulAddRecFN.v
 ../imports/HardFloat/source/divSqrtRecFN_small.v
 ../imports/HardFloat/source/divSqrtRecFN_medium.v
 ../imports/HardFloat/source/divSqrtRecFN.v

@@ -123,7 +123,8 @@ module new_pe_integration_top (
     .spm_wr_ready_i(wr_ready[0]),
     .spm_wr_addr_o(wr_addr[0]),
     .spm_wr_data_o(wr_data[0]),
-    .spm_wr_wstrb_o(wr_wstrb[0])
+    .spm_wr_wstrb_o(wr_wstrb[0]),
+    .done_valid_o()
   );
 
   compute_unit u_cu (

@@ -1,0 +1,1790 @@
+// mesh_small_gbp_10node.cc
+// Small system-level GBP compute test before large synthetic_line/lattice runs.
+// This test does not use GBP_WHITEBOX_TEST ports.  C++ only initializes SPM,
+// reads SPM for validation, and sends a node-id start instruction to each PE.
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+#include <fstream>
+#include <regex>
+#include <map>
+#include <limits>
+#include <deque>
+#include <algorithm>
+
+#include <svdpi.h>
+#include "../common/gbp_system_debug.hpp"
+#include "verilated.h"
+#include "Vmesh_2x2_gbp_system_top.h"
+#include "Vmesh_2x2_gbp_system_top_gbp_pe__pi1.h"
+
+using namespace std;
+
+static constexpr int kNumPEs        = 4;
+static constexpr int kNumBanks      = 8;
+static constexpr int kWordsPerBeat  = 8;
+static constexpr int kRowsPerBank   = 4096;
+static constexpr int kBankWords     = kRowsPerBank * kWordsPerBeat;
+
+static array<array<vector<uint32_t>, kNumBanks>, kNumPEs> g_dpi_bank_mem;
+static array<array<vector<uint8_t>, kNumBanks>, kNumPEs> g_spm_written;
+static gbp_system_debug::EventTrace g_event_trace;
+static uint64_t g_cycle = 0;
+
+struct CommandStartPerf {
+  uint32_t node_id = 0;
+  bool is_factor = false;
+  uint64_t cycle = 0;
+  bool compute_started = false;
+  uint64_t compute_start_cycle = 0;
+};
+
+struct LatencyPerf {
+  uint64_t count = 0;
+  uint64_t sum = 0;
+  uint64_t min = std::numeric_limits<uint64_t>::max();
+  uint64_t max = 0;
+
+  void add(uint64_t v) {
+    ++count;
+    sum += v;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+
+  double avg() const { return count == 0 ? 0.0 : double(sum) / double(count); }
+};
+
+struct DoneEvent {
+  uint32_t node_id = 0;
+  bool is_factor = false;
+  uint64_t cycle = 0;
+};
+
+struct SystemPerf {
+  uint64_t cycles = 0;
+  uint64_t cmd_start_fire[kNumPEs]{};
+  uint64_t done_fire[kNumPEs]{};
+  uint64_t comp_cmd_fire[kNumPEs]{};
+  uint64_t comp_cmd_stall[kNumPEs]{};
+  uint64_t comp_busy_cycles[kNumPEs]{};
+  uint64_t comp_rd_valid[kNumPEs]{};
+  uint64_t comp_rd_fire[kNumPEs]{};
+  uint64_t comp_rd_stall[kNumPEs]{};
+  uint64_t comp_rd_wait_first_cycle[kNumPEs]{};
+  uint64_t comp_rd_wait_ctrl_same_bank[kNumPEs]{};
+  uint64_t comp_rd_wait_pull_server_same_bank[kNumPEs]{};
+  uint64_t comp_rd_wait_reverse_index_same_bank[kNumPEs]{};
+  uint64_t comp_rd_wait_no_visible_peer_same_bank[kNumPEs]{};
+  bool prev_comp_rd_valid[kNumPEs]{};
+  uint32_t prev_comp_rd_addr[kNumPEs]{};
+  uint64_t adj_fire[kNumPEs]{};
+  uint64_t adj_remote_fire[kNumPEs]{};
+  uint64_t tx_fetch_req_fire[kNumPEs]{};
+  uint64_t rx_fetch_req_fire[kNumPEs]{};
+  uint64_t tx_fetch_resp_fire[kNumPEs]{};
+  uint64_t tx_fetch_resp_data[kNumPEs]{};
+  uint64_t rx_fetch_resp_valid[kNumPEs]{};
+  uint64_t rx_fetch_resp_data[kNumPEs]{};
+  uint64_t rx_fetch_resp_done[kNumPEs]{};
+  uint64_t fetch_spm_wr[kNumPEs]{};
+  uint64_t noc_out_valid[kNumPEs]{};
+  uint64_t noc_out_fire[kNumPEs]{};
+  uint64_t noc_in_valid[kNumPEs]{};
+  uint64_t noc_in_write_fire[kNumPEs]{};
+  int comp_inflight[kNumPEs]{};
+  LatencyPerf factor_latency;
+  LatencyPerf variable_latency;
+  LatencyPerf factor_prepare_latency;
+  LatencyPerf variable_prepare_latency;
+  uint64_t prepare_cycles[2]{};
+  uint64_t wrapper_state_cycles[2][5]{};
+  uint64_t core_state_cycles[2][13]{};
+  uint64_t core_state_spm_rd_valid[2][13]{};
+  uint64_t core_state_spm_rd_fire[2][13]{};
+  uint64_t core_state_spm_rd_stall[2][13]{};
+  uint64_t ldlt_state_cycles[2][16]{};
+  uint64_t ldlt_fma_issue_cycles[2]{};
+  uint64_t ldlt_fma_lane_issue[2]{};
+  uint64_t ldlt_div_issue_cycles[2]{};
+  uint64_t no_command_cycles[kNumPEs]{};
+  std::deque<CommandStartPerf> pending[kNumPEs];
+
+  void clear() { *this = SystemPerf{}; }
+};
+
+static SystemPerf g_perf;
+static array<vector<DoneEvent>, kNumPEs> g_done_log;
+
+static uint32_t f2u(float f) { union { float f; uint32_t u; } c; c.f = f; return c.u; }
+static float u2f(uint32_t u) { union { float f; uint32_t u; } c; c.u = u; return c.f; }
+static bool float_eq(float a, float b, float eps = 0.04f) { return std::fabs(a - b) <= eps; }
+
+static bool resolve_pe_and_bank_from_scope(int& pe, int& bank) {
+  svScope scope = svGetScope();
+  if (scope == nullptr) return false;
+  const char* name_c = svGetNameFromScope(scope);
+  if (name_c == nullptr) return false;
+  string name(name_c);
+
+  auto extract_index = [&](const string& label) -> int {
+    size_t pos = name.find(label);
+    if (pos == string::npos) return 0;
+    size_t bra = name.find('[', pos);
+    if (bra != string::npos) {
+      size_t ket = name.find(']', bra);
+      if (ket != string::npos) return stoi(name.substr(bra + 1, ket - bra - 1));
+    }
+    bra = name.find("__BRA__", pos);
+    if (bra != string::npos) {
+      size_t ket = name.find("__KET__", bra);
+      if (ket != string::npos) return stoi(name.substr(bra + 7, ket - bra - 7));
+    }
+    return 0;
+  };
+
+  int row = extract_index("g_pe_r");
+  int col = extract_index("g_pe_c");
+  pe = row * 2 + col;
+  bank = extract_index("banks");
+  return true;
+}
+
+extern "C" int pmem_read(int raddr) {
+  int pe = 0, bank = 0;
+  resolve_pe_and_bank_from_scope(pe, bank);
+  if (pe < 0 || pe >= kNumPEs) pe = 0;
+  if (bank < 0 || bank >= kNumBanks) bank = 0;
+  if (raddr < 0 || raddr >= static_cast<int>(g_dpi_bank_mem[pe][bank].size())) return 0;
+  return static_cast<int>(g_dpi_bank_mem[pe][bank][raddr]);
+}
+
+extern "C" void pmem_write(int waddr, int wdata, char byte_num) {
+  int pe = 0, bank = 0;
+  resolve_pe_and_bank_from_scope(pe, bank);
+  if (pe < 0 || pe >= kNumPEs) pe = 0;
+  if (bank < 0 || bank >= kNumBanks) bank = 0;
+  if (waddr < 0 || waddr >= static_cast<int>(g_dpi_bank_mem[pe][bank].size())) return;
+  g_event_trace.record_spm_byte_write(pe, bank, waddr, static_cast<uint32_t>(wdata),
+                                      static_cast<unsigned char>(byte_num));
+  uint32_t shift = static_cast<uint32_t>(static_cast<unsigned char>(byte_num)) * 8u;
+  uint32_t mask = 0xFFu << shift;
+  g_dpi_bank_mem[pe][bank][waddr] = (g_dpi_bank_mem[pe][bank][waddr] & ~mask)
+                                  | (static_cast<uint32_t>(wdata) & mask);
+  if (waddr >= 0 && waddr < static_cast<int>(g_spm_written[pe][bank].size())) {
+    g_spm_written[pe][bank][waddr] = 1;
+  }
+}
+
+
+static uint32_t get_packed18(const VlWide<3>& w, int idx) {
+  const int bit = idx * 18;
+  const int word = bit / 32;
+  const int off = bit % 32;
+  uint64_t v = uint64_t(w[word]) >> off;
+  if (off > 14) v |= uint64_t(w[word + 1]) << (32 - off);
+  return uint32_t(v & 0x3FFFFu);
+}
+
+static uint32_t get_packed18_from4(const VlWide<4>& w, int idx) {
+  const int bit = idx * 18;
+  const int word = bit / 32;
+  const int off = bit % 32;
+  uint64_t v = uint64_t(w[word]) >> off;
+  if (off > 14) v |= uint64_t(w[word + 1]) << (32 - off);
+  return uint32_t(v & 0x3FFFFu);
+}
+
+static Vmesh_2x2_gbp_system_top_gbp_pe__pi1* get_pe_model(Vmesh_2x2_gbp_system_top* dut, int pe) {
+  switch (pe) {
+    case 0: return dut->__PVT__mesh_2x2_gbp_system_top__DOT__g_pe_r__BRA__0__KET____DOT__g_pe_c__BRA__0__KET____DOT__pe;
+    case 1: return dut->__PVT__mesh_2x2_gbp_system_top__DOT__g_pe_r__BRA__0__KET____DOT__g_pe_c__BRA__1__KET____DOT__pe;
+    case 2: return dut->__PVT__mesh_2x2_gbp_system_top__DOT__g_pe_r__BRA__1__KET____DOT__g_pe_c__BRA__0__KET____DOT__pe;
+    case 3: return dut->__PVT__mesh_2x2_gbp_system_top__DOT__g_pe_r__BRA__1__KET____DOT__g_pe_c__BRA__1__KET____DOT__pe;
+    default: return nullptr;
+  }
+}
+
+static uint32_t get_start_node_id(const Vmesh_2x2_gbp_system_top* dut, int pe) {
+  switch (pe) {
+    case 0: return dut->sys_start_node_id_pe0_i;
+    case 1: return dut->sys_start_node_id_pe1_i;
+    case 2: return dut->sys_start_node_id_pe2_i;
+    case 3: return dut->sys_start_node_id_pe3_i;
+    default: return 0;
+  }
+}
+
+static uint32_t get_done_node_id(const Vmesh_2x2_gbp_system_top* dut, int pe) {
+  switch (pe) {
+    case 0: return dut->sys_done_node_id_pe0_o;
+    case 1: return dut->sys_done_node_id_pe1_o;
+    case 2: return dut->sys_done_node_id_pe2_o;
+    case 3: return dut->sys_done_node_id_pe3_o;
+    default: return 0;
+  }
+}
+
+static void monitor_start_accepts(Vmesh_2x2_gbp_system_top* dut) {
+  if (!dut->rst_n) return;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    const uint32_t mask = 1u << pe;
+    if (((dut->sys_start_valid_i & mask) != 0u) && ((dut->sys_start_ready_o & mask) != 0u)) {
+      const bool is_factor = ((dut->sys_start_is_factor_i & mask) != 0u);
+      const uint32_t node_id = get_start_node_id(dut, pe);
+      g_event_trace.record_cmd_accept(pe, node_id, is_factor);
+      g_perf.cmd_start_fire[pe]++;
+      g_perf.pending[pe].push_back(CommandStartPerf{node_id, is_factor, g_cycle});
+    }
+  }
+}
+
+static void monitor_done_events(Vmesh_2x2_gbp_system_top* dut) {
+  if (!dut->rst_n) return;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    const uint32_t mask = 1u << pe;
+    if ((dut->sys_done_valid_o & mask) != 0u) {
+      const uint32_t done_node_id = get_done_node_id(dut, pe);
+      const bool done_is_factor = ((dut->sys_done_is_factor_o & mask) != 0u);
+      g_event_trace.record_done(pe);
+      g_done_log[pe].push_back(DoneEvent{done_node_id, done_is_factor, g_cycle});
+      g_perf.done_fire[pe]++;
+      if (!g_perf.pending[pe].empty()) {
+        auto it = std::find_if(g_perf.pending[pe].begin(), g_perf.pending[pe].end(),
+                               [&](const CommandStartPerf& x) {
+                                 return x.node_id == done_node_id && x.is_factor == done_is_factor;
+                               });
+        if (it == g_perf.pending[pe].end()) {
+          printf("PERF_WARN: PE%d done node/is_factor has no matching accepted command: "
+                 "done=(%u,%u) pending=%zu\n",
+                 pe, done_node_id, unsigned(done_is_factor), g_perf.pending[pe].size());
+          if (g_perf.comp_inflight[pe] > 0) g_perf.comp_inflight[pe]--;
+          continue;
+        }
+        const CommandStartPerf st = *it;
+        g_perf.pending[pe].erase(it);
+        const uint64_t latency = g_cycle - st.cycle + 1;
+        if (done_is_factor) g_perf.factor_latency.add(latency);
+        else g_perf.variable_latency.add(latency);
+      }
+      if (g_perf.comp_inflight[pe] > 0) g_perf.comp_inflight[pe]--;
+    }
+  }
+}
+
+static void sample_system_perf(Vmesh_2x2_gbp_system_top* dut) {
+  if (!dut->rst_n) return;
+  g_perf.cycles++;
+  const uint32_t comp_cmd_valid = dut->dbg_comp_cmd_valid_o & 0xF;
+  const uint32_t comp_cmd_ready = dut->dbg_comp_cmd_ready_o & 0xF;
+  const uint32_t comp_rd_valid = dut->dbg_comp_rd_valid_o & 0xF;
+  const uint32_t comp_rd_ready = dut->dbg_comp_rd_ready_o & 0xF;
+  const uint32_t adj_valid = dut->dbg_ctrl_ms_adj_valid_o & 0xF;
+  const uint32_t adj_ready = dut->dbg_ctrl_ms_adj_ready_o & 0xF;
+  const uint32_t adj_local = dut->dbg_ctrl_ms_adj_is_local_o & 0xF;
+  const uint32_t noc_out_valid = dut->dbg_noc_out_v_o & 0xF;
+  const uint32_t noc_out_ready = dut->dbg_noc_out_ready_o & 0xF;
+  const uint32_t noc_in_valid = dut->dbg_noc_in_v_o & 0xF;
+  const uint32_t noc_in_we = dut->dbg_noc_in_we_o & 0xF;
+  const uint32_t noc_in_yumi = dut->dbg_noc_in_yumi_o & 0xF;
+
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    const uint32_t mask = 1u << pe;
+    auto* pe_model = get_pe_model(dut, pe);
+    int pending_type = -1;
+    int cur_core_state = -1;
+    if (g_perf.pending[pe].empty()) {
+      g_perf.no_command_cycles[pe]++;
+    } else {
+      pending_type = g_perf.pending[pe].front().is_factor ? 1 : 0;
+      if (!g_perf.pending[pe].front().compute_started) {
+        g_perf.prepare_cycles[pending_type]++;
+      } else if (pe_model != nullptr) {
+        const unsigned wrapper_state =
+          pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__state_r;
+        const unsigned core_state =
+          pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__state_r;
+        const unsigned ldlt_state =
+          pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__state_r;
+        if (wrapper_state < 5) g_perf.wrapper_state_cycles[pending_type][wrapper_state]++;
+        if (core_state < 13) {
+          cur_core_state = int(core_state);
+          g_perf.core_state_cycles[pending_type][core_state]++;
+        }
+        if ((core_state == 5 || core_state == 11) && ldlt_state < 16) {
+          g_perf.ldlt_state_cycles[pending_type][ldlt_state]++;
+        }
+        const unsigned fma_issue =
+          pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__fma_v_i;
+        if (fma_issue != 0) {
+          g_perf.ldlt_fma_issue_cycles[pending_type]++;
+          g_perf.ldlt_fma_lane_issue[pending_type] += __builtin_popcount(fma_issue & 0xFFu);
+        }
+        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__div_in_valid) {
+          g_perf.ldlt_div_issue_cycles[pending_type]++;
+        }
+      }
+    }
+
+    if (g_perf.comp_inflight[pe] > 0) g_perf.comp_busy_cycles[pe]++;
+
+    if (comp_cmd_valid & mask) {
+      if (comp_cmd_ready & mask) {
+        g_perf.comp_cmd_fire[pe]++;
+        g_perf.comp_inflight[pe]++;
+        auto it = std::find_if(g_perf.pending[pe].begin(), g_perf.pending[pe].end(),
+                               [](const CommandStartPerf& x) { return !x.compute_started; });
+        if (it != g_perf.pending[pe].end()) {
+          CommandStartPerf& st = *it;
+          st.compute_started = true;
+          st.compute_start_cycle = g_cycle;
+          const uint64_t prep_latency = g_cycle - st.cycle + 1;
+          if (st.is_factor) g_perf.factor_prepare_latency.add(prep_latency);
+          else g_perf.variable_prepare_latency.add(prep_latency);
+        }
+      } else {
+        g_perf.comp_cmd_stall[pe]++;
+      }
+    }
+    if (comp_rd_valid & mask) {
+      uint32_t cur_comp_rd_addr = 0;
+      if (pe_model != nullptr) cur_comp_rd_addr = pe_model->comp_spm_rd0_addr;
+      g_perf.comp_rd_valid[pe]++;
+      if (pending_type >= 0 && cur_core_state >= 0) {
+        g_perf.core_state_spm_rd_valid[pending_type][cur_core_state]++;
+      }
+      if (comp_rd_ready & mask) {
+        g_perf.comp_rd_fire[pe]++;
+        if (pending_type >= 0 && cur_core_state >= 0) {
+          g_perf.core_state_spm_rd_fire[pending_type][cur_core_state]++;
+        }
+      } else {
+        g_perf.comp_rd_stall[pe]++;
+        if (pending_type >= 0 && cur_core_state >= 0) {
+          g_perf.core_state_spm_rd_stall[pending_type][cur_core_state]++;
+        }
+        bool explained = false;
+        if (!g_perf.prev_comp_rd_valid[pe] || g_perf.prev_comp_rd_addr[pe] != cur_comp_rd_addr) {
+          g_perf.comp_rd_wait_first_cycle[pe]++;
+          explained = true;
+        }
+        if (pe_model != nullptr) {
+          const uint32_t comp_bank = (pe_model->comp_spm_rd0_addr >> 1) & 0x7u;
+          const uint32_t mem_valid = pe_model->__PVT__mem_rd_valid;
+          const uint32_t ctrl_addr = get_packed18_from4(pe_model->__PVT__mem_rd_addr, 0);
+          const uint32_t pull_addr = get_packed18_from4(pe_model->__PVT__mem_rd_addr, 4);
+          const uint32_t ri_addr = get_packed18_from4(pe_model->__PVT__mem_rd_addr, 6);
+          if ((mem_valid & (1u << 0)) && (((ctrl_addr >> 1) & 0x7u) == comp_bank)) {
+            g_perf.comp_rd_wait_ctrl_same_bank[pe]++;
+            explained = true;
+          }
+          if ((mem_valid & (1u << 4)) && (((pull_addr >> 1) & 0x7u) == comp_bank)) {
+            g_perf.comp_rd_wait_pull_server_same_bank[pe]++;
+            explained = true;
+          }
+          if ((mem_valid & (1u << 6)) && (((ri_addr >> 1) & 0x7u) == comp_bank)) {
+            g_perf.comp_rd_wait_reverse_index_same_bank[pe]++;
+            explained = true;
+          }
+        }
+        if (!explained) g_perf.comp_rd_wait_no_visible_peer_same_bank[pe]++;
+      }
+    }
+    g_perf.prev_comp_rd_valid[pe] = (comp_rd_valid & mask) != 0u;
+    if ((comp_rd_valid & mask) != 0u && pe_model != nullptr) g_perf.prev_comp_rd_addr[pe] = pe_model->comp_spm_rd0_addr;
+    if ((adj_valid & adj_ready & mask) != 0u) {
+      g_perf.adj_fire[pe]++;
+      if ((adj_local & mask) == 0u) g_perf.adj_remote_fire[pe]++;
+    }
+    if ((dut->dbg_tx_fetch_req_valid_o & dut->dbg_tx_fetch_req_ready_o & mask) != 0u) {
+      g_perf.tx_fetch_req_fire[pe]++;
+    }
+    if ((dut->dbg_rx_fetch_req_valid_o & dut->dbg_rx_fetch_req_ready_o & mask) != 0u) {
+      g_perf.rx_fetch_req_fire[pe]++;
+    }
+    if ((dut->dbg_tx_fetch_resp_valid_o & dut->dbg_tx_fetch_resp_ready_o & mask) != 0u) {
+      g_perf.tx_fetch_resp_fire[pe]++;
+    }
+    if ((dut->dbg_tx_fetch_resp_data_valid_o & mask) != 0u) {
+      g_perf.tx_fetch_resp_data[pe]++;
+    }
+    if ((dut->dbg_rx_fetch_resp_valid_o & mask) != 0u) {
+      g_perf.rx_fetch_resp_valid[pe]++;
+    }
+    if ((dut->dbg_rx_fetch_resp_data_valid_o & mask) != 0u) {
+      g_perf.rx_fetch_resp_data[pe]++;
+    }
+    if ((dut->dbg_rx_fetch_resp_done_valid_o & mask) != 0u) {
+      g_perf.rx_fetch_resp_done[pe]++;
+    }
+    if ((dut->dbg_fetch_spm_wr_valid_o & mask) != 0u) {
+      g_perf.fetch_spm_wr[pe]++;
+    }
+    if ((noc_out_valid & mask) != 0u) {
+      g_perf.noc_out_valid[pe]++;
+      if ((noc_out_ready & mask) != 0u) g_perf.noc_out_fire[pe]++;
+    }
+    if ((noc_in_valid & mask) != 0u) {
+      g_perf.noc_in_valid[pe]++;
+      if ((noc_in_we & noc_in_yumi & mask) != 0u) g_perf.noc_in_write_fire[pe]++;
+    }
+  }
+}
+
+static void monitor_remote_debug(Vmesh_2x2_gbp_system_top* dut) {
+  static uint32_t prev = 0;
+  if (std::getenv("NOCBP_REMOTE_DEBUG") == nullptr) return;
+  uint32_t cur = 0;
+  cur |= (dut->dbg_tx_fetch_req_valid_o & 0xF) << 0;
+  cur |= (dut->dbg_tx_fetch_req_ready_o & 0xF) << 4;
+  cur |= (dut->dbg_rx_fetch_req_valid_o & 0xF) << 8;
+  cur |= (dut->dbg_rx_fetch_req_ready_o & 0xF) << 12;
+  cur |= (dut->dbg_tx_fetch_resp_valid_o & 0xF) << 16;
+  cur |= (dut->dbg_tx_fetch_resp_ready_o & 0xF) << 20;
+  cur |= (dut->dbg_rx_fetch_resp_valid_o & 0xF) << 24;
+  cur |= (dut->dbg_rx_fetch_resp_done_valid_o & 0xF) << 28;
+  cur ^= (dut->dbg_noc_in_v_o & 0xF) << 12;
+  cur ^= (dut->dbg_noc_out_v_o & 0xF) << 8;
+  if (cur != prev) {
+    printf("  dbg cyc=%llu txReqV=%x txReqR=%x rxReqV=%x rxReqR=%x "
+           "txRespV=%x txRespR=%x txRespD=%x txRespL=%x rxRespV=%x rxRespD=%x rxDone=%x spmWr=%x storeIdx=[%u,%u,%u,%u] pcState=[%u,%u,%u,%u]\n",
+           static_cast<unsigned long long>(g_cycle),
+           dut->dbg_tx_fetch_req_valid_o & 0xF,
+           dut->dbg_tx_fetch_req_ready_o & 0xF,
+           dut->dbg_rx_fetch_req_valid_o & 0xF,
+           dut->dbg_rx_fetch_req_ready_o & 0xF,
+           dut->dbg_tx_fetch_resp_valid_o & 0xF,
+           dut->dbg_tx_fetch_resp_ready_o & 0xF,
+           dut->dbg_tx_fetch_resp_data_valid_o & 0xF,
+           dut->dbg_tx_fetch_resp_last_o & 0xF,
+           dut->dbg_rx_fetch_resp_valid_o & 0xF,
+           dut->dbg_rx_fetch_resp_data_valid_o & 0xF,
+           dut->dbg_rx_fetch_resp_done_valid_o & 0xF,
+           dut->dbg_fetch_spm_wr_valid_o & 0xF,
+           (dut->dbg_tx_fetch_req_store_idx_o >> 0) & 0x3,
+           (dut->dbg_tx_fetch_req_store_idx_o >> 2) & 0x3,
+           (dut->dbg_tx_fetch_req_store_idx_o >> 4) & 0x3,
+           (dut->dbg_tx_fetch_req_store_idx_o >> 6) & 0x3,
+           (dut->dbg_pull_client_state_o >> 0) & 0x7,
+           (dut->dbg_pull_client_state_o >> 3) & 0x7,
+           (dut->dbg_pull_client_state_o >> 6) & 0x7,
+           (dut->dbg_pull_client_state_o >> 9) & 0x7);
+    prev = cur;
+  }
+  uint32_t noc_out_fire = dut->dbg_noc_out_v_o & 0xF;
+  if (noc_out_fire != 0) {
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      if (noc_out_fire & (1u << pe)) {
+        printf("  noc_tx cyc=%llu pe=%d addr=0x%04x data=0x%08x\n",
+               static_cast<unsigned long long>(g_cycle), pe,
+               pe == 0 ? (dut->dbg_pe0_noc_out_addr_o & 0xFFFF)
+                       : (pe == 1 ? (dut->dbg_pe1_noc_out_addr_o & 0xFFFF) : 0),
+               pe == 0 ? dut->dbg_pe0_noc_out_data_o
+                       : (pe == 1 ? dut->dbg_pe1_noc_out_data_o : 0));
+      }
+    }
+  }
+  uint32_t fetch_wr = dut->dbg_fetch_spm_wr_valid_o & 0xF;
+  if (fetch_wr != 0) {
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      if (fetch_wr & (1u << pe)) {
+        printf("  fetch_spm_wr cyc=%llu pe=%d addr=0x%04x data=0x%016llx\n",
+               static_cast<unsigned long long>(g_cycle), pe,
+               pe == 0 ? (dut->dbg_pe0_fetch_spm_wr_addr_o & 0xFFFF)
+                       : (pe == 1 ? (dut->dbg_pe1_fetch_spm_wr_addr_o & 0xFFFF) : 0),
+               static_cast<unsigned long long>(pe == 0 ? dut->dbg_pe0_fetch_spm_wr_data_o
+                                                       : (pe == 1 ? dut->dbg_pe1_fetch_spm_wr_data_o : 0)));
+      }
+    }
+  }
+
+  uint32_t adj_fire = dut->dbg_ctrl_ms_adj_valid_o & dut->dbg_ctrl_ms_adj_ready_o & 0xF;
+  if (adj_fire != 0) {
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      if (adj_fire & (1u << pe)) {
+        printf("  adj cyc=%llu pe=%d addr=0x%04x edge=%u nid=%u x=%u y=%u local=%u\n",
+               static_cast<unsigned long long>(g_cycle), pe,
+               get_packed18(dut->dbg_ctrl_spm_rd_addr_o, pe),
+               (unsigned)((dut->dbg_ctrl_ms_adj_edge_idx_o >> (pe * 4)) & 0xF),
+               (unsigned)((dut->dbg_ctrl_ms_adj_neighbor_id_o >> (pe * 10)) & 0x3FF),
+               (unsigned)((dut->dbg_ctrl_ms_adj_neighbor_x_o >> (pe * 6)) & 0x3F),
+               (unsigned)((dut->dbg_ctrl_ms_adj_neighbor_y_o >> (pe * 5)) & 0x1F),
+               (unsigned)((dut->dbg_ctrl_ms_adj_is_local_o >> pe) & 1u));
+      }
+    }
+  }
+
+  uint32_t comp_cmd_fire = dut->dbg_comp_cmd_valid_o & dut->dbg_comp_cmd_ready_o & 0xF;
+  if (comp_cmd_fire != 0) {
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      if (comp_cmd_fire & (1u << pe)) {
+        printf("  comp_cmd cyc=%llu pe=%d\n", static_cast<unsigned long long>(g_cycle), pe);
+      }
+    }
+  }
+  uint32_t comp_rd_fire = dut->dbg_comp_rd_valid_o & dut->dbg_comp_rd_ready_o & 0xF;
+  if (comp_rd_fire != 0) {
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      if (comp_rd_fire & (1u << pe)) {
+        printf("  comp_rd cyc=%llu pe=%d req=0x%04x issued=0x%04x data=0x%016llx\n",
+               static_cast<unsigned long long>(g_cycle), pe,
+               pe == 0 ? (dut->dbg_pe0_comp_rd_addr_o & 0xFFFF)
+                       : (pe == 1 ? (dut->dbg_pe1_comp_rd_addr_o & 0xFFFF) : 0),
+               pe == 0 ? (dut->dbg_pe0_comp_rd_issued_addr_o & 0xFFFF)
+                       : (pe == 1 ? (dut->dbg_pe1_comp_rd_issued_addr_o & 0xFFFF) : 0),
+               static_cast<unsigned long long>(pe == 0 ? dut->dbg_pe0_comp_rd_data_o
+                                                       : (pe == 1 ? dut->dbg_pe1_comp_rd_data_o : 0)));
+      }
+    }
+  }
+  uint32_t noc_fire = dut->dbg_noc_in_v_o & dut->dbg_noc_in_we_o & dut->dbg_noc_in_yumi_o & 0xF;
+  if (noc_fire != 0) {
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      if (noc_fire & (1u << pe)) {
+        printf("  noc_rx cyc=%llu pe=%d addr=0x%04x data=0x%08x\n",
+               static_cast<unsigned long long>(g_cycle), pe,
+               pe == 0 ? (dut->dbg_pe0_noc_in_addr_o & 0xFFFF)
+                       : (pe == 1 ? (dut->dbg_pe1_noc_in_addr_o & 0xFFFF) : 0),
+               pe == 0 ? dut->dbg_pe0_noc_in_data_o
+                       : (pe == 1 ? dut->dbg_pe1_noc_in_data_o : 0));
+      }
+    }
+  }
+}
+
+static inline void tick(Vmesh_2x2_gbp_system_top* dut) {
+  dut->clk = 0;
+  dut->eval();
+  g_event_trace.set_cycle(g_cycle);
+  monitor_start_accepts(dut);
+  sample_system_perf(dut);
+  monitor_remote_debug(dut);
+  dut->clk = 1;
+  dut->eval();
+  monitor_done_events(dut);
+  ++g_cycle;
+}
+
+static void clear_dut_inputs(Vmesh_2x2_gbp_system_top* dut) {
+  dut->sys_start_valid_i = 0;
+  dut->sys_start_is_factor_i = 0;
+  dut->sys_start_node_id_pe0_i = 0;
+  dut->sys_start_node_id_pe1_i = 0;
+  dut->sys_start_node_id_pe2_i = 0;
+  dut->sys_start_node_id_pe3_i = 0;
+}
+
+static void reset_dut(Vmesh_2x2_gbp_system_top* dut, int cycles = 10) {
+  dut->rst_n = 0;
+  for (int i = 0; i < cycles; ++i) tick(dut);
+  dut->rst_n = 1;
+  tick(dut);
+}
+
+
+static void clear_spm_write_footprint() {
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    for (int b = 0; b < kNumBanks; ++b) {
+      std::fill(g_spm_written[pe][b].begin(), g_spm_written[pe][b].end(), uint8_t{0});
+    }
+  }
+}
+
+static void print_spm_write_footprint() {
+  printf("=== SPM write footprint by bank ===\n");
+  uint64_t grand_total = 0;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    uint64_t pe_total = 0;
+    uint64_t bank_count[kNumBanks]{};
+    for (int b = 0; b < kNumBanks; ++b) {
+      for (uint8_t v : g_spm_written[pe][b]) {
+        if (v) bank_count[b]++;
+      }
+      pe_total += bank_count[b];
+    }
+    grand_total += pe_total;
+    printf("  PE%d total_words=%llu bank_words=[", pe, static_cast<unsigned long long>(pe_total));
+    for (int b = 0; b < kNumBanks; ++b) {
+      printf("%s%llu", b == 0 ? "" : " ", static_cast<unsigned long long>(bank_count[b]));
+    }
+    printf("] bank_util_pct=[");
+    for (int b = 0; b < kNumBanks; ++b) {
+      const double pct = g_spm_written[pe][b].empty() ? 0.0
+          : 100.0 * double(bank_count[b]) / double(g_spm_written[pe][b].size());
+      printf("%s%.2f", b == 0 ? "" : " ", pct);
+    }
+    printf("]\n");
+  }
+  printf("  total_written_words=%llu\n", static_cast<unsigned long long>(grand_total));
+}
+
+static void spm_write_word(int pe, uint32_t word_addr, uint32_t data) {
+  uint32_t bank = (word_addr >> 1) & 0x7;
+  uint32_t row = word_addr >> 4;
+  uint32_t word_in_row = word_addr & 0x1;
+  uint32_t bank_word_addr = row * 2 + word_in_row;
+  if (bank_word_addr < g_dpi_bank_mem[pe][bank].size()) {
+    g_dpi_bank_mem[pe][bank][bank_word_addr] = data;
+    g_spm_written[pe][bank][bank_word_addr] = 1;
+  }
+}
+
+static uint32_t spm_read_word(int pe, uint32_t word_addr) {
+  uint32_t bank = (word_addr >> 1) & 0x7;
+  uint32_t row = word_addr >> 4;
+  uint32_t word_in_row = word_addr & 0x1;
+  uint32_t bank_word_addr = row * 2 + word_in_row;
+  if (bank_word_addr < g_dpi_bank_mem[pe][bank].size()) return g_dpi_bank_mem[pe][bank][bank_word_addr];
+  return 0;
+}
+
+static void spm_write_float(int pe, uint32_t addr, float value) { spm_write_word(pe, addr, f2u(value)); }
+static float spm_read_float(int pe, uint32_t addr) { return u2f(spm_read_word(pe, addr)); }
+static void spm_write_beat(int pe, uint32_t word_addr, uint64_t data) {
+  spm_write_word(pe, word_addr, uint32_t(data));
+  spm_write_word(pe, word_addr + 1, uint32_t(data >> 32));
+}
+
+static void spm_write_node_header(int pe, uint32_t node_id, uint32_t dof,
+                                  uint32_t adj_count, uint32_t adj_base,
+                                  uint32_t state_base, uint32_t state_words) {
+  uint64_t header = 0;
+  header |= uint64_t(node_id & 0x3FF);
+  header |= uint64_t(dof & 0xF) << 10;
+  header |= uint64_t(adj_count & 0xF) << 14;
+  header |= uint64_t(adj_base & 0x3FFFF) << 18;
+  header |= uint64_t(state_base & 0x3FFFF) << 36;
+  header |= uint64_t(state_words & 0x3F) << 54;
+  spm_write_beat(pe, node_id * 2, header);
+}
+
+static void spm_write_adj_entry(int pe, uint32_t adj_addr, uint32_t neighbor_id,
+                                uint32_t neighbor_x, uint32_t neighbor_y, uint32_t neighbor_dof = 1,
+                                uint32_t msg_slot = 0) {
+  uint64_t entry = 0;
+  entry |= uint64_t(neighbor_id & 0x3FF);
+  entry |= uint64_t(neighbor_x & 0x3F) << 10;
+  entry |= uint64_t(neighbor_y & 0x1F) << 16;
+  entry |= uint64_t(neighbor_dof & 0xF) << 21;
+  entry |= uint64_t(msg_slot & 0xF) << 25;
+  spm_write_beat(pe, adj_addr, entry);
+}
+
+static void spm_write_reverse_entry(int pe, uint32_t source_node_id, uint32_t affected_local_id) {
+  // reverse_index_lookup parameters:
+  //   REV_KEY_BASE=0x800, REV_HEADER_BASE=0x1000, REV_ENTRY_BASE=0x1800.
+  // Each entry is one 32-bit word stored in the lower half of a 64-bit SPM beat.
+  const uint32_t rev_key_base = 0x800;
+  const uint32_t rev_header_base = 0x1000;
+  const uint32_t rev_entry_base = 0x1800;
+  const uint32_t rev_id = 0;
+  const uint32_t hash = source_node_id & 0x3F;
+
+  uint32_t key_word = 0;
+  key_word |= 1u;                         // valid
+  key_word |= (source_node_id & 0x3FFu) << 1;
+  key_word |= (rev_id & 0x3Fu) << 11;
+  spm_write_word(pe, rev_key_base + hash, key_word);
+
+  uint32_t header_word = 0;
+  header_word |= 1u;                      // len
+  header_word |= 0u << 8;                 // base
+  spm_write_word(pe, rev_header_base + rev_id, header_word);
+  spm_write_word(pe, rev_entry_base + 0, affected_local_id & 0x3FFu);
+}
+
+struct PairNode {
+  int pe;
+  uint32_t factor_id;
+  uint32_t variable_id;
+  uint32_t factor_input_base;
+  uint32_t factor_out_base;
+  uint32_t variable_state_base;
+  float prior_eta;
+  float prior_lam;
+  float factor_eta;
+  float factor_lam;
+  float expected_eta;
+  float expected_lam;
+};
+
+struct RemoteCase {
+  uint32_t factor_id;
+  uint32_t variable_id;
+  uint32_t factor_base;
+  uint32_t variable_base;
+  float prior_eta;
+  float prior_lam;
+  float ground_truth;
+  float expected_eta;
+  float expected_lam;
+};
+
+static void set_start_node(Vmesh_2x2_gbp_system_top* dut, int pe, uint32_t node_id) {
+  switch (pe) {
+    case 0: dut->sys_start_node_id_pe0_i = node_id; break;
+    case 1: dut->sys_start_node_id_pe1_i = node_id; break;
+    case 2: dut->sys_start_node_id_pe2_i = node_id; break;
+    case 3: dut->sys_start_node_id_pe3_i = node_id; break;
+    default: break;
+  }
+}
+
+static pair<int, int> pe_xy(int pe) { return {pe & 1, pe >> 1}; }
+
+static void write_factor_input(int pe, uint32_t base) {
+  for (int i = 0; i < 24; ++i) spm_write_word(pe, base + i, 0);
+  // Scalar factor input uses four operand windows at base+0, +2, +4, +6.
+  // These values are chosen so the overlapping dim=1 windows are consistent.
+  spm_write_float(pe, base + 0, 3.0f);  // static eta_i
+  spm_write_float(pe, base + 1, 2.0f);  // static L_ii
+  spm_write_float(pe, base + 2, 1.0f);  // static L_io and cavity factor eta
+  spm_write_float(pe, base + 3, 1.0f);  // static old_eta and cavity factor L
+  spm_write_float(pe, base + 4, 1.0f);  // static old_L and cavity belief eta
+  spm_write_float(pe, base + 5, 1.0f);  // cavity belief L
+  spm_write_float(pe, base + 6, 0.0f);  // old to variable eta
+  spm_write_float(pe, base + 7, 0.0f);  // old to variable L
+}
+
+static void init_spm(vector<PairNode>& pairs, int num_pairs) {
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    for (int b = 0; b < kNumBanks; ++b) fill(g_dpi_bank_mem[pe][b].begin(), g_dpi_bank_mem[pe][b].end(), 0u);
+  }
+
+  pairs.clear();
+  pairs.reserve(num_pairs);
+  for (int i = 0; i < num_pairs; ++i) {
+    PairNode p{};
+    p.pe = i % kNumPEs;
+    p.variable_id = uint32_t(8 + i);
+    p.factor_id = uint32_t(512 + i);
+    p.factor_input_base = 0x3000 + uint32_t(i) * 16;
+    p.factor_out_base = p.factor_input_base;
+    p.variable_state_base = 0x2000 + uint32_t(i) * 16;
+    p.prior_eta = 0.25f * float(i + 1);
+    p.prior_lam = 1.0f + 0.1f * float(i);
+    pairs.push_back(p);
+
+    pair<int, int> xy = pe_xy(p.pe);
+    int x = xy.first;
+    int y = xy.second;
+    uint32_t adj_factor = 0x200 + uint32_t(i) * 4;
+    uint32_t adj_var = adj_factor + 2;
+
+    spm_write_node_header(p.pe, p.factor_id, 1, 1, adj_factor, p.factor_input_base, 8);
+    spm_write_adj_entry(p.pe, adj_factor, p.variable_id, x, y, 1);
+    write_factor_input(p.pe, p.factor_input_base);
+
+    spm_write_node_header(p.pe, p.variable_id, 1, 1, adj_var, p.variable_state_base, 2);
+    spm_write_adj_entry(p.pe, adj_var, p.factor_id, x, y, 1, 0);
+    spm_write_float(p.pe, p.variable_state_base + 0, p.prior_eta);
+    spm_write_float(p.pe, p.variable_state_base + 1, p.prior_lam);
+  }
+}
+
+static RemoteCase init_remote_dependency_spm() {
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    for (int b = 0; b < kNumBanks; ++b) fill(g_dpi_bank_mem[pe][b].begin(), g_dpi_bank_mem[pe][b].end(), 0u);
+  }
+
+  RemoteCase rc{};
+  rc.factor_id = 64;
+  rc.variable_id = 12;
+  rc.factor_base = rc.factor_id << 4;
+  rc.variable_base = rc.variable_id << 4;
+  rc.prior_eta = 0.75f;
+  rc.prior_lam = 1.25f;
+
+  const uint32_t factor_adj_base = 0x240;
+  const uint32_t variable_adj_base = 0x280;
+
+  // PE0 owns factor F64.  Its only neighbor is remote variable V12 on PE1.
+  spm_write_node_header(0, rc.factor_id, 1, 1, factor_adj_base, rc.factor_base, 8);
+  spm_write_adj_entry(0, factor_adj_base, rc.variable_id, 1, 0, 1);
+  write_factor_input(0, rc.factor_base);
+
+  // PE1 owns variable V12.  Its only neighbor is remote factor F64 on PE0.
+  // Use state_base=variable_id<<4 because response_collector currently stores
+  // fetched dim=1 messages at consumer_node_id<<4 + E(1).
+  spm_write_node_header(1, rc.variable_id, 1, 1, variable_adj_base, rc.variable_base, 4);
+  spm_write_adj_entry(1, variable_adj_base, rc.factor_id, 0, 0, 1);
+  spm_write_float(1, rc.variable_base + 0, rc.prior_eta);
+  spm_write_float(1, rc.variable_base + 1, rc.prior_lam);
+  spm_write_float(1, rc.variable_base + 2, 0.0f);
+  spm_write_float(1, rc.variable_base + 3, 0.0f);
+
+  // PE1 maps notification source F64 to affected local variable V12.
+  spm_write_reverse_entry(1, rc.factor_id, rc.variable_id);
+
+  return rc;
+}
+
+static int issue_start_wave(Vmesh_2x2_gbp_system_top* dut,
+                            const array<pair<int, uint32_t>, kNumPEs>& start_by_pe,
+                            const char* label, bool factors,
+                            array<int, kNumPEs>& expected_done_by_pe) {
+  uint32_t valid_mask = 0;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    if (start_by_pe[pe].first) {
+      valid_mask |= 1u << pe;
+      expected_done_by_pe[pe]++;
+    }
+  }
+  if (valid_mask == 0) return 0;
+
+  int ready_timeout = 500;
+  while (((dut->sys_start_ready_o & valid_mask) != valid_mask) && ready_timeout-- > 0) tick(dut);
+  if ((dut->sys_start_ready_o & valid_mask) != valid_mask) {
+    printf("FAIL: %s start ready timeout ready=0x%X need=0x%X\n", label, dut->sys_start_ready_o & 0xF, valid_mask);
+    return 1;
+  }
+
+  for (int pe = 0; pe < kNumPEs; ++pe) if (start_by_pe[pe].first) set_start_node(dut, pe, start_by_pe[pe].second);
+  dut->sys_start_is_factor_i = factors ? valid_mask : 0u;
+  dut->sys_start_valid_i = valid_mask;
+  tick(dut);
+  dut->sys_start_valid_i = 0;
+  dut->sys_start_is_factor_i = 0;
+  return 0;
+}
+
+static int wait_expected_done(Vmesh_2x2_gbp_system_top* dut,
+                              const array<int, kNumPEs>& expected_done_by_pe,
+                              const array<pair<int, uint32_t>, kNumPEs>& expected_node_by_pe,
+                              bool expected_is_factor,
+                              const char* label) {
+  const bool verbose = std::getenv("NOCBP_DATASET_VERBOSE") != nullptr;
+  array<int, kNumPEs> done_by_pe{};
+  done_by_pe.fill(0);
+  int timeout = 8000;
+  while (timeout-- > 0) {
+    uint32_t dv = dut->sys_done_valid_o & 0xF;
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      uint32_t mask = 1u << pe;
+      if ((dv & mask) != 0u) {
+        uint32_t got_node = get_done_node_id(dut, pe);
+        uint32_t got_is_factor = (dut->sys_done_is_factor_o >> pe) & 1u;
+        if (expected_done_by_pe[pe] == 0 || expected_node_by_pe[pe].first == 0) {
+          printf("FAIL: %s unexpected done PE%d node=%u is_factor=%u\n",
+                 label, pe, got_node, got_is_factor);
+          return 1;
+        }
+        if (done_by_pe[pe] >= expected_done_by_pe[pe]) {
+          printf("FAIL: %s duplicate done PE%d node=%u is_factor=%u\n",
+                 label, pe, got_node, got_is_factor);
+          return 1;
+        }
+        if (got_node != expected_node_by_pe[pe].second || got_is_factor != uint32_t(expected_is_factor)) {
+          printf("FAIL: %s wrong done PE%d got node=%u is_factor=%u expected node=%u is_factor=%u\n",
+                 label, pe, got_node, got_is_factor, expected_node_by_pe[pe].second, uint32_t(expected_is_factor));
+          return 1;
+        }
+        done_by_pe[pe]++;
+        if (verbose) {
+          printf("  %s done PE%d node=%u is_factor=%u (%d/%d)\n", label, pe, got_node,
+                 got_is_factor, done_by_pe[pe], expected_done_by_pe[pe]);
+        }
+      }
+    }
+    bool all_done = true;
+    for (int pe = 0; pe < kNumPEs; ++pe) if (done_by_pe[pe] != expected_done_by_pe[pe]) all_done = false;
+    if (all_done) {
+      for (int i = 0; i < 20; ++i) {
+        tick(dut);
+        uint32_t late_dv = dut->sys_done_valid_o & 0xF;
+        if (late_dv != 0u) {
+          printf("FAIL: %s late unexpected done mask=0x%X\n", label, late_dv);
+          return 1;
+        }
+      }
+      return 0;
+    }
+    tick(dut);
+  }
+  printf("FAIL: %s done timeout got=[%d,%d,%d,%d] expected=[%d,%d,%d,%d]\n", label,
+         done_by_pe[0], done_by_pe[1], done_by_pe[2], done_by_pe[3],
+         expected_done_by_pe[0], expected_done_by_pe[1], expected_done_by_pe[2], expected_done_by_pe[3]);
+  return 1;
+}
+
+
+static int wait_expected_done_set(Vmesh_2x2_gbp_system_top* dut,
+                                  array<vector<uint32_t>, kNumPEs> expected_nodes_by_pe,
+                                  bool expected_is_factor,
+                                  const char* label,
+                                  int timeout = 20000,
+                                  const array<size_t, kNumPEs>* done_log_start = nullptr) {
+  const bool verbose = std::getenv("NOCBP_DATASET_VERBOSE") != nullptr;
+  array<int, kNumPEs> expected_count{};
+  array<int, kNumPEs> done_count{};
+  array<size_t, kNumPEs> done_idx{};
+  expected_count.fill(0);
+  done_count.fill(0);
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    expected_count[pe] = int(expected_nodes_by_pe[pe].size());
+    done_idx[pe] = (done_log_start != nullptr) ? (*done_log_start)[pe] : g_done_log[pe].size();
+  }
+
+  auto consume_done_log = [&]() -> int {
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      while (done_idx[pe] < g_done_log[pe].size()) {
+        const DoneEvent ev = g_done_log[pe][done_idx[pe]++];
+        const uint32_t got_node = ev.node_id;
+        const uint32_t got_is_factor = ev.is_factor ? 1u : 0u;
+        auto& exp = expected_nodes_by_pe[pe];
+        auto it = std::find(exp.begin(), exp.end(), got_node);
+        if (it == exp.end() || got_is_factor != uint32_t(expected_is_factor)) {
+          printf("FAIL: %s unexpected done PE%d node=%u is_factor=%u at_cycle=%llu remaining=",
+                 label, pe, got_node, got_is_factor, static_cast<unsigned long long>(ev.cycle));
+          for (uint32_t n : exp) printf(" %u", n);
+          printf("\n");
+          return 1;
+        }
+        exp.erase(it);
+        done_count[pe]++;
+        if (verbose) {
+          printf("  %s done PE%d node=%u is_factor=%u at_cycle=%llu (%d/%d)\n",
+                 label, pe, got_node, got_is_factor, static_cast<unsigned long long>(ev.cycle),
+                 done_count[pe], expected_count[pe]);
+        }
+      }
+    }
+    return 0;
+  };
+
+  while (timeout-- > 0) {
+    if (consume_done_log() != 0) return 1;
+    bool all_done = true;
+    for (int pe = 0; pe < kNumPEs; ++pe) if (!expected_nodes_by_pe[pe].empty()) all_done = false;
+    if (all_done) return 0;
+    tick(dut);
+  }
+  printf("FAIL: %s done timeout got=[%d,%d,%d,%d] expected=[%d,%d,%d,%d]\n", label,
+         done_count[0], done_count[1], done_count[2], done_count[3],
+         expected_count[0], expected_count[1], expected_count[2], expected_count[3]);
+  return 1;
+}
+
+static int issue_nodes_by_pe(Vmesh_2x2_gbp_system_top* dut,
+                             const vector<PairNode>& pairs,
+                             bool factors) {
+  int max_waves = 0;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    int count = 0;
+    for (const auto& p : pairs) if (p.pe == pe) ++count;
+    max_waves = std::max(max_waves, count);
+  }
+
+  array<size_t, kNumPEs> done_log_start{};
+  for (int pe = 0; pe < kNumPEs; ++pe) done_log_start[pe] = g_done_log[pe].size();
+  array<vector<uint32_t>, kNumPEs> expected_nodes{};
+  for (int wave = 0; wave < max_waves; ++wave) {
+    array<int, kNumPEs> expected_done_by_pe{};
+    expected_done_by_pe.fill(0);
+    array<pair<int, uint32_t>, kNumPEs> start_by_pe{};
+    for (int pe = 0; pe < kNumPEs; ++pe) start_by_pe[pe] = {0, 0};
+    array<int, kNumPEs> seen{};
+    seen.fill(0);
+    for (const auto& p : pairs) {
+      int pe = p.pe;
+      if (seen[pe] == wave) {
+        uint32_t node = factors ? p.factor_id : p.variable_id;
+        start_by_pe[pe] = {1, node};
+        expected_nodes[pe].push_back(node);
+      }
+      ++seen[pe];
+    }
+    if (issue_start_wave(dut, start_by_pe, factors ? "factor" : "variable", factors, expected_done_by_pe) != 0) return 1;
+  }
+  return wait_expected_done_set(dut, expected_nodes, factors, factors ? "factor" : "variable",
+                                20000, &done_log_start);
+}
+
+static int verify_factor_messages(vector<PairNode>& pairs) {
+  for (auto& p : pairs) {
+    p.factor_eta = spm_read_float(p.pe, p.factor_out_base + 0);
+    p.factor_lam = spm_read_float(p.pe, p.factor_out_base + 1);
+    if (!std::isfinite(p.factor_eta) || !std::isfinite(p.factor_lam) ) {
+      printf("FAIL: factor message invalid PE%d F%u eta=%f lambda=%f\n",
+             p.pe, p.factor_id, p.factor_eta, p.factor_lam);
+      return 1;
+    }
+    p.expected_eta = p.prior_eta + p.factor_eta;
+    p.expected_lam = p.prior_lam + p.factor_lam;
+    printf("  PE%d F%u -> V%u message eta=%.5f lambda=%.5f\n",
+           p.pe, p.factor_id, p.variable_id, p.factor_eta, p.factor_lam);
+  }
+  return 0;
+}
+
+static int verify_variable_beliefs(const vector<PairNode>& pairs) {
+  for (const auto& p : pairs) {
+    float eta = spm_read_float(p.pe, p.variable_state_base + 0);
+    float lam = spm_read_float(p.pe, p.variable_state_base + 1);
+    printf("  PE%d V%u belief eta=%.5f lambda=%.5f expected=(%.5f, %.5f)\n",
+           p.pe, p.variable_id, eta, lam, p.expected_eta, p.expected_lam);
+    if (!float_eq(eta, p.expected_eta) || !float_eq(lam, p.expected_lam)) {
+      printf("FAIL: variable belief mismatch V%u\n", p.variable_id);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+
+struct DatasetEdge { int src; int dst; };
+struct DatasetValue {
+  float ground_truth = 0.0f;
+  float initial = 0.0f;
+};
+
+struct Dataset1D {
+  int n_vars = 0;
+  int n_factors = 0;
+  vector<DatasetValue> vars;
+  vector<DatasetEdge> edges;
+};
+
+static string read_text_file(const string& path) {
+  ifstream in(path);
+  if (!in) return string();
+  return string((istreambuf_iterator<char>(in)), istreambuf_iterator<char>());
+}
+
+static bool regex_int_field(const string& text, const char* field, int& out) {
+  regex re(string("\\\"") + field + "\\\"\\s*:\\s*([0-9]+)");
+  smatch m;
+  if (!regex_search(text, m, re)) return false;
+  out = stoi(m[1].str());
+  return true;
+}
+
+static float parse_float_token(const string& token) {
+  return static_cast<float>(strtod(token.c_str(), nullptr));
+}
+
+static bool load_synthetic_1d_dataset(const string& path, Dataset1D& ds) {
+  string text = read_text_file(path);
+  if (text.empty()) {
+    printf("FAIL: cannot read dataset %s\n", path.c_str());
+    return false;
+  }
+  if (text.find("synthetic_1d_v1") == string::npos) {
+    printf("FAIL: dataset %s is not synthetic_1d_v1\n", path.c_str());
+    return false;
+  }
+  if (!regex_int_field(text, "variable_count", ds.n_vars) ||
+      !regex_int_field(text, "factor_count", ds.n_factors)) {
+    printf("FAIL: dataset missing variable_count/factor_count\n");
+    return false;
+  }
+
+  regex value_re(
+      "\\\"ground_truth\\\"\\s*:\\s*([-+0-9.eE]+)\\s*,\\s*"
+      "\\\"initial\\\"\\s*:\\s*([-+0-9.eE]+)");
+  auto vbegin = sregex_iterator(text.begin(), text.end(), value_re);
+  auto vend = sregex_iterator();
+  ds.vars.clear();
+  for (auto it = vbegin; it != vend; ++it) {
+    DatasetValue v{};
+    v.ground_truth = parse_float_token((*it)[1].str());
+    v.initial = parse_float_token((*it)[2].str());
+    ds.vars.push_back(v);
+  }
+  if (int(ds.vars.size()) != ds.n_vars) {
+    printf("FAIL: parsed %zu variable values, expected %d\n", ds.vars.size(), ds.n_vars);
+    return false;
+  }
+
+  regex vars_re("\\\"vars\\\"\\s*:\\s*\\[\\s*([0-9]+)\\s*,\\s*([0-9]+)\\s*\\]");
+  auto begin = sregex_iterator(text.begin(), text.end(), vars_re);
+  auto end = sregex_iterator();
+  ds.edges.clear();
+  for (auto it = begin; it != end; ++it) {
+    ds.edges.push_back({stoi((*it)[1].str()), stoi((*it)[2].str())});
+  }
+  if (int(ds.edges.size()) != ds.n_factors) {
+    printf("FAIL: parsed %zu factor edges, expected %d\n", ds.edges.size(), ds.n_factors);
+    return false;
+  }
+  if (ds.n_vars <= 0 || ds.n_factors <= 0) return false;
+  return true;
+}
+
+struct DatasetVariableNode {
+  int pe;
+  uint32_t node_id;
+  uint32_t state_base;
+  uint32_t adj_base;
+  int degree;
+  float prior_eta;
+  float prior_lam;
+  float ground_truth;
+  float expected_eta;
+  float expected_lam;
+};
+
+struct DatasetFactorNode {
+  int pe;
+  uint32_t node_id;
+  uint32_t target_var;
+  uint32_t state_base;
+  uint32_t adj_base;
+  int msg_slot;
+  float msg_eta;
+  float msg_lam;
+};
+
+static void write_factor_anchor_message_input(int pe, uint32_t base, float eta, float lam) {
+  for (int i = 0; i < 24; ++i) spm_write_word(pe, base + i, 0);
+  // For dim=1, set L_io=0 so the Schur subtract term is zero.  The factor
+  // compute path still runs the normal operand-window, cavity, LDLT, Schur,
+  // damping, and writeback sequence, but the output message equals the static
+  // target-side eta/Lambda stored at base+0/base+1.
+  spm_write_float(pe, base + 0, eta);   // static factor eta_i -> message eta
+  spm_write_float(pe, base + 1, lam);   // static factor L_ii -> message Lambda
+  spm_write_float(pe, base + 2, 0.0f);  // static L_io and cavity factor eta
+  spm_write_float(pe, base + 3, 1.0f);  // static old eta and cavity factor L
+  spm_write_float(pe, base + 4, 0.0f);  // static old L and cavity belief eta
+  spm_write_float(pe, base + 5, 0.0f);  // cavity belief L
+  spm_write_float(pe, base + 6, 0.0f);  // old-to-variable eta
+  spm_write_float(pe, base + 7, 0.0f);  // old-to-variable L
+}
+
+static double dataset_mae_from_mu(const vector<DatasetVariableNode>& vars) {
+  double sum = 0.0;
+  int count = 0;
+  for (const auto& v : vars) {
+    float mu = spm_read_float(v.pe, v.state_base + 2);
+    sum += std::fabs(double(mu) - double(v.ground_truth));
+    ++count;
+  }
+  return count == 0 ? 0.0 : sum / double(count);
+}
+
+struct PhasePerf {
+  uint64_t cycles = 0;
+  int waves = 0;
+  int nodes = 0;
+};
+
+static void print_phase_perf(const char* label, const PhasePerf& p) {
+  const double cycles_per_node = (p.nodes == 0) ? 0.0 : double(p.cycles) / double(p.nodes);
+  const double nodes_per_cycle = (p.cycles == 0) ? 0.0 : double(p.nodes) / double(p.cycles);
+  const double cycles_per_wave = (p.waves == 0) ? 0.0 : double(p.cycles) / double(p.waves);
+  printf("  PERF %-16s nodes=%d waves=%d cycles=%llu cycles/node=%.2f cycles/wave=%.2f nodes/cycle=%.5f\n",
+         label, p.nodes, p.waves,
+         static_cast<unsigned long long>(p.cycles),
+         cycles_per_node, cycles_per_wave, nodes_per_cycle);
+}
+
+static uint64_t sum4(const uint64_t v[kNumPEs]) {
+  uint64_t s = 0;
+  for (int pe = 0; pe < kNumPEs; ++pe) s += v[pe];
+  return s;
+}
+
+static void print_latency_perf(const char* label, const LatencyPerf& p) {
+  printf("  latency %-10s count=%llu avg=%.2f min=%llu max=%llu\n",
+         label,
+         static_cast<unsigned long long>(p.count),
+         p.avg(),
+         static_cast<unsigned long long>(p.count == 0 ? 0 : p.min),
+         static_cast<unsigned long long>(p.count == 0 ? 0 : p.max));
+}
+
+static void print_cycle_breakdown(const char* label,
+                                  const uint64_t* values,
+                                  const char* const* names,
+                                  int n) {
+  uint64_t total = 0;
+  for (int i = 0; i < n; ++i) total += values[i];
+  printf("  %s total=%llu\n", label, static_cast<unsigned long long>(total));
+  for (int i = 0; i < n; ++i) {
+    if (values[i] == 0) continue;
+    const double pct = total == 0 ? 0.0 : 100.0 * double(values[i]) / double(total);
+    printf("    %-18s %8llu  %6.2f%%\n",
+           names[i], static_cast<unsigned long long>(values[i]), pct);
+  }
+}
+
+static void print_system_perf_summary(const SystemPerf& p) {
+  const uint64_t completed = sum4(p.done_fire);
+  const double total_throughput = (p.cycles == 0) ? 0.0 : double(completed) / double(p.cycles);
+  const uint64_t total_comp_cmd = sum4(p.comp_cmd_fire);
+  const uint64_t total_comp_busy = sum4(p.comp_busy_cycles);
+  const double avg_comp_util = (p.cycles == 0) ? 0.0
+      : double(total_comp_busy) / double(p.cycles * kNumPEs);
+
+  printf("=== System performance counters ===\n");
+  printf("  measured_cycles=%llu completed_cmds=%llu throughput=%.6f cmd/cycle\n",
+         static_cast<unsigned long long>(p.cycles),
+         static_cast<unsigned long long>(completed),
+         total_throughput);
+  print_latency_perf("factor", p.factor_latency);
+  print_latency_perf("variable", p.variable_latency);
+
+  printf("  compute_pipeline_busy_util avg=%.2f%% per_pe=[%.2f%% %.2f%% %.2f%% %.2f%%]\n",
+         avg_comp_util * 100.0,
+         p.cycles ? 100.0 * double(p.comp_busy_cycles[0]) / double(p.cycles) : 0.0,
+         p.cycles ? 100.0 * double(p.comp_busy_cycles[1]) / double(p.cycles) : 0.0,
+         p.cycles ? 100.0 * double(p.comp_busy_cycles[2]) / double(p.cycles) : 0.0,
+         p.cycles ? 100.0 * double(p.comp_busy_cycles[3]) / double(p.cycles) : 0.0);
+  printf("  compute_cmd fire=%llu stall=%llu per_pe_fire=[%llu %llu %llu %llu]\n",
+         static_cast<unsigned long long>(total_comp_cmd),
+         static_cast<unsigned long long>(sum4(p.comp_cmd_stall)),
+         static_cast<unsigned long long>(p.comp_cmd_fire[0]),
+         static_cast<unsigned long long>(p.comp_cmd_fire[1]),
+         static_cast<unsigned long long>(p.comp_cmd_fire[2]),
+         static_cast<unsigned long long>(p.comp_cmd_fire[3]));
+  printf("  compute_spm_read valid=%llu fire=%llu stall=%llu\n",
+         static_cast<unsigned long long>(sum4(p.comp_rd_valid)),
+         static_cast<unsigned long long>(sum4(p.comp_rd_fire)),
+         static_cast<unsigned long long>(sum4(p.comp_rd_stall)));
+  printf("  compute_spm_read_wait_breakdown first_cycle=%llu ctrl_same_bank=%llu pull_server_same_bank=%llu reverse_index_same_bank=%llu no_visible_peer_same_bank=%llu\n",
+         static_cast<unsigned long long>(sum4(p.comp_rd_wait_first_cycle)),
+         static_cast<unsigned long long>(sum4(p.comp_rd_wait_ctrl_same_bank)),
+         static_cast<unsigned long long>(sum4(p.comp_rd_wait_pull_server_same_bank)),
+         static_cast<unsigned long long>(sum4(p.comp_rd_wait_reverse_index_same_bank)),
+         static_cast<unsigned long long>(sum4(p.comp_rd_wait_no_visible_peer_same_bank)));
+
+  printf("  adjacency fire=%llu remote=%llu local=%llu\n",
+         static_cast<unsigned long long>(sum4(p.adj_fire)),
+         static_cast<unsigned long long>(sum4(p.adj_remote_fire)),
+         static_cast<unsigned long long>(sum4(p.adj_fire) - sum4(p.adj_remote_fire)));
+  printf("  NoC adapter out valid=%llu fire=%llu in_valid=%llu in_write_fire=%llu\n",
+         static_cast<unsigned long long>(sum4(p.noc_out_valid)),
+         static_cast<unsigned long long>(sum4(p.noc_out_fire)),
+         static_cast<unsigned long long>(sum4(p.noc_in_valid)),
+         static_cast<unsigned long long>(sum4(p.noc_in_write_fire)));
+  printf("  remote_fetch tx_req=%llu rx_req=%llu tx_resp=%llu tx_resp_data=%llu rx_resp_valid=%llu rx_resp_data=%llu rx_resp_done=%llu staging_writes=%llu\n",
+         static_cast<unsigned long long>(sum4(p.tx_fetch_req_fire)),
+         static_cast<unsigned long long>(sum4(p.rx_fetch_req_fire)),
+         static_cast<unsigned long long>(sum4(p.tx_fetch_resp_fire)),
+         static_cast<unsigned long long>(sum4(p.tx_fetch_resp_data)),
+         static_cast<unsigned long long>(sum4(p.rx_fetch_resp_valid)),
+         static_cast<unsigned long long>(sum4(p.rx_fetch_resp_data)),
+         static_cast<unsigned long long>(sum4(p.rx_fetch_resp_done)),
+         static_cast<unsigned long long>(sum4(p.fetch_spm_wr)));
+  print_latency_perf("factor_prep", p.factor_prepare_latency);
+  print_latency_perf("variable_prep", p.variable_prepare_latency);
+  printf("  no_command_cycles per_pe=[%llu %llu %llu %llu] total=%llu\n",
+         static_cast<unsigned long long>(p.no_command_cycles[0]),
+         static_cast<unsigned long long>(p.no_command_cycles[1]),
+         static_cast<unsigned long long>(p.no_command_cycles[2]),
+         static_cast<unsigned long long>(p.no_command_cycles[3]),
+         static_cast<unsigned long long>(sum4(p.no_command_cycles)));
+  static const char* const wrapper_names[5] = {
+    "W_IDLE", "W_ISSUE_READS", "W_STREAM_OPERANDS", "W_EMIT_WB", "W_DONE"
+  };
+  static const char* const core_names[13] = {
+    "ST_IDLE", "ST_RSP", "MSG_STATIC", "MSG_CAVITY", "MSG_RHS", "MSG_SOLVE",
+    "MSG_SCHUR", "MSG_DAMP", "BEL_PRIOR", "BEL_MSG", "BEL_ADAPT",
+    "BEL_SOLVE", "BEL_RESULT"
+  };
+  static const char* const ldlt_names[16] = {
+    "LDLT_IDLE", "LDLT_LOAD_A", "LDLT_LOAD_B", "LDLT_REGULARIZE",
+    "LDLT_FACTOR", "LDLT_FORWARD", "LDLT_DIAG", "LDLT_BACKWARD",
+    "LDLT_PACK", "LDLT_DONE", "L10", "L11", "L12", "L13", "L14", "L15"
+  };
+  for (int t = 0; t < 2; ++t) {
+    const char* type = (t == 1) ? "factor" : "variable";
+    uint64_t wrapper_total = p.prepare_cycles[t];
+    for (int i = 0; i < 5; ++i) wrapper_total += p.wrapper_state_cycles[t][i];
+    printf("  command breakdown %-8s prepare=%llu compute/wb=%llu total_sampled=%llu\n",
+           type,
+           static_cast<unsigned long long>(p.prepare_cycles[t]),
+           static_cast<unsigned long long>(wrapper_total - p.prepare_cycles[t]),
+           static_cast<unsigned long long>(wrapper_total));
+    print_cycle_breakdown((std::string(type) + " wrapper states").c_str(),
+                          p.wrapper_state_cycles[t], wrapper_names, 5);
+    print_cycle_breakdown((std::string(type) + " core states").c_str(),
+                          p.core_state_cycles[t], core_names, 13);
+
+    uint64_t core_total = 0;
+    for (int i = 0; i < 13; ++i) core_total += p.core_state_cycles[t][i];
+    printf("    core_state_spm_read_breakdown:\n");
+    for (int i = 0; i < 13; ++i) {
+      const uint64_t v = p.core_state_spm_rd_valid[t][i];
+      const uint64_t f = p.core_state_spm_rd_fire[t][i];
+      const uint64_t st = p.core_state_spm_rd_stall[t][i];
+      if (v == 0 && f == 0 && st == 0) continue;
+      const double stall_pct = v ? (100.0 * double(st) / double(v)) : 0.0;
+      printf("      %-10s valid=%llu fire=%llu stall=%llu stall/valid=%.2f%%\n",
+             core_names[i],
+             static_cast<unsigned long long>(v),
+             static_cast<unsigned long long>(f),
+             static_cast<unsigned long long>(st),
+             stall_pct);
+    }
+
+    if (t == 1) {
+      const uint64_t cavity = p.core_state_cycles[t][3];
+      const uint64_t solve  = p.core_state_cycles[t][5];
+      const uint64_t schur  = p.core_state_cycles[t][6];
+      const uint64_t damp   = p.core_state_cycles[t][7];
+      const uint64_t named = cavity + solve + schur + damp;
+      const uint64_t other = (core_total > named) ? (core_total - named) : 0;
+      uint64_t max_stage = std::max(std::max(cavity, solve), std::max(schur, std::max(damp, other)));
+      const double ideal_speedup = max_stage ? double(core_total) / double(max_stage) : 0.0;
+      printf("    factor_core_node_pipeline_estimate independent_stage_cycles: cavity=%llu solve=%llu schur=%llu damp=%llu other=%llu total=%llu ideal_speedup=%.2fx\n",
+             static_cast<unsigned long long>(cavity),
+             static_cast<unsigned long long>(solve),
+             static_cast<unsigned long long>(schur),
+             static_cast<unsigned long long>(damp),
+             static_cast<unsigned long long>(other),
+             static_cast<unsigned long long>(core_total),
+             ideal_speedup);
+    } else {
+      const uint64_t prior  = p.core_state_cycles[t][8];
+      const uint64_t msg    = p.core_state_cycles[t][9];
+      const uint64_t solve  = p.core_state_cycles[t][11];
+      const uint64_t result = p.core_state_cycles[t][12];
+      const uint64_t named = prior + msg + solve + result;
+      const uint64_t other = (core_total > named) ? (core_total - named) : 0;
+      uint64_t max_stage = std::max(std::max(prior, msg), std::max(solve, std::max(result, other)));
+      const double ideal_speedup = max_stage ? double(core_total) / double(max_stage) : 0.0;
+      printf("    variable_core_node_pipeline_estimate independent_stage_cycles: prior=%llu msg=%llu solve=%llu result=%llu other=%llu total=%llu ideal_speedup=%.2fx\n",
+             static_cast<unsigned long long>(prior),
+             static_cast<unsigned long long>(msg),
+             static_cast<unsigned long long>(solve),
+             static_cast<unsigned long long>(result),
+             static_cast<unsigned long long>(other),
+             static_cast<unsigned long long>(core_total),
+             ideal_speedup);
+    }
+
+    print_cycle_breakdown((std::string(type) + " ldlt states").c_str(),
+                          p.ldlt_state_cycles[t], ldlt_names, 16);
+    printf("    ldlt_fma_issue_cycles=%llu ldlt_fma_lane_issues=%llu ldlt_div_issue_cycles=%llu\n",
+           static_cast<unsigned long long>(p.ldlt_fma_issue_cycles[t]),
+           static_cast<unsigned long long>(p.ldlt_fma_lane_issue[t]),
+           static_cast<unsigned long long>(p.ldlt_div_issue_cycles[t]));
+  }
+  printf("  NOTE: compute utilization here is command-to-done busy time of each PE compute path. "
+         "FMA-lane utilization needs additional RTL probes inside the compute core.\n");
+}
+
+static int issue_node_list_by_pe(Vmesh_2x2_gbp_system_top* dut,
+                                 const vector<pair<int, uint32_t>>& nodes,
+                                 const char* label,
+                                 bool factors,
+                                 PhasePerf* perf = nullptr) {
+  const bool verbose = std::getenv("NOCBP_DATASET_VERBOSE") != nullptr;
+  const uint64_t start_cycle = g_cycle;
+  array<size_t, kNumPEs> done_log_start{};
+  for (int pe = 0; pe < kNumPEs; ++pe) done_log_start[pe] = g_done_log[pe].size();
+  array<vector<uint32_t>, kNumPEs> expected_nodes{};
+  int max_waves = 0;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    int c = 0;
+    for (const auto& n : nodes) if (n.first == pe) ++c;
+    max_waves = std::max(max_waves, c);
+  }
+  for (int wave = 0; wave < max_waves; ++wave) {
+    array<int, kNumPEs> expected_done_by_pe{};
+    expected_done_by_pe.fill(0);
+    array<pair<int, uint32_t>, kNumPEs> start_by_pe{};
+    for (int pe = 0; pe < kNumPEs; ++pe) start_by_pe[pe] = {0, 0};
+    array<int, kNumPEs> seen{};
+    seen.fill(0);
+    for (const auto& n : nodes) {
+      int pe = n.first;
+      if (seen[pe] == wave) start_by_pe[pe] = {1, n.second};
+      ++seen[pe];
+    }
+    if (verbose || wave < 3 || wave + 3 >= max_waves) {
+      printf("  %s wave %d starts=[%u,%u,%u,%u] mask=[%d,%d,%d,%d]\n", label, wave,
+             start_by_pe[0].second, start_by_pe[1].second, start_by_pe[2].second, start_by_pe[3].second,
+             start_by_pe[0].first, start_by_pe[1].first, start_by_pe[2].first, start_by_pe[3].first);
+    } else if (wave == 3) {
+      printf("  %s ... suppressing middle waves ...\n", label);
+    }
+    if (issue_start_wave(dut, start_by_pe, label, factors, expected_done_by_pe) != 0) return 1;
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      if (start_by_pe[pe].first) expected_nodes[pe].push_back(start_by_pe[pe].second);
+    }
+  }
+  int total_nodes = 0;
+  for (int pe = 0; pe < kNumPEs; ++pe) total_nodes += int(expected_nodes[pe].size());
+  if (wait_expected_done_set(dut, expected_nodes, factors, label,
+                             std::max(20000, total_nodes * 2000), &done_log_start) != 0) {
+    return 1;
+  }
+  if (perf != nullptr) {
+    perf->cycles = g_cycle - start_cycle;
+    perf->waves = max_waves;
+    perf->nodes = int(nodes.size());
+  }
+  return 0;
+}
+
+static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& dataset_path) {
+  printf("\n=== TC: synthetic_1d dataset local factor graph smoke ===\n");
+  Dataset1D ds;
+  if (!load_synthetic_1d_dataset(dataset_path, ds)) return 1;
+  printf("Dataset: %s V=%d F=%d\n", dataset_path.c_str(), ds.n_vars, ds.n_factors);
+
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    for (int b = 0; b < kNumBanks; ++b) fill(g_dpi_bank_mem[pe][b].begin(), g_dpi_bank_mem[pe][b].end(), 0u);
+  }
+  clear_spm_write_footprint();
+
+  vector<int> degree(ds.n_vars, 0);
+  for (const auto& e : ds.edges) degree[e.dst]++;
+
+  vector<DatasetVariableNode> vars;
+  vars.reserve(ds.n_vars);
+  vector<int> next_slot(ds.n_vars, 0);
+  array<int, kNumPEs> var_local_count{};
+  var_local_count.fill(0);
+  for (int v = 0; v < ds.n_vars; ++v) {
+    DatasetVariableNode n{};
+    n.pe = v % kNumPEs;
+    const int local_idx = var_local_count[n.pe]++;
+    n.node_id = uint32_t(128 + local_idx);
+    // The global graph id stays in the C++ loader/golden model.  RTL/SPM
+    // descriptors use PE-local node_id values and explicit adjacency entries.
+    n.state_base = n.node_id << 4;
+    n.adj_base = 0x4000 + uint32_t(local_idx) * 16;
+    n.degree = degree[v];
+    n.prior_eta = ds.vars[v].initial;
+    n.prior_lam = 1.0f;
+    n.ground_truth = ds.vars[v].ground_truth;
+    n.expected_eta = n.prior_eta;
+    n.expected_lam = n.prior_lam;
+    vars.push_back(n);
+  }
+
+  vector<DatasetFactorNode> factors;
+  factors.reserve(ds.n_factors);
+  array<int, kNumPEs> factor_local_count{};
+  factor_local_count.fill(0);
+  for (int f = 0; f < ds.n_factors; ++f) {
+    const int dst = ds.edges[f].dst;
+    DatasetVariableNode& v = vars[dst];
+    DatasetFactorNode n{};
+    // Scheme B: the loader maps global graph ids to PE-local node_id values
+    // before writing SPM descriptors.  Set NOCBP_DATASET_REMOTE_FACTORS=1 to
+    // distribute factors across PEs and exercise remote fetches.
+    n.pe = (std::getenv("NOCBP_DATASET_REMOTE_FACTORS") != nullptr) ? (f % kNumPEs) : v.pe;
+    const int local_idx = factor_local_count[n.pe]++;
+    n.node_id = uint32_t(512 + local_idx);
+    n.target_var = uint32_t(dst);
+    n.msg_slot = 0;
+    next_slot[dst]++;
+    n.state_base = 0x2000 + uint32_t(local_idx) * 16;
+    n.adj_base = 0x6000 + uint32_t(local_idx) * 4;
+    const float per_var_precision = 1.0f / float(std::max(1, degree[dst]));
+    n.msg_lam = per_var_precision;
+    n.msg_eta = ds.vars[dst].ground_truth * per_var_precision;
+    factors.push_back(n);
+  }
+
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    if (128 + var_local_count[pe] > 512 || 512 + factor_local_count[pe] > 1024) {
+      printf("FAIL: dataset does not fit local node_id space on PE%d: vars=%d factors=%d\n",
+             pe, var_local_count[pe], factor_local_count[pe]);
+      return 1;
+    }
+  }
+
+  for (const auto& v : vars) {
+    spm_write_node_header(v.pe, v.node_id, 1, uint32_t(v.degree), v.adj_base, v.state_base, 4);
+    spm_write_float(v.pe, v.state_base + 0, v.prior_eta);
+    spm_write_float(v.pe, v.state_base + 1, v.prior_lam);
+    spm_write_float(v.pe, v.state_base + 2, v.prior_eta); // mu_old/current estimate
+    spm_write_float(v.pe, v.state_base + 3, 0.0f);
+  }
+
+  vector<uint32_t> adj_write_ptr(ds.n_vars);
+  for (int i = 0; i < ds.n_vars; ++i) adj_write_ptr[i] = vars[i].adj_base;
+
+  for (const auto& f : factors) {
+    auto factor_xy = pe_xy(f.pe);
+    auto var_xy = pe_xy(vars[f.target_var].pe);
+    spm_write_node_header(f.pe, f.node_id, 1, 1, f.adj_base, f.state_base, 8);
+    spm_write_adj_entry(f.pe, f.adj_base, vars[f.target_var].node_id, var_xy.first, var_xy.second, 1);
+    write_factor_anchor_message_input(f.pe, f.state_base, f.msg_eta, f.msg_lam);
+
+    uint32_t a = adj_write_ptr[f.target_var];
+    spm_write_adj_entry(vars[f.target_var].pe, a, f.node_id, factor_xy.first, factor_xy.second, 1, f.msg_slot);
+    adj_write_ptr[f.target_var] += 2;
+  }
+
+
+  if (std::getenv("NOCBP_DUMP_DATASET_ADJ") != nullptr) {
+    for (const auto& v : vars) {
+      if (v.degree == 0) continue;
+      printf("  init PE%d V%u adj_base=0x%04x degree=%d", v.pe, v.node_id, v.adj_base, v.degree);
+      for (int e = 0; e < v.degree; ++e) {
+        uint32_t addr = v.adj_base + uint32_t(e) * 2;
+        uint32_t w = spm_read_word(v.pe, addr);
+        printf(" e%d@0x%04x raw=0x%08x nid=%u x=%u y=%u dof=%u slot=%u", e, addr, w,
+               w & 0x3FFu, (w >> 10) & 0x3Fu, (w >> 16) & 0x1Fu, (w >> 21) & 0xFu, (w >> 25) & 0xFu);
+      }
+      printf("\n");
+    }
+  }
+
+  vector<pair<int, uint32_t>> factor_starts;
+  for (const auto& f : factors) factor_starts.push_back({f.pe, f.node_id});
+  vector<pair<int, uint32_t>> var_starts;
+  for (const auto& v : vars) if (v.degree > 0) var_starts.push_back({v.pe, v.node_id});
+
+  int iterations = 1;
+  if (const char* env = std::getenv("NOCBP_DATASET_ITERS")) {
+    iterations = std::atoi(env);
+    if (iterations <= 0) iterations = 1;
+  }
+  double mae_stop = -1.0;
+  if (const char* env = std::getenv("NOCBP_DATASET_MAE_STOP")) {
+    mae_stop = strtod(env, nullptr);
+  }
+
+  double prev_mae = dataset_mae_from_mu(vars);
+  double best_mae = prev_mae;
+  int decreases = 0;
+  int completed_iters = 0;
+  uint64_t iter0_cycle = g_cycle;
+  uint64_t total_factor_cycles = 0;
+  uint64_t total_gap_cycles = 0;
+  uint64_t total_variable_cycles = 0;
+  int total_factor_waves = 0;
+  int total_variable_waves = 0;
+  printf("Initial MAE from SPM mu = %.8f\n", prev_mae);
+  g_perf.clear();
+
+  for (int iter = 0; iter < iterations; ++iter) {
+    uint64_t iter_start_cycle = g_cycle;
+    PhasePerf factor_perf{};
+    PhasePerf variable_perf{};
+    printf("Iteration %d/%d: start %zu dataset factor nodes\n", iter + 1, iterations, factors.size());
+    if (issue_node_list_by_pe(dut, factor_starts, "dataset factor", true, &factor_perf) != 0) return 1;
+
+    for (auto& f : factors) {
+      f.msg_eta = spm_read_float(f.pe, f.state_base + 0);
+      f.msg_lam = spm_read_float(f.pe, f.state_base + 1);
+      const float expected_msg_eta = vars[f.target_var].ground_truth / float(std::max(1, vars[f.target_var].degree));
+      const float expected_msg_lam = 1.0f / float(std::max(1, vars[f.target_var].degree));
+      if (!float_eq(f.msg_eta, expected_msg_eta) || !float_eq(f.msg_lam, expected_msg_lam)) {
+        printf("  PE%d F%u target_global=%u message eta=%.5f lambda=%.5f expected=(%.5f, %.5f)\n",
+               f.pe, f.node_id, f.target_var, f.msg_eta, f.msg_lam,
+               expected_msg_eta, expected_msg_lam);
+        printf("FAIL: dataset factor message mismatch at iteration %d\n", iter + 1);
+        return 1;
+      }
+      vars[f.target_var].expected_eta += f.msg_eta;
+      vars[f.target_var].expected_lam += f.msg_lam;
+    }
+    const uint64_t gap_start_cycle = g_cycle;
+    for (int i = 0; i < 40; ++i) tick(dut);
+    const uint64_t gap_cycles = g_cycle - gap_start_cycle;
+
+    printf("Iteration %d/%d: start %zu dataset variable nodes that read factor-owned messages\n",
+           iter + 1, iterations, var_starts.size());
+    if (issue_node_list_by_pe(dut, var_starts, "dataset variable", false, &variable_perf) != 0) return 1;
+
+    for (const auto& v : vars) {
+      if (v.degree == 0) continue;
+      float eta = spm_read_float(v.pe, v.state_base + 0);
+      float lam = spm_read_float(v.pe, v.state_base + 1);
+      if (!float_eq(eta, v.expected_eta) || !float_eq(lam, v.expected_lam)) {
+        printf("  PE%d V%u degree=%d belief eta=%.5f lambda=%.5f expected=(%.5f, %.5f)\n",
+               v.pe, v.node_id, v.degree, eta, lam, v.expected_eta, v.expected_lam);
+        printf("FAIL: dataset variable belief mismatch V%u at iteration %d\n", v.node_id, iter + 1);
+        return 1;
+      } else if (std::getenv("NOCBP_DATASET_VERBOSE") != nullptr) {
+        float mu = spm_read_float(v.pe, v.state_base + 2);
+        printf("  PE%d V%u degree=%d belief eta=%.5f lambda=%.5f mu=%.5f expected=(%.5f, %.5f)\n",
+               v.pe, v.node_id, v.degree, eta, lam, mu, v.expected_eta, v.expected_lam);
+      }
+    }
+
+    double mae = dataset_mae_from_mu(vars);
+    const double improvement = prev_mae - mae;
+    if (mae + 1e-7 < best_mae) best_mae = mae;
+    if (improvement > 1e-7) ++decreases;
+    completed_iters = iter + 1;
+    const uint64_t iter_cycles = g_cycle - iter_start_cycle;
+    total_factor_cycles += factor_perf.cycles;
+    total_gap_cycles += gap_cycles;
+    total_variable_cycles += variable_perf.cycles;
+    total_factor_waves += factor_perf.waves;
+    total_variable_waves += variable_perf.waves;
+    printf("Iteration %d MAE = %.8f improvement = %.8f cycles=%llu factor_cycles=%llu variable_cycles=%llu gap_cycles=%llu\n",
+           iter + 1, mae, improvement,
+           static_cast<unsigned long long>(iter_cycles),
+           static_cast<unsigned long long>(factor_perf.cycles),
+           static_cast<unsigned long long>(variable_perf.cycles),
+           static_cast<unsigned long long>(gap_cycles));
+    print_phase_perf("factor", factor_perf);
+    print_phase_perf("variable", variable_perf);
+    prev_mae = mae;
+    if (mae_stop >= 0.0 && mae < mae_stop) {
+      printf("Reached MAE stop %.8f at iteration %d\n", mae_stop, iter + 1);
+      break;
+    }
+  }
+
+  if (completed_iters > 1 && decreases == 0) {
+    printf("FAIL: dataset MAE did not decrease over %d iterations\n", completed_iters);
+    return 1;
+  }
+
+  printf("PASS: synthetic_1d dataset ran %d iteration(s), consumed %lld factor messages, best MAE %.8f total_cycles=%llu\n",
+         completed_iters, static_cast<long long>(completed_iters) * static_cast<long long>(ds.n_factors), best_mae,
+         static_cast<unsigned long long>(g_cycle - iter0_cycle));
+  if (completed_iters > 0) {
+    const uint64_t total_cycles = g_cycle - iter0_cycle;
+    PhasePerf total_factor{};
+    total_factor.cycles = total_factor_cycles;
+    total_factor.waves = total_factor_waves;
+    total_factor.nodes = int(factor_starts.size()) * completed_iters;
+    PhasePerf total_variable{};
+    total_variable.cycles = total_variable_cycles;
+    total_variable.waves = total_variable_waves;
+    total_variable.nodes = int(var_starts.size()) * completed_iters;
+    printf("=== Dataset performance summary ===\n");
+    printf("  total_cycles=%llu iterations=%d cycles/iteration=%.2f setup_gap_cycles=%llu\n",
+           static_cast<unsigned long long>(total_cycles), completed_iters,
+           double(total_cycles) / double(completed_iters),
+           static_cast<unsigned long long>(total_gap_cycles));
+    print_phase_perf("factor_total", total_factor);
+    print_phase_perf("variable_total", total_variable);
+    print_system_perf_summary(g_perf);
+    print_spm_write_footprint();
+  }
+  if (completed_iters > 1) {
+    printf("NOTE: this uses the current one-neighbor factor message path. Pairwise factor math for both endpoints is still separate work.\n");
+  }
+  return 0;
+}
+
+static int tc_line10_real_system(Vmesh_2x2_gbp_system_top* dut) {
+  printf("\n=== TC: configurable local factor/variable real system start/SPM test ===\n");
+  g_perf.clear();
+  vector<PairNode> pairs{};
+  int num_pairs = 5;
+  if (const char* test_name = std::getenv("TEST")) {
+    const std::string t(test_name);
+    if (t.find("100node") != std::string::npos) num_pairs = 50;
+    else if (t.find("40node") != std::string::npos) num_pairs = 20;
+    else if (t.find("10node") != std::string::npos) num_pairs = 5;
+  }
+  if (const char* env = std::getenv("NOCBP_SMALL_PAIRS")) {
+    num_pairs = std::atoi(env);
+    if (num_pairs <= 0) num_pairs = 5;
+  }
+  init_spm(pairs, num_pairs);
+
+  printf("Phase 1: start %zu factor nodes across 4 PEs\n", pairs.size());
+  if (issue_nodes_by_pe(dut, pairs, true) != 0) return 1;
+  if (verify_factor_messages(pairs) != 0) return 1;
+
+  // Let the phase controller observe no more schedulable factor nodes and move
+  // to the variable phase before enqueueing variable nodes.
+  for (int i = 0; i < 40; ++i) tick(dut);
+
+  printf("Phase 2: start %zu variable nodes that read factor-owned messages\n", pairs.size());
+  if (issue_nodes_by_pe(dut, pairs, false) != 0) return 1;
+  if (verify_variable_beliefs(pairs) != 0) return 1;
+
+  printf("PASS: %zu system nodes completed: %zu factor messages consumed by %zu variable beliefs\n",
+         pairs.size() * 2, pairs.size(), pairs.size());
+  print_system_perf_summary(g_perf);
+  return 0;
+}
+
+static int tc_2pe_remote_dependency(Vmesh_2x2_gbp_system_top* dut) {
+  printf("\n=== TC: 2x2 mesh remote factor->variable dependency ===\n");
+  RemoteCase rc = init_remote_dependency_spm();
+
+  array<int, kNumPEs> expected_done_by_pe{};
+  expected_done_by_pe.fill(0);
+  array<pair<int, uint32_t>, kNumPEs> start_by_pe{};
+  for (int pe = 0; pe < kNumPEs; ++pe) start_by_pe[pe] = {0, 0};
+  start_by_pe[0] = {1, rc.factor_id};
+
+  if (issue_start_wave(dut, start_by_pe, "remote factor", true, expected_done_by_pe) != 0) return 1;
+
+  if (wait_expected_done(dut, expected_done_by_pe, start_by_pe, true, "remote factor") != 0) return 1;
+
+  const float factor_msg_eta = spm_read_float(0, rc.factor_base + 0);
+  const float factor_msg_lam = spm_read_float(0, rc.factor_base + 1);
+
+  // Issue the consumer variable on PE1.  The command path must scan the
+  // descriptor, request the remote message through NoC if needed, wait until the
+  // fetched message is staged in SPM, and only then start compute.
+  expected_done_by_pe.fill(0);
+  for (int pe = 0; pe < kNumPEs; ++pe) start_by_pe[pe] = {0, 0};
+  start_by_pe[1] = {1, rc.variable_id};
+  if (issue_start_wave(dut, start_by_pe, "remote variable", false, expected_done_by_pe) != 0) return 1;
+  if (wait_expected_done(dut, expected_done_by_pe, start_by_pe, false, "remote variable") != 0) return 1;
+
+  // The belief writeback stores eta/L/mu/residual at variable_base and
+  // overwrites the message operand slots at +E(1).  Therefore validate the
+  // fetched message indirectly through the committed belief result.
+  rc.expected_eta = rc.prior_eta + factor_msg_eta;
+  rc.expected_lam = rc.prior_lam + factor_msg_lam;
+
+  float eta = spm_read_float(1, rc.variable_base + 0);
+  float lam = spm_read_float(1, rc.variable_base + 1);
+  printf("  PE0 F%u output message eta=%.5f lambda=%.5f\n",
+         rc.factor_id, factor_msg_eta, factor_msg_lam);
+  printf("  PE1 V%u belief eta=%.5f lambda=%.5f expected=(%.5f, %.5f)\n",
+         rc.variable_id, eta, lam, rc.expected_eta, rc.expected_lam);
+
+  if (!float_eq(eta, rc.expected_eta) || !float_eq(lam, rc.expected_lam)) {
+    printf("FAIL: remote variable belief mismatch\n");
+    return 1;
+  }
+
+  printf("PASS: PE0 factor notified PE1, PE1 fetched the remote message and consumed it\n");
+  return 0;
+}
+
+int run_test(int argc, char** argv) {
+  (void)argc;
+  (void)argv;
+  g_cycle = 0;
+  g_event_trace.reset();
+  g_event_trace.init_from_env();
+  g_perf.clear();
+  for (int pe = 0; pe < kNumPEs; ++pe) g_done_log[pe].clear();
+
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    for (int b = 0; b < kNumBanks; ++b) {
+      g_dpi_bank_mem[pe][b].resize(kBankWords, 0u);
+      g_spm_written[pe][b].resize(kBankWords, 0u);
+    }
+  }
+
+  auto* dut = new Vmesh_2x2_gbp_system_top;
+  clear_dut_inputs(dut);
+  reset_dut(dut, 10);
+  for (int i = 0; i < 5; ++i) tick(dut);
+
+  int rc = 0;
+  if (const char* dataset_path = std::getenv("NOCBP_SYNTHETIC_DATASET")) {
+    rc = tc_synthetic_1d_dataset(dut, dataset_path);
+  } else if (std::getenv("NOCBP_RUN_REMOTE_DEP") != nullptr) {
+    rc = tc_2pe_remote_dependency(dut);
+    clear_dut_inputs(dut);
+    reset_dut(dut, 10);
+    for (int i = 0; i < 5; ++i) tick(dut);
+  }
+  if (rc == 0 && std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr) rc = tc_line10_real_system(dut);
+  if (!g_event_trace.expect_all_commands_completed()) rc = 1;
+  if (g_event_trace.errors() != 0) rc = 1;
+  if (g_event_trace.enabled()) g_event_trace.print_summary();
+  g_event_trace.close();
+
+  delete dut;
+  return rc;
+}

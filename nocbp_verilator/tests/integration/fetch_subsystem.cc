@@ -35,6 +35,15 @@ static void reset_dut(Vfetch_subsystem_top* dut, int cycles = 5) {
   for (int i = 0; i < 3; ++i) tick(dut);
 }
 
+static int wait_complete(Vfetch_subsystem_top* dut, int max_cycles = 50) {
+  for (int i = 0; i < max_cycles; ++i) {
+    eval_fall(dut);
+    if (dut->complete_valid) return 1;
+    tick(dut);
+  }
+  return 0;
+}
+
 // ── Test Case 1: Single Remote Edge Fetch ──
 static int test_single_remote_edge(Vfetch_subsystem_top* dut) {
   printf("  Test Case 1: Single Remote Edge Fetch...");
@@ -98,23 +107,22 @@ static int test_single_remote_edge(Vfetch_subsystem_top* dut) {
   dut->rx_fetch_resp_data = 0x40400000; // 3.0f
   tick(dut);
   dut->rx_fetch_resp_data = 0x40800000; // 4.0f
+  dut->rx_fetch_resp_last = 1;
   tick(dut);
   dut->rx_fetch_resp_data_valid = 0;
 
   // Done
-  dut->rx_fetch_resp_last = 1;
+  dut->rx_fetch_resp_last = 0;
   dut->rx_fetch_resp_done_valid = 1;
   tick(dut);
 
-  // complete_valid is combinational on rx_done_valid_i, check immediately
-  if (!dut->complete_valid) {
+  // complete_valid is delayed until staged writes have drained.
+  dut->rx_fetch_resp_valid = 0;
+  dut->rx_fetch_resp_done_valid = 0;
+  if (!wait_complete(dut)) {
     fprintf(stderr, "\n    FAIL: completion not signaled on done tick");
     pass = 0;
   }
-
-  dut->rx_fetch_resp_valid = 0;
-  dut->rx_fetch_resp_done_valid = 0;
-  dut->rx_fetch_resp_last = 0;
 
   printf("%s\n", pass ? "PASS" : "FAIL");
   return pass ? 0 : 1;
@@ -291,8 +299,13 @@ static int test_completion_ids(Vfetch_subsystem_top* dut) {
   dut->rx_fetch_resp_last = 1;
   tick(dut);
   dut->rx_fetch_resp_data_valid = 0;
+  dut->rx_fetch_resp_last = 0;
 
   dut->rx_fetch_resp_done_valid = 1;
+  tick(dut);
+  dut->rx_fetch_resp_valid = 0;
+  dut->rx_fetch_resp_done_valid = 0;
+  wait_complete(dut);
   eval_fall(dut);
 
   if (!dut->complete_valid) {
@@ -307,10 +320,6 @@ static int test_completion_ids(Vfetch_subsystem_top* dut) {
     fprintf(stderr, "\n    FAIL: complete_consumer_node_id=0x%x, expected 0x40", dut->complete_consumer_node_id);
     pass = 0;
   }
-
-  dut->rx_fetch_resp_valid = 0;
-  dut->rx_fetch_resp_done_valid = 0;
-  dut->rx_fetch_resp_last = 0;
 
   printf("%s\n", pass ? "PASS" : "FAIL");
   return pass ? 0 : 1;

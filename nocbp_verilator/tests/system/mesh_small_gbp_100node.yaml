@@ -1,0 +1,6 @@
+top: mesh_2x2_gbp_system_top
+top_sv: tops/system/mesh_2x2_gbp_system_top.sv
+rtl_f: tests/system/mesh_2x2_gbp_interconnect.f
+tb: tests/system/mesh_small_gbp_10node.cc
+verilator_warnings: minimal
+defines: []

@@ -22,9 +22,45 @@ static void set_no_nodes_ready(Vgbp_pe_control_subsystem_top* dut) {
   for (int i = 0; i < 32; ++i) dut->node_ready_i[i] = 0;
 }
 
+static void set_node_ready(Vgbp_pe_control_subsystem_top* dut, int node_id) {
+  dut->node_ready_i[node_id >> 5] |= (1u << (node_id & 31));
+}
+
+
+static int issue_start(Vgbp_pe_control_subsystem_top* dut,
+                       uint32_t node_id, int is_factor) {
+  dut->start_node_id_i = node_id;
+  dut->start_is_factor_i = is_factor;
+  dut->start_valid_i = 1;
+  int cycles = 0;
+  while (!dut->start_ready_o && cycles < 100) {
+    tick(dut);
+    cycles++;
+  }
+  if (cycles >= 100) {
+    dut->start_valid_i = 0;
+    return 0;
+  }
+  tick(dut);
+  dut->start_valid_i = 0;
+  return 1;
+}
+
+static int wait_for_cmd(Vgbp_pe_control_subsystem_top* dut, int max_cycles) {
+  int cycles = 0;
+  while (!dut->comp_cmd_valid_o && cycles < max_cycles) {
+    tick(dut);
+    cycles++;
+  }
+  return cycles < max_cycles;
+}
+
 static void reset_dut(Vgbp_pe_control_subsystem_top* dut) {
   dut->rst_n = 0;
   dut->wb_done_i = 0;
+  dut->start_valid_i = 0;
+  dut->start_node_id_i = 0;
+  dut->start_is_factor_i = 0;
   dut->comp_cmd_ready_i = 1;
   dut->adj_ready_i = 1;
   dut->local_ready_i = 1;
@@ -43,11 +79,11 @@ static int test_cmd_production(Vgbp_pe_control_subsystem_top* dut) {
 
   // Wait for first command (node_scheduler auto-selects node 0)
   int cycles = 0;
-  while (!dut->comp_cmd_valid_o && cycles < 100) {
+  while (!dut->comp_cmd_valid_o && cycles < 500) {
     tick(dut);
     cycles++;
   }
-  if (cycles >= 100) {
+  if (cycles >= 500) {
     fprintf(stderr, "\n    FAIL: comp_cmd_valid never asserted");
     pass = 0;
   }
@@ -147,21 +183,20 @@ static int test_multi_edge_sequence(Vgbp_pe_control_subsystem_top* dut) {
   reset_dut(dut);
   int pass = 1;
 
-  // Wait for command valid
-  int cycles = 0;
-  while (!dut->comp_cmd_valid_o && cycles < 100) {
-    tick(dut);
-    cycles++;
-  }
-  if (cycles >= 100) {
-    fprintf(stderr, "\n    FAIL: comp_cmd_valid never asserted");
+  // Make the scan deterministic and use an explicit variable start.  The
+  // current control path only sends remote edges to the fetch subsystem for
+  // variable updates; factor updates consume local factor-owned message slots.
+  set_no_nodes_ready(dut);
+  for (int i = 0; i < 20 && dut->phase_factor_first_o; ++i) tick(dut);
+  if (!issue_start(dut, 128, 0)) {
+    fprintf(stderr, "\n    FAIL: variable start was not accepted");
     pass = 0;
   }
 
-  // After command, local reader should process local adj (neighbor=2)
-  // and remote adj (neighbor=3) should appear on adj_valid_o.
-  // Wait for adj_valid_o (remote only)
-  cycles = 0;
+  // The variable command has a remote dependency.  The control path must first
+  // emit the remote adjacency, then it can produce the compute command after
+  // the test wrapper returns a remote base for that edge.
+  int cycles = 0;
   while (!dut->adj_valid_o && cycles < 100) {
     tick(dut);
     cycles++;
@@ -171,20 +206,37 @@ static int test_multi_edge_sequence(Vgbp_pe_control_subsystem_top* dut) {
     pass = 0;
   }
 
+  set_node_ready(dut, 128);
+
+  int seen_neighbor_id = dut->adj_neighbor_id_o;
+  int seen_is_local = dut->adj_is_local_o;
+  int seen_edge_idx = dut->adj_edge_idx_o;
+  int seen_last = dut->adj_last_o;
+
+  cycles = 0;
+  while (!dut->comp_cmd_valid_o && cycles < 100) {
+    tick(dut);
+    cycles++;
+  }
+  if (cycles >= 100) {
+    fprintf(stderr, "\n    FAIL: comp_cmd_valid never asserted after remote base");
+    pass = 0;
+  }
+
   // Remote adj: neighbor_id=3, x=2, y=1
-  if (dut->adj_neighbor_id_o != 3) {
-    fprintf(stderr, "\n    FAIL: remote adj_neighbor_id=%d, expected 3", dut->adj_neighbor_id_o);
+  if (seen_neighbor_id != 3) {
+    fprintf(stderr, "\n    FAIL: remote adj_neighbor_id=%d, expected 3", seen_neighbor_id);
     pass = 0;
   }
-  if (dut->adj_is_local_o != 0) {
-    fprintf(stderr, "\n    FAIL: remote adj_is_local=%d, expected 0", dut->adj_is_local_o);
+  if (seen_is_local != 0) {
+    fprintf(stderr, "\n    FAIL: remote adj_is_local=%d, expected 0", seen_is_local);
     pass = 0;
   }
-  if (dut->adj_edge_idx_o != 1) {
-    fprintf(stderr, "\n    FAIL: remote adj_edge_idx=%d, expected 1", dut->adj_edge_idx_o);
+  if (seen_edge_idx != 1) {
+    fprintf(stderr, "\n    FAIL: remote adj_edge_idx=%d, expected 1", seen_edge_idx);
     pass = 0;
   }
-  if (!dut->adj_last_o) {
+  if (!seen_last) {
     fprintf(stderr, "\n    FAIL: remote adj_last=0, expected 1");
     pass = 0;
   }
@@ -208,7 +260,7 @@ static int test_local_state_reader(Vgbp_pe_control_subsystem_top* dut) {
 
   // Make only node 0 ready so the scan is deterministic
   set_no_nodes_ready(dut);
-  dut->node_ready_i[0] = 1;
+  set_node_ready(dut, 0);
 
   int local_cycles = 0;
   int saw_data8 = 0;
@@ -304,7 +356,12 @@ static int test_visited_mask_clear(Vgbp_pe_control_subsystem_top* dut) {
   reset_dut(dut);
   int pass = 1;
 
-  // With all nodes ready, wait for the first command and accept it.
+  // Use one ready node.  Leaving the whole legacy node_ready bitmap high seeds
+  // many pending entries before the first command appears.
+  set_no_nodes_ready(dut);
+  set_node_ready(dut, 0);
+
+  // Wait for the first command and accept it.
   int cycles = 0;
   while (!dut->comp_cmd_valid_o && cycles < 100) {
     tick(dut);
@@ -333,7 +390,14 @@ static int test_visited_mask_clear(Vgbp_pe_control_subsystem_top* dut) {
   // Wait for phase switch.
   cycles = 0;
   while (!dut->phase_switch_pulse_o && cycles < 3000) {
-    tick(dut);
+    if (dut->comp_cmd_valid_o) {
+      tick(dut);
+      dut->wb_done_i = 1;
+      tick(dut);
+      dut->wb_done_i = 0;
+    } else {
+      tick(dut);
+    }
     cycles++;
   }
   if (cycles >= 3000) {
@@ -341,11 +405,11 @@ static int test_visited_mask_clear(Vgbp_pe_control_subsystem_top* dut) {
     pass = 0;
   }
 
-  // Verify the previously visited node (node 0) is no longer marked.
-  // The mask may still hold the in-flight node (node 1) if the phase switch
-  // occurred while the scheduler was stalled waiting for the scanner.
+  // The phase switch pulse is combinational; the registered visited mask
+  // clears on the following rising edge.
+  tick(dut);
   if (((dut->visited_mask_o[0] >> 0) & 1u) != 0) {
-    fprintf(stderr, "\n    FAIL: visited_mask[0] still set after phase switch");
+    fprintf(stderr, "\n    FAIL: visited_mask[0] still set after phase-switch clock edge");
     pass = 0;
   }
 
@@ -363,7 +427,8 @@ static int test_factor_variable_priority(Vgbp_pe_control_subsystem_top* dut) {
   int pass = 1;
 
   // Start: factor phase (phase_factor_first=1)
-  set_all_nodes_ready(dut);
+  set_no_nodes_ready(dut);
+  set_node_ready(dut, 0);
 
   // Wait for first command and verify it is factor
   int cycles = 0;
@@ -393,7 +458,14 @@ static int test_factor_variable_priority(Vgbp_pe_control_subsystem_top* dut) {
   // Wait for phase switch
   cycles = 0;
   while (!dut->phase_switch_pulse_o && cycles < 1500) {
-    tick(dut);
+    if (dut->comp_cmd_valid_o) {
+      tick(dut);
+      dut->wb_done_i = 1;
+      tick(dut);
+      dut->wb_done_i = 0;
+    } else {
+      tick(dut);
+    }
     cycles++;
   }
   if (cycles >= 1500) {
@@ -409,19 +481,83 @@ static int test_factor_variable_priority(Vgbp_pe_control_subsystem_top* dut) {
   }
 
   // Make a node ready and wait for next command; it should be variable
-  set_all_nodes_ready(dut);
+  set_no_nodes_ready(dut);
+  for (int i = 0; i < 20 && dut->phase_factor_first_o; ++i) tick(dut);
+  set_node_ready(dut, 1);
+  dut->comp_cmd_ready_i = 1;
   cycles = 0;
-  while (!dut->comp_cmd_valid_o && cycles < 100) {
+  while (!dut->comp_cmd_valid_o && cycles < 500) {
     tick(dut);
     cycles++;
   }
-  if (cycles >= 100) {
+  if (cycles >= 500) {
     fprintf(stderr, "\n    FAIL: post-switch comp_cmd_valid never asserted");
     pass = 0;
   }
   if (pass && dut->comp_cmd_is_factor_o) {
     fprintf(stderr, "\n    FAIL: post-switch cmd_is_factor=1 in variable phase");
     pass = 0;
+  }
+
+  printf("%s\n", pass ? "PASS" : "FAIL");
+  return pass ? 0 : 1;
+}
+
+
+// ── Test 9: Two explicit starts on the same PE ──
+// This catches reuse bugs where the control pipeline accepts the first
+// externally started node but does not produce a compute command for the next
+// externally started node on the same PE.
+static int test_two_explicit_starts_same_pe(Vgbp_pe_control_subsystem_top* dut) {
+  printf("  Test 9: Two Explicit Starts Same PE...");
+  reset_dut(dut);
+  int pass = 1;
+
+  set_no_nodes_ready(dut);
+  dut->comp_cmd_ready_i = 1;
+  dut->adj_ready_i = 1;
+  dut->local_ready_i = 1;
+
+  if (!issue_start(dut, 64, 1)) {
+    fprintf(stderr, "\n    FAIL: first start was not accepted");
+    pass = 0;
+  }
+  if (pass && !wait_for_cmd(dut, 200)) {
+    fprintf(stderr, "\n    FAIL: first explicit start did not produce comp_cmd_valid");
+    pass = 0;
+  }
+  if (pass) {
+    if (dut->comp_cmd_node_id_o != 64) {
+      fprintf(stderr, "\n    FAIL: first cmd node_id=%d, expected 64", dut->comp_cmd_node_id_o);
+      pass = 0;
+    }
+    if (!dut->comp_cmd_is_factor_o) {
+      fprintf(stderr, "\n    FAIL: first cmd_is_factor=0, expected 1");
+      pass = 0;
+    }
+    tick(dut);              // compute accepts command
+    dut->wb_done_i = 1;     // completion releases visited state
+    tick(dut);
+    dut->wb_done_i = 0;
+  }
+
+  if (pass && !issue_start(dut, 80, 1)) {
+    fprintf(stderr, "\n    FAIL: second start was not accepted");
+    pass = 0;
+  }
+  if (pass && !wait_for_cmd(dut, 200)) {
+    fprintf(stderr, "\n    FAIL: second explicit start did not produce comp_cmd_valid");
+    pass = 0;
+  }
+  if (pass) {
+    if (dut->comp_cmd_node_id_o != 80) {
+      fprintf(stderr, "\n    FAIL: second cmd node_id=%d, expected 80", dut->comp_cmd_node_id_o);
+      pass = 0;
+    }
+    if (!dut->comp_cmd_is_factor_o) {
+      fprintf(stderr, "\n    FAIL: second cmd_is_factor=0, expected 1");
+      pass = 0;
+    }
   }
 
   printf("%s\n", pass ? "PASS" : "FAIL");
@@ -442,11 +578,12 @@ int run_test(int argc, char** argv) {
   failures += test_empty_queue_idle(dut);
   failures += test_visited_mask_clear(dut);
   failures += test_factor_variable_priority(dut);
+  failures += test_two_explicit_starts_same_pe(dut);
 
   if (failures == 0) {
-    printf("\nAll 8 tests PASSED\n");
+    printf("\nAll 9 tests PASSED\n");
   } else {
-    printf("\n%d of 8 tests FAILED\n", failures);
+    printf("\n%d of 9 tests FAILED\n", failures);
   }
 
   delete dut;
