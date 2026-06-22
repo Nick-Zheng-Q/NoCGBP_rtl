@@ -60,6 +60,13 @@ module gbp_pe
     , input  logic sys_range_start_is_factor_i
     , output logic sys_range_seed_busy_o
     , output logic sys_range_seed_done_o
+    , input  logic sys_bitmap_wr_valid_i
+    , output logic sys_bitmap_wr_ready_o
+    , input  logic sys_bitmap_wr_is_factor_i
+    , input  logic sys_bitmap_wr_next_i
+    , input  logic [7:0] sys_bitmap_wr_chunk_idx_i
+    , input  logic [63:0] sys_bitmap_wr_data_i
+    , input  logic [63:0] sys_bitmap_wr_mask_i
     , output logic sys_done_valid_o
     , output logic [NODE_ID_W-1:0] sys_done_node_id_o
     , output logic sys_done_is_factor_o
@@ -346,6 +353,13 @@ module gbp_pe
     ,.range_start_is_factor_i(sys_range_start_is_factor_i)
     ,.range_seed_busy_o(sys_range_seed_busy_o)
     ,.range_seed_done_o(sys_range_seed_done_o)
+    ,.bitmap_wr_valid_i(sys_bitmap_wr_valid_i)
+    ,.bitmap_wr_ready_o(sys_bitmap_wr_ready_o)
+    ,.bitmap_wr_is_factor_i(sys_bitmap_wr_is_factor_i)
+    ,.bitmap_wr_next_i(sys_bitmap_wr_next_i)
+    ,.bitmap_wr_chunk_idx_i(sys_bitmap_wr_chunk_idx_i)
+    ,.bitmap_wr_data_i(sys_bitmap_wr_data_i)
+    ,.bitmap_wr_mask_i(sys_bitmap_wr_mask_i)
     ,.affected_valid_i(ri_affected_valid | local_affected_valid)
     ,.affected_local_id_i(local_affected_valid ? local_affected_node_id : ri_affected_local_id)
     ,.wb_done_i(ctrl_wb_done)

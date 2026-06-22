@@ -19,6 +19,7 @@ module node_scheduler #(
     input  logic rst_n_i,
 
     input  logic phase_factor_first_i,
+    input  logic phase_switch_i,
 
     // Legacy inputs kept for existing wrappers.  node_ready_i can still seed
     // autonomous work in non-explicit tests; visited_mask_i is ignored because
@@ -34,11 +35,23 @@ module node_scheduler #(
     input  logic                 affected_is_factor_i,
     input  logic                 affected_force_legacy_i,
 
+    // Bitmap chunk write.  Bitmap indices are compact local slots:
+    //   var bit i -> local node id VAR_NODE_BASE + i
+    //   fac bit i -> local node id FAC_NODE_BASE + i
+    input  logic                 bitmap_wr_valid_i,
+    output logic                 bitmap_wr_ready_o,
+    input  logic                 bitmap_wr_is_factor_i,
+    input  logic                 bitmap_wr_next_i,
+    input  logic [7:0]           bitmap_wr_chunk_idx_i,
+    input  logic [63:0]          bitmap_wr_data_i,
+    input  logic [63:0]          bitmap_wr_mask_i,
+
     input  logic sched_ready_i,
     output logic sched_valid_o,
     output logic [NODE_ID_W-1:0] sched_node_id_o,
     output logic sched_is_factor_o,
     output logic no_schedulable_nodes_o,
+    output logic has_any_pending_o,
 
     output logic pending_q_overflow_o
 );
@@ -46,8 +59,8 @@ module node_scheduler #(
   localparam int VAR_IDX_W = (LOCAL_VAR_CAP <= 1) ? 1 : $clog2(LOCAL_VAR_CAP);
   localparam int FAC_IDX_W = (LOCAL_FAC_CAP <= 1) ? 1 : $clog2(LOCAL_FAC_CAP);
 
-  logic [LOCAL_VAR_CAP-1:0] var_valid_r, var_pending_r, var_visited_r;
-  logic [LOCAL_FAC_CAP-1:0] fac_valid_r, fac_pending_r, fac_visited_r;
+  logic [LOCAL_VAR_CAP-1:0] var_valid_r, var_current_pending_r, var_next_pending_r;
+  logic [LOCAL_FAC_CAP-1:0] fac_valid_r, fac_current_pending_r, fac_next_pending_r;
   logic [NUM_NODES-1:0] legacy_pending_r;
   logic [NUM_NODES-1:0] legacy_is_factor_r;
   logic [VAR_IDX_W-1:0] var_rr_r;
@@ -59,8 +72,11 @@ module node_scheduler #(
   wire [VAR_IDX_W-1:0] affected_var_idx_w = VAR_IDX_W'(affected_local_id_i - NODE_ID_W'(VAR_NODE_BASE));
   wire [FAC_IDX_W-1:0] affected_fac_idx_w = FAC_IDX_W'(affected_local_id_i - NODE_ID_W'(FAC_NODE_BASE));
   wire accept_w = sched_valid_o && sched_ready_i;
+  logic phase_switch_r;
+  wire phase_switch_edge_w = phase_switch_i && !phase_switch_r;
 
   assign affected_ready_o = 1'b1;
+  assign bitmap_wr_ready_o = 1'b1;
 
   logic [VAR_IDX_W-1:0] rr_var_selected;
   logic                 rr_var_found;
@@ -75,7 +91,7 @@ module node_scheduler #(
     for (int i = 0; i < LOCAL_VAR_CAP; i++) begin
       logic [VAR_IDX_W-1:0] idx;
       idx = var_rr_r + VAR_IDX_W'(i);
-      if (!rr_var_found && var_valid_r[idx] && var_pending_r[idx] && !var_visited_r[idx]
+      if (!rr_var_found && var_valid_r[idx] && var_current_pending_r[idx]
           && !(accept_w && !sched_is_factor_o
                && (sched_node_id_o == (NODE_ID_W'(VAR_NODE_BASE) + NODE_ID_W'(idx))))) begin
         rr_var_found = 1'b1;
@@ -90,7 +106,7 @@ module node_scheduler #(
     for (int i = 0; i < LOCAL_FAC_CAP; i++) begin
       logic [FAC_IDX_W-1:0] idx;
       idx = fac_rr_r + FAC_IDX_W'(i);
-      if (!rr_fac_found && fac_valid_r[idx] && fac_pending_r[idx] && !fac_visited_r[idx]
+      if (!rr_fac_found && fac_valid_r[idx] && fac_current_pending_r[idx]
           && !(accept_w && sched_is_factor_o
                && (sched_node_id_o == (NODE_ID_W'(FAC_NODE_BASE) + NODE_ID_W'(idx))))) begin
         rr_fac_found = 1'b1;
@@ -133,19 +149,62 @@ module node_scheduler #(
   always_ff @(posedge clk_i) begin
     if (!rst_n_i) begin
       var_valid_r <= '0;
-      var_pending_r <= '0;
-      var_visited_r <= '0;
+      var_current_pending_r <= '0;
+      var_next_pending_r <= '0;
       fac_valid_r <= '0;
-      fac_pending_r <= '0;
-      fac_visited_r <= '0;
+      fac_current_pending_r <= '0;
+      fac_next_pending_r <= '0;
       legacy_pending_r <= '0;
       legacy_is_factor_r <= '0;
       var_rr_r <= '0;
       fac_rr_r <= '0;
+      phase_switch_r <= 1'b0;
       sched_valid_o <= 1'b0;
       sched_node_id_o <= '0;
       sched_is_factor_o <= 1'b0;
     end else begin
+      phase_switch_r <= phase_switch_i;
+
+      if (phase_switch_edge_w) begin
+        if (phase_factor_first_i) begin
+          // Leaving factor phase; make variable notifications visible.
+          var_current_pending_r <= var_current_pending_r | var_next_pending_r;
+          var_next_pending_r <= '0;
+        end else begin
+          // Leaving variable phase; make factor notifications visible.
+          fac_current_pending_r <= fac_current_pending_r | fac_next_pending_r;
+          fac_next_pending_r <= '0;
+        end
+      end
+
+      if (bitmap_wr_valid_i) begin
+        for (int b = 0; b < 64; b++) begin
+          int unsigned bit_idx;
+          bit_idx = ({24'd0, bitmap_wr_chunk_idx_i} << 6) + b;
+          if (bitmap_wr_mask_i[b]) begin
+            if (bitmap_wr_is_factor_i) begin
+              if (bit_idx < LOCAL_FAC_CAP) begin
+                fac_valid_r[bit_idx] <= 1'b1;
+                if (bitmap_wr_next_i) begin
+                  fac_next_pending_r[bit_idx] <= bitmap_wr_data_i[b];
+                end else begin
+                  fac_current_pending_r[bit_idx] <= bitmap_wr_data_i[b];
+                end
+              end
+            end else begin
+              if (bit_idx < LOCAL_VAR_CAP) begin
+                var_valid_r[bit_idx] <= 1'b1;
+                if (bitmap_wr_next_i) begin
+                  var_next_pending_r[bit_idx] <= bitmap_wr_data_i[b];
+                end else begin
+                  var_current_pending_r[bit_idx] <= bitmap_wr_data_i[b];
+                end
+              end
+            end
+          end
+        end
+      end
+
       // Legacy seed path for unit tests that drive node_ready_i directly.
       // Autonomous system mode uses affected_valid_i notifications instead.
       for (int i = 0; i < NUM_NODES; i++) begin
@@ -168,10 +227,10 @@ module node_scheduler #(
           legacy_is_factor_r[affected_local_id_i] <= 1'b1;
         end else if (affected_is_var_range_w) begin
           var_valid_r[affected_var_idx_w] <= 1'b1;
-          var_pending_r[affected_var_idx_w] <= 1'b1;
+          var_next_pending_r[affected_var_idx_w] <= 1'b1;
         end else if (affected_is_fac_range_w) begin
           fac_valid_r[affected_fac_idx_w] <= 1'b1;
-          fac_pending_r[affected_fac_idx_w] <= 1'b1;
+          fac_next_pending_r[affected_fac_idx_w] <= 1'b1;
         end else begin
           legacy_pending_r[affected_local_id_i] <= 1'b1;
           legacy_is_factor_r[affected_local_id_i] <= affected_is_factor_i;
@@ -182,20 +241,9 @@ module node_scheduler #(
         if (legacy_pending_r[sched_node_id_o]) begin
           legacy_pending_r[sched_node_id_o] <= 1'b0;
         end else if (sched_node_id_o >= NODE_ID_W'(FAC_NODE_BASE)) begin
-          fac_pending_r[FAC_IDX_W'(sched_node_id_o - NODE_ID_W'(FAC_NODE_BASE))] <= 1'b0;
-          fac_visited_r[FAC_IDX_W'(sched_node_id_o - NODE_ID_W'(FAC_NODE_BASE))] <= 1'b1;
+          fac_current_pending_r[FAC_IDX_W'(sched_node_id_o - NODE_ID_W'(FAC_NODE_BASE))] <= 1'b0;
         end else if (sched_node_id_o >= NODE_ID_W'(VAR_NODE_BASE)) begin
-          var_pending_r[VAR_IDX_W'(sched_node_id_o - NODE_ID_W'(VAR_NODE_BASE))] <= 1'b0;
-          var_visited_r[VAR_IDX_W'(sched_node_id_o - NODE_ID_W'(VAR_NODE_BASE))] <= 1'b1;
-        end
-      end
-
-      // Phase boundary is detected from no eligible work and no held output.
-      if (no_schedulable_nodes_o) begin
-        if (phase_factor_first_i) begin
-          fac_visited_r <= '0;
-        end else begin
-          var_visited_r <= '0;
+          var_current_pending_r[VAR_IDX_W'(sched_node_id_o - NODE_ID_W'(VAR_NODE_BASE))] <= 1'b0;
         end
       end
 
@@ -215,6 +263,9 @@ module node_scheduler #(
   end
 
   assign no_schedulable_nodes_o = !sched_valid_o && !selected_found_w;
+  assign has_any_pending_o = (|legacy_pending_r)
+                           || (|(var_valid_r & (var_current_pending_r | var_next_pending_r)))
+                           || (|(fac_valid_r & (fac_current_pending_r | fac_next_pending_r)));
 
   wire unused = ^visited_mask_i ^ affected_is_factor_i ^ affected_force_legacy_i;
 

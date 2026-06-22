@@ -26,6 +26,22 @@ module mesh_2x2_gbp_system_top (
   , input  logic [3:0] sys_range_start_is_factor_i
   , output logic [3:0] sys_range_seed_busy_o
   , output logic [3:0] sys_range_seed_done_o
+  , input  logic [3:0] sys_bitmap_wr_valid_i
+  , output logic [3:0] sys_bitmap_wr_ready_o
+  , input  logic [3:0] sys_bitmap_wr_is_factor_i
+  , input  logic [3:0] sys_bitmap_wr_next_i
+  , input  logic [7:0] sys_bitmap_wr_chunk_idx_pe0_i
+  , input  logic [7:0] sys_bitmap_wr_chunk_idx_pe1_i
+  , input  logic [7:0] sys_bitmap_wr_chunk_idx_pe2_i
+  , input  logic [7:0] sys_bitmap_wr_chunk_idx_pe3_i
+  , input  logic [63:0] sys_bitmap_wr_data_pe0_i
+  , input  logic [63:0] sys_bitmap_wr_data_pe1_i
+  , input  logic [63:0] sys_bitmap_wr_data_pe2_i
+  , input  logic [63:0] sys_bitmap_wr_data_pe3_i
+  , input  logic [63:0] sys_bitmap_wr_mask_pe0_i
+  , input  logic [63:0] sys_bitmap_wr_mask_pe1_i
+  , input  logic [63:0] sys_bitmap_wr_mask_pe2_i
+  , input  logic [63:0] sys_bitmap_wr_mask_pe3_i
   , output logic [3:0] sys_done_valid_o
   , output logic [gbp_pkg::NODE_ID_W-1:0] sys_done_node_id_pe0_o
   , output logic [gbp_pkg::NODE_ID_W-1:0] sys_done_node_id_pe1_o
@@ -192,6 +208,9 @@ module mesh_2x2_gbp_system_top (
   logic [3:0][gbp_pkg::NODE_ID_W-1:0] sys_start_node_id_i;
   logic [3:0][gbp_pkg::NODE_ID_W-1:0] sys_range_start_base_node_id_i;
   logic [3:0][15:0] sys_range_start_count_i;
+  logic [3:0][7:0] sys_bitmap_wr_chunk_idx_i;
+  logic [3:0][63:0] sys_bitmap_wr_data_i;
+  logic [3:0][63:0] sys_bitmap_wr_mask_i;
   logic [3:0][gbp_pkg::NODE_ID_W-1:0] sys_done_node_id_o;
 
   logic [3:0] dma_spm_rd_valid;
@@ -234,6 +253,18 @@ module mesh_2x2_gbp_system_top (
   assign sys_range_start_count_i[1] = sys_range_start_count_pe1_i;
   assign sys_range_start_count_i[2] = sys_range_start_count_pe2_i;
   assign sys_range_start_count_i[3] = sys_range_start_count_pe3_i;
+  assign sys_bitmap_wr_chunk_idx_i[0] = sys_bitmap_wr_chunk_idx_pe0_i;
+  assign sys_bitmap_wr_chunk_idx_i[1] = sys_bitmap_wr_chunk_idx_pe1_i;
+  assign sys_bitmap_wr_chunk_idx_i[2] = sys_bitmap_wr_chunk_idx_pe2_i;
+  assign sys_bitmap_wr_chunk_idx_i[3] = sys_bitmap_wr_chunk_idx_pe3_i;
+  assign sys_bitmap_wr_data_i[0] = sys_bitmap_wr_data_pe0_i;
+  assign sys_bitmap_wr_data_i[1] = sys_bitmap_wr_data_pe1_i;
+  assign sys_bitmap_wr_data_i[2] = sys_bitmap_wr_data_pe2_i;
+  assign sys_bitmap_wr_data_i[3] = sys_bitmap_wr_data_pe3_i;
+  assign sys_bitmap_wr_mask_i[0] = sys_bitmap_wr_mask_pe0_i;
+  assign sys_bitmap_wr_mask_i[1] = sys_bitmap_wr_mask_pe1_i;
+  assign sys_bitmap_wr_mask_i[2] = sys_bitmap_wr_mask_pe2_i;
+  assign sys_bitmap_wr_mask_i[3] = sys_bitmap_wr_mask_pe3_i;
 
   assign sys_done_node_id_pe0_o = sys_done_node_id_o[0];
   assign sys_done_node_id_pe1_o = sys_done_node_id_o[1];
@@ -284,6 +315,13 @@ module mesh_2x2_gbp_system_top (
         ,.sys_range_start_is_factor_i(sys_range_start_is_factor_i[pe_idx])
         ,.sys_range_seed_busy_o(sys_range_seed_busy_o[pe_idx])
         ,.sys_range_seed_done_o(sys_range_seed_done_o[pe_idx])
+        ,.sys_bitmap_wr_valid_i(sys_bitmap_wr_valid_i[pe_idx])
+        ,.sys_bitmap_wr_ready_o(sys_bitmap_wr_ready_o[pe_idx])
+        ,.sys_bitmap_wr_is_factor_i(sys_bitmap_wr_is_factor_i[pe_idx])
+        ,.sys_bitmap_wr_next_i(sys_bitmap_wr_next_i[pe_idx])
+        ,.sys_bitmap_wr_chunk_idx_i(sys_bitmap_wr_chunk_idx_i[pe_idx])
+        ,.sys_bitmap_wr_data_i(sys_bitmap_wr_data_i[pe_idx])
+        ,.sys_bitmap_wr_mask_i(sys_bitmap_wr_mask_i[pe_idx])
         ,.sys_done_valid_o(sys_done_valid_o[pe_idx])
         ,.sys_done_node_id_o(sys_done_node_id_o[pe_idx])
         ,.sys_done_is_factor_o(sys_done_is_factor_o[pe_idx])

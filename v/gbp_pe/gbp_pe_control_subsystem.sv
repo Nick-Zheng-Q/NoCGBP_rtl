@@ -44,6 +44,14 @@ module gbp_pe_control_subsystem
     output logic                 range_seed_busy_o,
     output logic                 range_seed_done_o,
 
+    input  logic                 bitmap_wr_valid_i,
+    output logic                 bitmap_wr_ready_o,
+    input  logic                 bitmap_wr_is_factor_i,
+    input  logic                 bitmap_wr_next_i,
+    input  logic [7:0]           bitmap_wr_chunk_idx_i,
+    input  logic [63:0]          bitmap_wr_data_i,
+    input  logic [63:0]          bitmap_wr_mask_i,
+
     input  logic                 affected_valid_i,
     input  logic [NODE_ID_W-1:0] affected_local_id_i,
 
@@ -128,6 +136,7 @@ module gbp_pe_control_subsystem
   logic [NODE_ID_W-1:0] sched_node_id;
   logic                 sched_is_factor;
   logic                 no_schedulable_nodes;
+  logic                 scheduler_has_any_pending;
   logic                 phase_factor_first;
   logic                 phase_switch_pulse;
   logic [NUM_NODES-1:0] visited_mask;
@@ -214,6 +223,7 @@ module gbp_pe_control_subsystem
     .clk_i(clk)
     ,.rst_n_i(rst_n)
     ,.phase_factor_first_i(phase_factor_first)
+    ,.phase_switch_i(phase_switch_pulse)
     ,.node_ready_i(sched_node_ready)
     ,.visited_mask_i(visited_mask)
     ,.affected_valid_i(sched_affected_valid)
@@ -221,11 +231,19 @@ module gbp_pe_control_subsystem
     ,.affected_local_id_i(sched_affected_id)
     ,.affected_is_factor_i(sched_affected_is_factor)
     ,.affected_force_legacy_i(sched_affected_force_legacy)
+    ,.bitmap_wr_valid_i(bitmap_wr_valid_i)
+    ,.bitmap_wr_ready_o(bitmap_wr_ready_o)
+    ,.bitmap_wr_is_factor_i(bitmap_wr_is_factor_i)
+    ,.bitmap_wr_next_i(bitmap_wr_next_i)
+    ,.bitmap_wr_chunk_idx_i(bitmap_wr_chunk_idx_i)
+    ,.bitmap_wr_data_i(bitmap_wr_data_i)
+    ,.bitmap_wr_mask_i(bitmap_wr_mask_i)
     ,.sched_ready_i(sched_ready)
     ,.sched_valid_o(sched_valid)
     ,.sched_node_id_o(sched_node_id)
     ,.sched_is_factor_o(sched_is_factor)
     ,.no_schedulable_nodes_o(no_schedulable_nodes)
+    ,.has_any_pending_o(scheduler_has_any_pending)
     ,.pending_q_overflow_o()  // debug only
   );
 
@@ -315,7 +333,7 @@ module gbp_pe_control_subsystem
       end
     end
   end
-  assign phase_no_schedulable = no_schedulable_nodes && !phase_active_context;
+  assign phase_no_schedulable = no_schedulable_nodes && !phase_active_context && scheduler_has_any_pending;
 
   metadata_scanner u_metadata_scanner (
     .clk_i(clk)

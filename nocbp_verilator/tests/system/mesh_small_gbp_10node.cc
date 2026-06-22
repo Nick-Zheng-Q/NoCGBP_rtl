@@ -31,6 +31,10 @@ static constexpr int kNumBanks      = 8;
 static constexpr int kWordsPerBeat  = 8;
 static constexpr int kRowsPerBank   = 4096;
 static constexpr int kBankWords     = kRowsPerBank * kWordsPerBeat;
+static constexpr uint32_t kVarNodeBase = 128;
+static constexpr uint32_t kFacNodeBase = 512;
+static constexpr uint32_t kLocalVarCap = kFacNodeBase - kVarNodeBase;
+static constexpr uint32_t kLocalFacCap = 1024 - kFacNodeBase;
 
 static array<array<vector<uint32_t>, kNumBanks>, kNumPEs> g_dpi_bank_mem;
 static array<array<vector<uint32_t>, kNumBanks>, kNumPEs> g_loader_bank_mem;
@@ -154,6 +158,7 @@ static bool use_dma_load_path() { return std::getenv("NOCBP_USE_DMA_LOAD") != nu
 static bool use_dma_dump_path() { return std::getenv("NOCBP_USE_DMA_DUMP") != nullptr; }
 static bool use_gs_dma_path() { return std::getenv("NOCBP_USE_GS_DMA") != nullptr; }
 static bool use_pe_range_path() { return std::getenv("NOCBP_USE_PE_RANGE") != nullptr; }
+static bool use_pe_bitmap_path() { return std::getenv("NOCBP_USE_PE_BITMAP") != nullptr; }
 
 static bool resolve_pe_and_bank_from_scope(int& pe, int& bank) {
   svScope scope = svGetScope();
@@ -443,6 +448,21 @@ static void sample_system_perf(Vmesh_2x2_gbp_system_top* dut) {
           const uint64_t prep_latency = g_cycle - st.cycle + 1;
           if (st.is_factor) g_perf.factor_prepare_latency.add(prep_latency);
           else g_perf.variable_prepare_latency.add(prep_latency);
+        } else if (pe_model != nullptr) {
+          // Bitmap-started work is selected internally by RTL, so there is no
+          // host start transaction to record.  Use the compute command fire as
+          // the C++ event-level start point for latency and per-state sampling.
+          const uint32_t node_id = pe_model->__PVT__ctrl_cmd_node_id;
+          const bool is_factor = pe_model->__PVT__ctrl_cmd_is_factor != 0;
+          g_event_trace.record_cmd_accept(pe, node_id, is_factor);
+          g_perf.cmd_start_fire[pe]++;
+          CommandStartPerf st{};
+          st.node_id = node_id;
+          st.is_factor = is_factor;
+          st.cycle = g_cycle;
+          st.compute_started = true;
+          st.compute_start_cycle = g_cycle;
+          g_perf.pending[pe].push_back(st);
         }
       } else {
         g_perf.comp_cmd_stall[pe]++;
@@ -743,6 +763,21 @@ static void clear_dut_inputs(Vmesh_2x2_gbp_system_top* dut) {
   dut->sys_range_start_count_pe2_i = 0;
   dut->sys_range_start_count_pe3_i = 0;
   dut->sys_range_start_is_factor_i = 0;
+  dut->sys_bitmap_wr_valid_i = 0;
+  dut->sys_bitmap_wr_is_factor_i = 0;
+  dut->sys_bitmap_wr_next_i = 0;
+  dut->sys_bitmap_wr_chunk_idx_pe0_i = 0;
+  dut->sys_bitmap_wr_chunk_idx_pe1_i = 0;
+  dut->sys_bitmap_wr_chunk_idx_pe2_i = 0;
+  dut->sys_bitmap_wr_chunk_idx_pe3_i = 0;
+  dut->sys_bitmap_wr_data_pe0_i = 0;
+  dut->sys_bitmap_wr_data_pe1_i = 0;
+  dut->sys_bitmap_wr_data_pe2_i = 0;
+  dut->sys_bitmap_wr_data_pe3_i = 0;
+  dut->sys_bitmap_wr_mask_pe0_i = 0;
+  dut->sys_bitmap_wr_mask_pe1_i = 0;
+  dut->sys_bitmap_wr_mask_pe2_i = 0;
+  dut->sys_bitmap_wr_mask_pe3_i = 0;
   dut->gs_dma_enable_i = use_gs_dma_path() ? 1 : 0;
   dut->gs_dma_clear_i = 0;
   dut->gs_desc_valid_i = 0;
@@ -1128,6 +1163,93 @@ static int issue_range_wave(Vmesh_2x2_gbp_system_top* dut,
   for (int pe = 0; pe < kNumPEs; ++pe) {
     set_range_node_base(dut, pe, 0);
     set_range_count(dut, pe, 0);
+  }
+  return 0;
+}
+
+static void set_bitmap_chunk(Vmesh_2x2_gbp_system_top* dut, int pe, uint8_t chunk,
+                             uint64_t data, uint64_t mask) {
+  switch (pe) {
+    case 0:
+      dut->sys_bitmap_wr_chunk_idx_pe0_i = chunk;
+      dut->sys_bitmap_wr_data_pe0_i = data;
+      dut->sys_bitmap_wr_mask_pe0_i = mask;
+      break;
+    case 1:
+      dut->sys_bitmap_wr_chunk_idx_pe1_i = chunk;
+      dut->sys_bitmap_wr_data_pe1_i = data;
+      dut->sys_bitmap_wr_mask_pe1_i = mask;
+      break;
+    case 2:
+      dut->sys_bitmap_wr_chunk_idx_pe2_i = chunk;
+      dut->sys_bitmap_wr_data_pe2_i = data;
+      dut->sys_bitmap_wr_mask_pe2_i = mask;
+      break;
+    case 3:
+      dut->sys_bitmap_wr_chunk_idx_pe3_i = chunk;
+      dut->sys_bitmap_wr_data_pe3_i = data;
+      dut->sys_bitmap_wr_mask_pe3_i = mask;
+      break;
+    default:
+      break;
+  }
+}
+
+static bool build_bitmap_chunks(const vector<pair<int, uint32_t>>& nodes,
+                                bool factors,
+                                array<map<uint8_t, uint64_t>, kNumPEs>& chunks,
+                                array<vector<uint32_t>, kNumPEs>& expected_nodes) {
+  chunks = {};
+  expected_nodes = {};
+  const uint32_t base = factors ? kFacNodeBase : kVarNodeBase;
+  const uint32_t cap = factors ? kLocalFacCap : kLocalVarCap;
+  for (const auto& n : nodes) {
+    const int pe = n.first;
+    const uint32_t node_id = n.second;
+    if (pe < 0 || pe >= kNumPEs) return false;
+    if (node_id < base || node_id >= base + cap) return false;
+    const uint32_t slot = node_id - base;
+    const uint8_t chunk = uint8_t(slot >> 6);
+    const uint32_t bit = slot & 63u;
+    chunks[pe][chunk] |= (uint64_t(1) << bit);
+    expected_nodes[pe].push_back(node_id);
+  }
+  return true;
+}
+
+static int issue_bitmap_chunks(Vmesh_2x2_gbp_system_top* dut,
+                               const array<map<uint8_t, uint64_t>, kNumPEs>& chunks,
+                               const char* label,
+                               bool factors) {
+  struct Item {
+    int pe;
+    uint8_t chunk;
+    uint64_t data;
+  };
+  vector<Item> items;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    for (const auto& kv : chunks[pe]) {
+      if (kv.second != 0) items.push_back(Item{pe, kv.first, kv.second});
+    }
+  }
+  for (const auto& item : items) {
+    const uint32_t valid_mask = 1u << item.pe;
+    int ready_timeout = 1000;
+    while (((dut->sys_bitmap_wr_ready_o & valid_mask) != valid_mask) && ready_timeout-- > 0) tick(dut);
+    if ((dut->sys_bitmap_wr_ready_o & valid_mask) != valid_mask) {
+      printf("FAIL: %s bitmap ready timeout pe=%d ready=0x%X\n",
+             label, item.pe, dut->sys_bitmap_wr_ready_o & 0xF);
+      return 1;
+    }
+    dut->sys_bitmap_wr_is_factor_i = factors ? valid_mask : 0u;
+    dut->sys_bitmap_wr_next_i = 0u;
+    dut->sys_bitmap_wr_valid_i = valid_mask;
+    set_bitmap_chunk(dut, item.pe, item.chunk, item.data, item.data);
+    tick(dut);
+    dut->sys_bitmap_wr_valid_i = 0;
+    dut->sys_bitmap_wr_is_factor_i = 0;
+    dut->sys_bitmap_wr_next_i = 0;
+    set_bitmap_chunk(dut, item.pe, 0, 0, 0);
   }
   return 0;
 }
@@ -1707,6 +1829,42 @@ static int issue_node_list_by_pe(Vmesh_2x2_gbp_system_top* dut,
   array<size_t, kNumPEs> done_log_start{};
   for (int pe = 0; pe < kNumPEs; ++pe) done_log_start[pe] = g_done_log[pe].size();
   array<vector<uint32_t>, kNumPEs> expected_nodes{};
+
+  if (use_pe_bitmap_path()) {
+    array<map<uint8_t, uint64_t>, kNumPEs> chunks{};
+    if (build_bitmap_chunks(nodes, factors, chunks, expected_nodes)) {
+      if (verbose) {
+        printf("  %s bitmap starts:", label);
+        for (int pe = 0; pe < kNumPEs; ++pe) {
+          for (const auto& kv : chunks[pe]) {
+            printf(" PE%d chunk=%u bits=0x%016llx", pe, unsigned(kv.first),
+                   static_cast<unsigned long long>(kv.second));
+          }
+        }
+        printf("\n");
+      }
+      if (issue_bitmap_chunks(dut, chunks, label, factors) != 0) return 1;
+      int total_nodes = 0;
+      int nonempty_chunks = 0;
+      for (int pe = 0; pe < kNumPEs; ++pe) {
+        total_nodes += int(expected_nodes[pe].size());
+        nonempty_chunks += int(chunks[pe].size());
+      }
+      if (wait_expected_done_set(dut, expected_nodes, factors, label,
+                                 std::max(20000, total_nodes * 2000), &done_log_start) != 0) {
+        return 1;
+      }
+      if (perf != nullptr) {
+        perf->cycles = g_cycle - start_cycle;
+        perf->waves = nonempty_chunks;
+        perf->nodes = int(nodes.size());
+      }
+      return 0;
+    }
+    if (verbose) {
+      printf("  %s bitmap path requested but node ids are outside compact local ranges; using other starts\n", label);
+    }
+  }
 
   if (use_pe_range_path()) {
     array<PeNodeRange, kNumPEs> ranges{};
