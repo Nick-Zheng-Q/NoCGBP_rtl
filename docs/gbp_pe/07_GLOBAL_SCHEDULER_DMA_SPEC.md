@@ -522,3 +522,21 @@ Observed line1000 dim=1 one-iteration result with range start:
 - compute busy utilization: about 99.7% average across 4 PEs
 
 The cycle count is almost unchanged from the old per-node C++ start loop because line1000 is already compute-bound in this test. The functional change is that host/global control no longer needs to issue 250 start waves per phase when local node IDs are contiguous per PE.
+
+## 9. Next node-start direction: bitmap instead of contiguous range
+
+The contiguous range start path is useful for the current line1000 layout, but it is not a general representation for real graph partitions.  Real subgraphs can assign arbitrary local variable/factor node IDs to one PE, so the next start interface should move to bitmap-style work seeding.
+
+A practical direction is:
+
+- Keep compact local indexing in RTL:
+  - `var_start_bitmap[i]` corresponds to local variable slot `VAR_NODE_BASE + i`.
+  - `fac_start_bitmap[i]` corresponds to local factor slot `FAC_NODE_BASE + i`.
+- Host/global control writes one or more bitmap chunks per PE.
+- PE ORs the bitmap chunks into the existing scheduler pending bits.
+- The existing round-robin scheduler selects one ready node at a time from those bits.
+- Phase control should still drain current-phase in-flight work before switching phase.
+
+This avoids wasting bits for unused global node-ID holes and avoids requiring the host to know another PE's local physical IDs.  For NoC messages, the existing adjacency/mapping data still determines where remote notifications and fetch responses land.
+
+The current range path remains a simple V0 start path and a regression target, but it should not be treated as the final real-graph start interface.

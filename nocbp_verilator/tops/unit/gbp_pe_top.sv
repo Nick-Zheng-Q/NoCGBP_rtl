@@ -9,6 +9,13 @@ module gbp_pe_top (
   , output logic [link_sif_width_lp-1:0] link_sif_o
 
   // Whitebox command ports
+  , input  logic sys_start_valid_i
+  , output logic sys_start_ready_o
+  , input  logic [9:0] sys_start_node_id_i
+  , input  logic sys_start_is_factor_i
+  , output logic sys_done_valid_o
+  , output logic [9:0] sys_done_node_id_o
+  , output logic sys_done_is_factor_o
   , input  logic wb_cmd_valid_i
   , input  logic [9:0] wb_cmd_node_id_i
   , input  logic wb_cmd_is_factor_i
@@ -108,10 +115,10 @@ module gbp_pe_top (
     ,.pod_x_i(pod_x_cord_width_p'(0))
     ,.pod_y_i(pod_y_cord_width_p'(0))
 
-    ,.sys_start_valid_i(1'b0)
-    ,.sys_start_ready_o()
-    ,.sys_start_node_id_i('0)
-    ,.sys_start_is_factor_i(1'b0)
+    ,.sys_start_valid_i(sys_start_valid_i)
+    ,.sys_start_ready_o(sys_start_ready_o)
+    ,.sys_start_node_id_i(sys_start_node_id_i)
+    ,.sys_start_is_factor_i(sys_start_is_factor_i)
     ,.sys_range_start_valid_i(1'b0)
     ,.sys_range_start_ready_o()
     ,.sys_range_start_base_node_id_i('0)
@@ -119,9 +126,9 @@ module gbp_pe_top (
     ,.sys_range_start_is_factor_i(1'b0)
     ,.sys_range_seed_busy_o()
     ,.sys_range_seed_done_o()
-    ,.sys_done_valid_o()
-    ,.sys_done_node_id_o()
-    ,.sys_done_is_factor_o()
+    ,.sys_done_valid_o(sys_done_valid_o)
+    ,.sys_done_node_id_o(sys_done_node_id_o)
+    ,.sys_done_is_factor_o(sys_done_is_factor_o)
     ,.dma_spm_rd_valid_i(1'b0)
     ,.dma_spm_rd_ready_o()
     ,.dma_spm_rd_addr_i('0)

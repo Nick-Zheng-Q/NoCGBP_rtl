@@ -2,7 +2,7 @@
 // Rewritten for the new descriptor-driven compute core (compute_unit_wrapper).
 //
 // The new core supports dimensions {1,3,6}.  This test focuses on the
-// degree-0 belief path (prior -> solve -> writeback), which is the V0
+// degree-1 belief path (prior + one incoming message -> solve -> writeback), which is the V0
 // supported end-to-end datapath.  The remote-notification path is still
 // exercised with the whitebox force-done override.
 
@@ -114,6 +114,36 @@ static float spm_read_float(Vgbp_pe_top *dut, uint32_t addr) {
   return u2f(spm_read_word(dut, addr));
 }
 
+static void spm_write_beat(Vgbp_pe_top *dut, uint32_t word_addr, uint64_t data) {
+  spm_write_word(dut, word_addr, uint32_t(data));
+  spm_write_word(dut, word_addr + 1, uint32_t(data >> 32));
+}
+
+static void spm_write_node_header(Vgbp_pe_top *dut, uint32_t node_id, uint32_t dof,
+                                  uint32_t adj_count, uint32_t adj_base,
+                                  uint32_t state_base, uint32_t state_words) {
+  uint64_t header = 0;
+  header |= uint64_t(node_id & 0x3FF);
+  header |= uint64_t(dof & 0xF) << 10;
+  header |= uint64_t(adj_count & 0xF) << 14;
+  header |= uint64_t(adj_base & 0x3FFFF) << 18;
+  header |= uint64_t(state_base & 0x3FFFF) << 36;
+  header |= uint64_t(state_words & 0x3F) << 54;
+  spm_write_beat(dut, node_id * 2, header);
+}
+
+static void spm_write_adj_entry(Vgbp_pe_top *dut, uint32_t adj_addr, uint32_t neighbor_id,
+                                uint32_t neighbor_x, uint32_t neighbor_y,
+                                uint32_t neighbor_dof, uint32_t msg_slot = 0) {
+  uint64_t entry = 0;
+  entry |= uint64_t(neighbor_id & 0x3FF);
+  entry |= uint64_t(neighbor_x & 0x3F) << 10;
+  entry |= uint64_t(neighbor_y & 0x1F) << 16;
+  entry |= uint64_t(neighbor_dof & 0xF) << 21;
+  entry |= uint64_t(msg_slot & 0xF) << 25;
+  spm_write_beat(dut, adj_addr, entry);
+}
+
 static bool float_eq(float a, float b, float eps = 0.01f) {
   return std::fabs(a - b) <= eps;
 }
@@ -155,6 +185,32 @@ static void write_belief_prior(Vgbp_pe_top *dut, uint32_t base_addr, int d,
     spm_write_float(dut, addr++, L_packed[i]);
   for (int i = 0; i < d; i++)
     spm_write_float(dut, addr++, mu_old[i]);
+}
+
+static void write_zero_message(Vgbp_pe_top *dut, uint32_t base_addr, int d) {
+  const int e = d + packed_count(d);
+  for (int i = 0; i < 16; ++i) spm_write_word(dut, base_addr + i, 0);
+  for (int i = 0; i < e; ++i) spm_write_float(dut, base_addr + i, 0.0f);
+}
+
+static void setup_variable_with_one_local_zero_message(Vgbp_pe_top *dut,
+                                                       uint32_t variable_id,
+                                                       uint32_t factor_id,
+                                                       uint32_t variable_base,
+                                                       uint32_t factor_msg_base,
+                                                       uint32_t adj_base,
+                                                       int d) {
+  const uint32_t e = uint32_t(d + packed_count(d));
+  const uint32_t variable_state_words = e + uint32_t(d) + 1u;
+  spm_write_node_header(dut, variable_id, uint32_t(d), 1, adj_base,
+                        variable_base, variable_state_words);
+  // gbp_pe_top instantiates the PE at local coordinates x=0,y=1 after width
+  // truncation in the unit wrapper.
+  spm_write_adj_entry(dut, adj_base, factor_id, 0, 1, uint32_t(d), 0);
+  spm_write_node_header(dut, factor_id, uint32_t(d), 1, adj_base + 2,
+                        factor_msg_base, e);
+  spm_write_adj_entry(dut, adj_base + 2, variable_id, 0, 1, uint32_t(d), 0);
+  write_zero_message(dut, factor_msg_base, d);
 }
 
 // Build an identity L_packed for dimension d.
@@ -361,7 +417,7 @@ static void probe_belief_pipeline(Vgbp_pe_top *dut, const char *tc_name, int d,
 // Issue a whitebox belief command and wait for completion.
 // Returns 0 on success, non-zero on failure.
 static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
-                              int state_words, const char *tc_name,
+                              int state_words, uint32_t msg_base, const char *tc_name,
                               bool expect_reset = true) {
   if (!dut->wb_cmd_ready_o) {
     return fail(tc_name, "wb_cmd_ready_o not high before command injection");
@@ -372,10 +428,11 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
   dut->wb_cmd_node_id_i = node_id & 0x3FF;
   dut->wb_cmd_is_factor_i = 0; // belief
   dut->wb_cmd_dof_i = dof & 0xF;
-  dut->wb_cmd_adj_count_i = 0;
+  dut->wb_cmd_adj_count_i = 1;
   dut->wb_cmd_state_words_i = state_words & 0x1FF;
-  dut->wb_cmd_neighbor_dofs_i = 0;
+  dut->wb_cmd_neighbor_dofs_i = dof & 0x7;
   for (int i = 0; i < 5; i++) dut->wb_cmd_msg_bases_i[i] = 0;
+  dut->wb_cmd_msg_bases_i[0] = msg_base & 0x3FFFF;
   tick(dut);
   dut->wb_cmd_valid_i = 0;
 
@@ -793,22 +850,59 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
   return 0;
 }
 
+static int run_system_variable_command(Vgbp_pe_top *dut, uint32_t node_id,
+                                       const char *tc_name) {
+  int ready_timeout = 500;
+  while (!dut->sys_start_ready_o && ready_timeout-- > 0) tick(dut);
+  if (!dut->sys_start_ready_o) {
+    return fail(tc_name, "sys_start_ready_o not high before command");
+  }
+
+  dut->sys_start_node_id_i = node_id & 0x3FF;
+  dut->sys_start_is_factor_i = 0;
+  dut->sys_start_valid_i = 1;
+  tick(dut);
+  dut->sys_start_valid_i = 0;
+
+  const int max_cycles = 20000;
+  for (int cycle = 0; cycle < max_cycles; ++cycle) {
+    tick(dut);
+    if (dut->sys_done_valid_o) {
+      if (dut->sys_done_node_id_o != (node_id & 0x3FF) || dut->sys_done_is_factor_o) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "unexpected sys_done node=%u is_factor=%u expected node=%u is_factor=0",
+                 unsigned(dut->sys_done_node_id_o), unsigned(dut->sys_done_is_factor_o),
+                 unsigned(node_id & 0x3FF));
+        return fail(tc_name, msg);
+      }
+      for (int i = 0; i < 50; ++i) tick(dut);
+      return 0;
+    }
+  }
+  return fail(tc_name, "sys_done_valid_o never asserted");
+}
+
 // =============================================================================
-// TC1: degree-0 belief solve, dim=1 (numerical)
+// TC1: degree-1 belief solve, dim=1 (zero incoming message)
 // Prior: eta=2.0, L=3.0, mu_old=0.0  =>  mu = eta / L = 0.6667
 // =============================================================================
 static int tc1_belief_dim1(Vgbp_pe_top *dut) {
-  printf("\n=== TC1: Belief solve dim=1 (degree-0) ===\n");
+  printf("\n=== TC1: Belief solve dim=1 (degree=1, zero message) ===\n");
   uint32_t node_id = 0x10;
+  uint32_t factor_id = 0x200;
   uint32_t base = (node_id << 4); // matches whitebox state_base mapping
+  uint32_t msg_base = base + 0x80;
+  uint32_t adj_base = 0x300;
   float eta[1] = {2.0f};
   float L_packed[1] = {3.0f};
   float mu_old[1] = {0.0f};
   write_belief_prior(dut, base, 1, eta, L_packed, mu_old);
+  setup_variable_with_one_local_zero_message(dut, node_id, factor_id, base, msg_base, adj_base, 1);
   printf("  prior: eta=%f L=%f mu_old=%f @ base=0x%03X\n", eta[0], L_packed[0],
          mu_old[0], base);
 
-  int rc = run_belief_command(dut, node_id, 1, belief_prior_words(1), "TC1");
+  int rc = run_system_variable_command(dut, node_id, "TC1");
   if (rc)
     return rc;
   probe_belief_pipeline(dut, "TC1", 1, base);
@@ -933,21 +1027,25 @@ static int tc2_remote_edge(Vgbp_pe_top *dut) {
 }
 
 // =============================================================================
-// TC3: degree-0 belief solve, dim=3 (identity L => mu = eta)
+// TC3: degree-1 belief solve, dim=3 (identity L, zero incoming message)
 // =============================================================================
 static int tc3_belief_dim3(Vgbp_pe_top *dut) {
-  printf("\n=== TC3: Belief solve dim=3 (degree-0, identity L) ===\n");
+  printf("\n=== TC3: Belief solve dim=3 (degree=1, identity L, zero message) ===\n");
   uint32_t node_id = 0x11;
+  uint32_t factor_id = 0x201;
   uint32_t base = (node_id << 4);
+  uint32_t msg_base = base + 0x80;
+  uint32_t adj_base = 0x320;
   float eta[3] = {1.0f, 2.0f, 3.0f};
   float L_packed[packed_count(3)];
   identity_L_packed(3, L_packed);
   float mu_old[3] = {0.0f, 0.0f, 0.0f};
   write_belief_prior(dut, base, 3, eta, L_packed, mu_old);
+  setup_variable_with_one_local_zero_message(dut, node_id, factor_id, base, msg_base, adj_base, 3);
   printf("  prior: eta=[%f,%f,%f] with L=I @ base=0x%03X\n", eta[0], eta[1],
          eta[2], base);
 
-  int rc = run_belief_command(dut, node_id, 3, belief_prior_words(3), "TC3");
+  int rc = run_system_variable_command(dut, node_id, "TC3");
   if (rc)
     return rc;
   probe_belief_pipeline(dut, "TC3", 3, base);
@@ -983,19 +1081,23 @@ static int tc3_belief_dim3(Vgbp_pe_top *dut) {
 }
 
 // =============================================================================
-// TC4: degree-0 belief solve, dim=6 (multi-beat operand stream, identity L)
+// TC4: degree-1 belief solve, dim=6 (multi-beat prior plus zero message)
 // prior_total = 6 + 21 + 6 = 33 scalars => 3 operand beats.
 // =============================================================================
 static int tc4_belief_dim6(Vgbp_pe_top *dut) {
   printf(
-      "\n=== TC4: Belief solve dim=6 (degree-0, identity L, multi-beat) ===\n");
+      "\n=== TC4: Belief solve dim=6 (degree=1, identity L, zero message, multi-beat) ===\n");
   uint32_t node_id = 0x12;
+  uint32_t factor_id = 0x202;
   uint32_t base = (node_id << 4);
+  uint32_t msg_base = base + 0x80;
+  uint32_t adj_base = 0x340;
   float eta[6] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
   float L_packed[packed_count(6)];
   identity_L_packed(6, L_packed);
   float mu_old[6] = {0};
   write_belief_prior(dut, base, 6, eta, L_packed, mu_old);
+  setup_variable_with_one_local_zero_message(dut, node_id, factor_id, base, msg_base, adj_base, 6);
   printf("  prior: eta=[1..6] with L=I @ base=0x%03X (%d scalars)\n", base,
          belief_prior_words(6));
   printf("  SPM readback before command:");
@@ -1004,7 +1106,7 @@ static int tc4_belief_dim6(Vgbp_pe_top *dut) {
   }
   printf("\n");
 
-  int rc = run_belief_command(dut, node_id, 6, belief_prior_words(6), "TC4");
+  int rc = run_system_variable_command(dut, node_id, "TC4");
   if (rc)
     return rc;
   probe_belief_pipeline(dut, "TC4", 6, base);
@@ -1057,6 +1159,9 @@ int run_test(int argc, char **argv) {
   dut->wb_cmd_adj_is_local_i = 0xFF;
   dut->wb_force_done_valid_i = 0;
   dut->wb_lr_valid_i = 0;
+  dut->sys_start_valid_i = 0;
+  dut->sys_start_node_id_i = 0;
+  dut->sys_start_is_factor_i = 0;
   link_sif_clear(dut);
   reset_dut(dut, 10);
   for (int i = 0; i < 5; i++)

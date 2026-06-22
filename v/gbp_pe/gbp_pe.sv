@@ -543,16 +543,17 @@ module gbp_pe
   logic                 comp_batch_done;
 
 `ifdef GBP_WHITEBOX_TEST
-  assign comp_cmd_valid        = wb_cmd_valid_i;
-  assign comp_cmd_node_id      = wb_cmd_node_id_i;
-  assign comp_cmd_is_factor    = wb_cmd_is_factor_i;
-  assign comp_cmd_dof          = wb_cmd_dof_i;
-  assign comp_cmd_adj_count    = wb_cmd_adj_count_i;
-  assign comp_cmd_neighbor_dofs = wb_cmd_neighbor_dofs_i;
-  assign comp_cmd_msg_bases     = wb_cmd_msg_bases_i;
+  wire wb_cmd_sel = wb_cmd_valid_i;
+  assign comp_cmd_valid        = wb_cmd_sel ? wb_cmd_valid_i       : ctrl_cmd_valid;
+  assign comp_cmd_node_id      = wb_cmd_sel ? wb_cmd_node_id_i     : ctrl_cmd_node_id;
+  assign comp_cmd_is_factor    = wb_cmd_sel ? wb_cmd_is_factor_i   : ctrl_cmd_is_factor;
+  assign comp_cmd_dof          = wb_cmd_sel ? wb_cmd_dof_i         : ctrl_cmd_dof;
+  assign comp_cmd_adj_count    = wb_cmd_sel ? wb_cmd_adj_count_i   : ctrl_cmd_adj_count;
+  assign comp_cmd_neighbor_dofs = wb_cmd_sel ? wb_cmd_neighbor_dofs_i : ctrl_cmd_neighbor_dofs;
+  assign comp_cmd_msg_bases     = wb_cmd_sel ? wb_cmd_msg_bases_i     : ctrl_cmd_msg_bases;
 
-  assign comp_cmd_state_words  = wb_cmd_state_words_i;
-  assign comp_cmd_state_base   = SPM_ADDR_W'(wb_cmd_node_id_i) << 4;
+  assign comp_cmd_state_words  = wb_cmd_sel ? wb_cmd_state_words_i : ctrl_cmd_state_words;
+  assign comp_cmd_state_base   = wb_cmd_sel ? (SPM_ADDR_W'(wb_cmd_node_id_i) << 4) : ctrl_cmd_state_base;
   assign wb_cmd_ready_o        = comp_cmd_ready;
   assign wb_done_valid_o       = comp_done_valid;
   assign tx_notif_valid_o      = tx_notif_valid;
@@ -566,11 +567,12 @@ module gbp_pe
   assign tx_fetch_resp_valid_o = tx_fetch_resp_valid;
 
   // Whitebox hybrid mode:
-  //   - compute subsystem uses whitebox bypass (ctrl_cmd_ready=0)
+  //   - explicit whitebox command can still drive compute directly
+  //   - when no whitebox command is active, the normal control path can drive compute
   //   - control subsystem is allowed to read SPM and feed adjacency to fetch subsystem
   //   - fetch subsystem auto-generates FETCH_REQUESTs after NOTIFICATIONs
   //   - testbench can inject FETCH_RESPONSEs via wb_inject_fetch_resp_* ports
-  assign ctrl_cmd_ready        = 1'b0;
+  assign ctrl_cmd_ready        = wb_cmd_sel ? 1'b0 : comp_cmd_ready;
   // ctrl_adj_ready, ctrl_spm_rd_ready, ctrl_wb_done, and ctrl_node_ready
   // remain driven by their respective submodules.
   assign ctrl_wb_adj_count     = wb_cmd_adj_count_i;
