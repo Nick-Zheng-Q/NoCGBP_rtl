@@ -588,3 +588,33 @@ Observed dim=1 results with bitmap start:
 - lattice1000, 5 iterations: MAE 10.0 -> 1.6680, 237,553 cycles total, about 47,511 cycles/iteration.
 
 These runs still use the current one-neighbor factor message path.  Pairwise factor math for both endpoints and nonlinear factor linearization are separate future work.
+
+## 11. Shared DMA plus bitmap compute smoke results
+
+The current system test can run this sequence:
+
+```text
+C++ DRAM image -> global shared DMA load -> PE SPM -> bitmap compute -> global shared DMA dump -> C++ verify
+```
+
+The command line is:
+
+```sh
+NOCBP_USE_DMA_LOAD=1 NOCBP_USE_DMA_DUMP=1 NOCBP_USE_GS_DMA=1 \
+NOCBP_SYNTHETIC_DATASET=/tmp/line1000_1d.yaml NOCBP_DATASET_ITERS=1 NOCBP_REMOTE_FACTORS=1 \
+make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
+```
+
+Observed line1000 dim=1 result:
+
+- DMA load: 2015 descriptors, 30000 words, 49031 cycles through the shared DMA path.
+- Compute: 999 factors + 999 variables, 30949 cycles, MAE 10.0 -> 5.0008.
+- DMA dump: 2015 descriptors, 30000 words, 94031 cycles, verified against SPM.
+
+Observed lattice1000 dim=1 result:
+
+- DMA load: 1999 descriptors, 52080 words, 82119 cycles through the shared DMA path.
+- Compute: 1921 factors + 991 variables, 47513 cycles, MAE 10.0 -> 5.0008.
+- DMA dump: 1999 descriptors, 52080 words, 160239 cycles, verified against SPM.
+
+The DMA path is functionally correct for these smoke tests, but it is slower than compute because each sparse range is issued as a separate descriptor and the current dump path verifies the full written SPM footprint.  Later work should reduce descriptor count by improving SPM image layout and by using larger contiguous DMA ranges where possible.
