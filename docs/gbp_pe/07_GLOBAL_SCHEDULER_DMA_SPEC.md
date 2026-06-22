@@ -540,3 +540,51 @@ A practical direction is:
 This avoids wasting bits for unused global node-ID holes and avoids requiring the host to know another PE's local physical IDs.  For NoC messages, the existing adjacency/mapping data still determines where remote notifications and fetch responses land.
 
 The current range path remains a simple V0 start path and a regression target, but it should not be treated as the final real-graph start interface.
+
+## 10. PE-local bitmap node start (implemented)
+
+The system top now exposes a compact PE-local bitmap write path.  This is the default system-test start path for synthetic datasets unless `NOCBP_DISABLE_PE_BITMAP=1` is set.
+
+Ports per PE:
+
+```systemverilog
+sys_bitmap_wr_valid_i[pe]
+sys_bitmap_wr_ready_o[pe]
+sys_bitmap_wr_is_factor_i[pe]
+sys_bitmap_wr_next_i[pe]
+sys_bitmap_wr_chunk_idx_pe{0,1,2,3}_i
+sys_bitmap_wr_data_pe{0,1,2,3}_i
+sys_bitmap_wr_mask_pe{0,1,2,3}_i
+```
+
+Indexing rules:
+
+- variable bitmap bit `i` maps to local node id `VAR_NODE_BASE + i`.
+- factor bitmap bit `i` maps to local node id `FAC_NODE_BASE + i`.
+- `chunk_idx` selects a 64-bit group, so bit `b` in the data word maps to slot `chunk_idx * 64 + b`.
+- `mask[b] = 1` updates that slot; `data[b]` is the new pending value.
+- `bitmap_wr_next_i = 0` writes the current-phase pending bitmap.
+- `bitmap_wr_next_i = 1` writes the next-phase pending bitmap.
+
+Scheduler state per node slot is now two bits:
+
+- current pending: eligible when the PE is in that node type's phase.
+- next pending: notification or host seed for the next phase.
+
+There is no per-node visited bit in `node_scheduler`.  A scheduled node clears its current-pending bit.  On a phase switch, the next-pending bits for the phase being entered are moved into current-pending and then cleared.  The existing phase controller still drains active compute context before switching; the control subsystem also prevents phase switching while the scheduler has no work at all, so an idle PE does not toggle phase before the host writes bitmap work.
+
+The old one-node start and contiguous range start paths are still present for low-level regression and debugging.  They use the legacy pending path and are not the preferred system-level path for real subgraphs.
+
+Current C++ system-test behavior:
+
+- The C++ loader maps global graph ids to compact PE-local node ids during subgraph/SPM image construction.
+- The C++ start path groups local node ids into 64-bit bitmap chunks per PE and writes those chunks to RTL.
+- Bitmap-started work has no host per-node start transaction, so the C++ performance monitor treats each compute command fire as the event-level start for latency and state-breakdown accounting.
+
+Observed dim=1 results with bitmap start:
+
+- line1000, 1 iteration: 999 factors + 999 variables, 30,950 cycles, 0.0646 command/cycle, average compute busy utilization about 99.6%.
+- line1000, 20 iterations: MAE 10.0 -> 0.4777, 618,963 cycles total, about 30,948 cycles/iteration.
+- lattice1000, 5 iterations: MAE 10.0 -> 1.6680, 237,553 cycles total, about 47,511 cycles/iteration.
+
+These runs still use the current one-neighbor factor message path.  Pairwise factor math for both endpoints and nonlinear factor linearization are separate future work.

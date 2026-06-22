@@ -158,7 +158,7 @@ static bool use_dma_load_path() { return std::getenv("NOCBP_USE_DMA_LOAD") != nu
 static bool use_dma_dump_path() { return std::getenv("NOCBP_USE_DMA_DUMP") != nullptr; }
 static bool use_gs_dma_path() { return std::getenv("NOCBP_USE_GS_DMA") != nullptr; }
 static bool use_pe_range_path() { return std::getenv("NOCBP_USE_PE_RANGE") != nullptr; }
-static bool use_pe_bitmap_path() { return std::getenv("NOCBP_USE_PE_BITMAP") != nullptr; }
+static bool use_pe_bitmap_path() { return std::getenv("NOCBP_DISABLE_PE_BITMAP") == nullptr; }
 
 static bool resolve_pe_and_bank_from_scope(int& pe, int& bank) {
   svScope scope = svGetScope();
