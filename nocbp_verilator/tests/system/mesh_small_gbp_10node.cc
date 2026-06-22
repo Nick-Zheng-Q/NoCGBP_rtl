@@ -2051,6 +2051,113 @@ struct DmaWordRange {
   uint32_t length_words = 0;
 };
 
+struct SpmLoadSection {
+  string name;
+  uint32_t start_word = 0;
+  uint32_t length_words = 0;
+};
+
+static array<vector<SpmLoadSection>, kNumPEs> g_spm_load_sections;
+
+static bool force_dma_section_ranges() { return std::getenv("NOCBP_FORCE_DMA_SECTIONS") != nullptr; }
+static bool disable_dma_section_ranges() { return std::getenv("NOCBP_DISABLE_DMA_SECTIONS") != nullptr; }
+
+static void clear_spm_load_sections() {
+  for (auto& v : g_spm_load_sections) v.clear();
+}
+
+static void add_spm_load_section(int pe, const string& name, uint32_t start_word, uint32_t length_words) {
+  if (pe < 0 || pe >= kNumPEs || length_words == 0) return;
+  const uint32_t start = start_word & ~1u;
+  const uint32_t end = (start_word + length_words + 1u) & ~1u;
+  if (end <= start) return;
+  g_spm_load_sections[pe].push_back(SpmLoadSection{name, start, end - start});
+}
+
+static vector<DmaWordRange> normalize_dma_ranges(vector<DmaWordRange> ranges) {
+  if (ranges.empty()) return {};
+  for (auto& r : ranges) {
+    const uint32_t start = r.start_word & ~1u;
+    const uint32_t end = (r.start_word + r.length_words + 1u) & ~1u;
+    r.start_word = start;
+    r.length_words = (end > start) ? (end - start) : 0;
+  }
+  ranges.erase(remove_if(ranges.begin(), ranges.end(), [](const DmaWordRange& r) { return r.length_words == 0; }), ranges.end());
+  sort(ranges.begin(), ranges.end(), [](const DmaWordRange& a, const DmaWordRange& b) {
+    return a.start_word == b.start_word ? a.length_words < b.length_words : a.start_word < b.start_word;
+  });
+  vector<DmaWordRange> merged;
+  for (const auto& r : ranges) {
+    if (merged.empty()) {
+      merged.push_back(r);
+      continue;
+    }
+    auto& last = merged.back();
+    const uint32_t last_end = last.start_word + last.length_words;
+    const uint32_t this_end = r.start_word + r.length_words;
+    if (r.start_word <= last_end) {
+      if (this_end > last_end) last.length_words = this_end - last.start_word;
+    } else {
+      merged.push_back(r);
+    }
+  }
+  vector<DmaWordRange> split;
+  for (const auto& r : merged) {
+    uint32_t cur = r.start_word;
+    uint32_t rem = r.length_words;
+    while (rem != 0) {
+      uint32_t len = std::min<uint32_t>(rem, 0xFFFEu);
+      if (len & 1u) ++len;
+      if (len > rem) len = rem;
+      split.push_back(DmaWordRange{cur, len});
+      cur += len;
+      rem -= len;
+    }
+  }
+  return split;
+}
+
+static uint32_t sum_dma_range_words(const vector<DmaWordRange>& ranges) {
+  uint32_t n = 0;
+  for (const auto& r : ranges) n += r.length_words;
+  return n;
+}
+
+static void print_dma_range_stats(const char* label, int pe, const vector<DmaWordRange>& ranges) {
+  uint32_t total = 0;
+  uint32_t max_len = 0;
+  uint32_t buckets[7]{};
+  for (const auto& r : ranges) {
+    total += r.length_words;
+    max_len = std::max(max_len, r.length_words);
+    const uint32_t l = r.length_words;
+    if (l <= 1) buckets[0]++;
+    else if (l <= 3) buckets[1]++;
+    else if (l <= 7) buckets[2]++;
+    else if (l <= 15) buckets[3]++;
+    else if (l <= 63) buckets[4]++;
+    else if (l <= 255) buckets[5]++;
+    else buckets[6]++;
+  }
+  const double avg = ranges.empty() ? 0.0 : double(total) / double(ranges.size());
+  printf("  DMA range stats %s PE%d descriptors=%zu words=%u avg_words=%.1f max_words=%u buckets[1,2-3,4-7,8-15,16-63,64-255,256+]=[%u %u %u %u %u %u %u]\n",
+         label, pe, ranges.size(), total, avg, max_len,
+         buckets[0], buckets[1], buckets[2], buckets[3], buckets[4], buckets[5], buckets[6]);
+}
+
+static uint64_t estimate_dma_range_cost(const vector<DmaWordRange>& ranges) {
+  // Current DMA simulations show both transferred words and descriptor count matter.
+  // Use a small descriptor penalty only to choose between two correct load plans.
+  return uint64_t(sum_dma_range_words(ranges)) + uint64_t(ranges.size()) * 10ull;
+}
+
+static vector<DmaWordRange> collect_dma_section_ranges(int pe) {
+  vector<DmaWordRange> ranges;
+  if (pe < 0 || pe >= kNumPEs) return ranges;
+  for (const auto& s : g_spm_load_sections[pe]) ranges.push_back(DmaWordRange{s.start_word, s.length_words});
+  return normalize_dma_ranges(ranges);
+}
+
 static vector<DmaWordRange> collect_dma_word_ranges(int pe, uint32_t max_gap_words = 8) {
   vector<uint32_t> words;
   for (int b = 0; b < kNumBanks; ++b) {
@@ -2078,20 +2185,7 @@ static vector<DmaWordRange> collect_dma_word_ranges(int pe, uint32_t max_gap_wor
   }
   ranges.push_back(DmaWordRange{start, end - start + 1u});
 
-  vector<DmaWordRange> split;
-  for (const auto& r : ranges) {
-    uint32_t cur = r.start_word;
-    uint32_t rem = r.length_words;
-    while (rem != 0) {
-      uint32_t len = std::min<uint32_t>(rem, 0xFFFEu);
-      if (len & 1u) ++len;
-      if (len > rem) len = rem;
-      split.push_back(DmaWordRange{cur, len});
-      cur += len;
-      rem -= len;
-    }
-  }
-  return split;
+  return normalize_dma_ranges(ranges);
 }
 
 static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char* label) {
@@ -2104,8 +2198,26 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
   const bool gs_dma = use_gs_dma_path();
   if (gs_dma) clear_gs_dma_table(dut);
   for (int pe = 0; pe < kNumPEs; ++pe) {
-    const auto ranges = collect_dma_word_ranges(pe);
+    const auto footprint_ranges = collect_dma_word_ranges(pe);
+    const bool have_sections = !g_spm_load_sections[pe].empty();
+    const auto section_ranges = have_sections ? collect_dma_section_ranges(pe) : vector<DmaWordRange>{};
+    bool use_sections = false;
+    if (have_sections && !disable_dma_section_ranges()) {
+      use_sections = force_dma_section_ranges() ||
+          (estimate_dma_range_cost(section_ranges) < estimate_dma_range_cost(footprint_ranges));
+    }
+    const auto& ranges = use_sections ? section_ranges : footprint_ranges;
     if (ranges.empty()) continue;
+    if (have_sections) {
+      print_dma_range_stats("footprint", pe, footprint_ranges);
+      print_dma_range_stats("section", pe, section_ranges);
+      printf("  DMA load plan %s PE%d chosen=%s footprint_cost=%llu section_cost=%llu\n",
+             label, pe, use_sections ? "section" : "footprint",
+             static_cast<unsigned long long>(estimate_dma_range_cost(footprint_ranges)),
+             static_cast<unsigned long long>(estimate_dma_range_cost(section_ranges)));
+    } else {
+      print_dma_range_stats("footprint", pe, ranges);
+    }
     uint32_t dram_addr = 0x100000u * uint32_t(pe);
     for (const auto& r : ranges) {
       const uint32_t beats = (r.length_words + 1u) / 2u;
@@ -2127,9 +2239,9 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
       total_desc++;
       total_words += r.length_words;
     }
-    printf("  DMA load %s PE%d descriptors=%zu words=%u\n",
-           label, pe, ranges.size(),
-           [&]() { uint32_t n = 0; for (const auto& r : ranges) n += r.length_words; return n; }());
+    printf("  DMA load %s PE%d descriptors=%zu words=%u%s\n",
+           label, pe, ranges.size(), sum_dma_range_words(ranges),
+           use_sections ? " section_ranges" : " footprint_ranges");
   }
   if (gs_dma && total_desc != 0) {
     if (start_gs_dma(dut, false) != 0) return 1;
@@ -2196,7 +2308,7 @@ static int dma_dump_to_dram_and_verify(Vmesh_2x2_gbp_system_top* dut, const char
     }
     printf("  DMA dump %s PE%d descriptors=%zu words=%u verified\n",
            label, pe, ranges.size(),
-           [&]() { uint32_t n = 0; for (const auto& r : ranges) n += r.length_words; return n; }());
+           sum_dma_range_words(ranges));
   }
   if (gs_dma && total_desc != 0) {
     if (start_gs_dma(dut, true) != 0) return 1;
@@ -2243,6 +2355,7 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
     }
   }
   clear_spm_write_footprint();
+  clear_spm_load_sections();
   start_loader_image_if_needed();
 
   vector<int> degree(ds.n_vars, 0);
@@ -2260,8 +2373,8 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
     n.node_id = uint32_t(128 + local_idx);
     // The global graph id stays in the C++ loader/golden model.  RTL/SPM
     // descriptors use PE-local node_id values and explicit adjacency entries.
-    n.state_base = n.node_id << 4;
-    n.adj_base = 0x4000 + uint32_t(local_idx) * 16;
+    n.state_base = 0;
+    n.adj_base = 0;
     n.degree = degree[v];
     n.prior_eta = ds.vars[v].initial;
     n.prior_lam = 1.0f;
@@ -2288,8 +2401,8 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
     n.target_var = uint32_t(dst);
     n.msg_slot = 0;
     next_slot[dst]++;
-    n.state_base = 0x2000 + uint32_t(local_idx) * 16;
-    n.adj_base = 0x6000 + uint32_t(local_idx) * 4;
+    n.state_base = 0;
+    n.adj_base = 0;
     const float per_var_precision = 1.0f / float(std::max(1, degree[dst]));
     n.msg_lam = per_var_precision;
     n.msg_eta = ds.vars[dst].ground_truth * per_var_precision;
@@ -2301,6 +2414,57 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
       printf("FAIL: dataset does not fit local node_id space on PE%d: vars=%d factors=%d\n",
              pe, var_local_count[pe], factor_local_count[pe]);
       return 1;
+    }
+  }
+
+  array<uint32_t, kNumPEs> var_state_base{};
+  array<uint32_t, kNumPEs> fac_state_base{};
+  array<uint32_t, kNumPEs> var_adj_base{};
+  array<uint32_t, kNumPEs> fac_adj_base{};
+  array<uint32_t, kNumPEs> var_adj_cursor{};
+  array<uint32_t, kNumPEs> fac_adj_cursor{};
+  array<uint32_t, kNumPEs> fac_state_cursor{};
+
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    var_state_base[pe] = kVarNodeBase << 4;
+    fac_state_base[pe] = 0x2000u;
+    uint32_t var_adj_words = uint32_t(var_local_count[pe]) * 16u;
+    var_adj_base[pe] = 0x4000u;
+    fac_adj_base[pe] = 0x6000u;
+
+    fac_state_cursor[pe] = fac_state_base[pe];
+    var_adj_cursor[pe] = var_adj_base[pe];
+    fac_adj_cursor[pe] = fac_adj_base[pe];
+
+    add_spm_load_section(pe, "var_headers", kVarNodeBase * 2u, uint32_t(var_local_count[pe]) * 2u);
+    add_spm_load_section(pe, "factor_headers", kFacNodeBase * 2u, uint32_t(factor_local_count[pe]) * 2u);
+    if (var_local_count[pe] != 0) {
+      const uint32_t first_var_state = kVarNodeBase << 4;
+      const uint32_t last_var_state_end = (kVarNodeBase + uint32_t(var_local_count[pe] - 1)) * 16u + 4u;
+      add_spm_load_section(pe, "var_state_slots", first_var_state, last_var_state_end - first_var_state);
+    }
+    add_spm_load_section(pe, "factor_state_slots", fac_state_base[pe], uint32_t(factor_local_count[pe]) * 16u);
+    add_spm_load_section(pe, "var_adjacency_slots", var_adj_base[pe], var_adj_words);
+    add_spm_load_section(pe, "factor_adjacency_slots", fac_adj_base[pe], uint32_t(factor_local_count[pe]) * 4u);
+  }
+
+  for (auto& v : vars) {
+    v.state_base = v.node_id << 4;
+    v.adj_base = var_adj_cursor[v.pe];
+    var_adj_cursor[v.pe] += 16u;
+  }
+  for (auto& f : factors) {
+    f.state_base = fac_state_cursor[f.pe];
+    fac_state_cursor[f.pe] += 16u;
+    f.adj_base = fac_adj_cursor[f.pe];
+    fac_adj_cursor[f.pe] += 4u;
+  }
+
+  if (std::getenv("NOCBP_DATASET_LAYOUT_VERBOSE") != nullptr) {
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      printf("  layout PE%d var_state=0x%04x fac_state=0x%04x var_adj=0x%04x fac_adj=0x%04x sections=%zu\n",
+             pe, var_state_base[pe], fac_state_base[pe], var_adj_base[pe], fac_adj_base[pe],
+             g_spm_load_sections[pe].size());
     }
   }
 

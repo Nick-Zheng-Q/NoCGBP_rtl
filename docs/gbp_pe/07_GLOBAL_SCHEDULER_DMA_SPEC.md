@@ -618,3 +618,40 @@ Observed lattice1000 dim=1 result:
 - DMA dump: 1999 descriptors, 52080 words, 160239 cycles, verified against SPM.
 
 The DMA path is functionally correct for these smoke tests, but it is slower than compute because each sparse range is issued as a separate descriptor and the current dump path verifies the full written SPM footprint.  Later work should reduce descriptor count by improving SPM image layout and by using larger contiguous DMA ranges where possible.
+
+## 12. DMA descriptor statistics and load range selection
+
+The system dataset test now prints descriptor fragmentation statistics for each PE before DMA load:
+
+```text
+DMA range stats footprint ... descriptors, words, avg_words, max_words, length buckets
+DMA range stats section   ... descriptors, words, avg_words, max_words, length buckets
+DMA load plan ... chosen=footprint|section footprint_cost=... section_cost=...
+```
+
+Two correct load plans are built in C++:
+
+1. **Written-word footprint ranges**: scan the SPM words actually written by the loader and merge only small gaps. This avoids transferring large zero-filled holes.
+2. **Section ranges**: use explicit loader-known sections for headers, variable state slots, factor state slots, variable adjacency slots, and factor adjacency slots. This greatly reduces descriptor count, but it may transfer more words when the current SPM layout has fixed-stride holes.
+
+The test chooses the lower estimated-cost plan by default. `NOCBP_FORCE_DMA_SECTIONS=1` forces section ranges, and `NOCBP_DISABLE_DMA_SECTIONS=1` disables section ranges. The current safe SPM layout keeps the existing variable state and adjacency address conventions because moving adjacency bases changed lattice1000 results. Therefore the section plan is visible for analysis but is usually not chosen yet.
+
+Observed 1-iteration shared-DMA load results after this change:
+
+```text
+line1000:
+  chosen plan: footprint
+  footprint: 2015 descriptors, 30000 words
+  section:     24 descriptors, 55930 words
+  DMA load: 49031 cycles
+  compute:  30949 cycles
+
+lattice1000:
+  chosen plan: footprint
+  footprint: 1999 descriptors, 52080 words
+  section:     24 descriptors, 75942 words
+  DMA load: 82119 cycles
+  compute:  47513 cycles
+```
+
+This means descriptor count is not the only bottleneck for the current layout; transferring the fixed-stride holes costs more than the descriptor reduction saves. The next safe DMA improvement is to change the compute-visible SPM layout only after proving that the new adjacency/state address ranges preserve line1000 and lattice1000 results.
