@@ -153,6 +153,7 @@ static bool float_eq(float a, float b, float eps = 0.04f) { return std::fabs(a -
 static bool use_dma_load_path() { return std::getenv("NOCBP_USE_DMA_LOAD") != nullptr; }
 static bool use_dma_dump_path() { return std::getenv("NOCBP_USE_DMA_DUMP") != nullptr; }
 static bool use_gs_dma_path() { return std::getenv("NOCBP_USE_GS_DMA") != nullptr; }
+static bool use_pe_range_path() { return std::getenv("NOCBP_USE_PE_RANGE") != nullptr; }
 
 static bool resolve_pe_and_bank_from_scope(int& pe, int& bank) {
   svScope scope = svGetScope();
@@ -250,6 +251,26 @@ static uint32_t get_start_node_id(const Vmesh_2x2_gbp_system_top* dut, int pe) {
   }
 }
 
+static uint32_t get_range_start_node_id(const Vmesh_2x2_gbp_system_top* dut, int pe) {
+  switch (pe) {
+    case 0: return dut->sys_range_start_base_node_id_pe0_i;
+    case 1: return dut->sys_range_start_base_node_id_pe1_i;
+    case 2: return dut->sys_range_start_base_node_id_pe2_i;
+    case 3: return dut->sys_range_start_base_node_id_pe3_i;
+    default: return 0;
+  }
+}
+
+static uint32_t get_range_start_count(const Vmesh_2x2_gbp_system_top* dut, int pe) {
+  switch (pe) {
+    case 0: return dut->sys_range_start_count_pe0_i;
+    case 1: return dut->sys_range_start_count_pe1_i;
+    case 2: return dut->sys_range_start_count_pe2_i;
+    case 3: return dut->sys_range_start_count_pe3_i;
+    default: return 0;
+  }
+}
+
 static uint32_t get_done_node_id(const Vmesh_2x2_gbp_system_top* dut, int pe) {
   switch (pe) {
     case 0: return dut->sys_done_node_id_pe0_o;
@@ -270,6 +291,17 @@ static void monitor_start_accepts(Vmesh_2x2_gbp_system_top* dut) {
       g_event_trace.record_cmd_accept(pe, node_id, is_factor);
       g_perf.cmd_start_fire[pe]++;
       g_perf.pending[pe].push_back(CommandStartPerf{node_id, is_factor, g_cycle});
+    }
+    if (((dut->sys_range_start_valid_i & mask) != 0u) && ((dut->sys_range_start_ready_o & mask) != 0u)) {
+      const bool is_factor = ((dut->sys_range_start_is_factor_i & mask) != 0u);
+      const uint32_t base_node_id = get_range_start_node_id(dut, pe);
+      const uint32_t count = get_range_start_count(dut, pe);
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t node_id = base_node_id + i;
+        g_event_trace.record_cmd_accept(pe, node_id, is_factor);
+        g_perf.cmd_start_fire[pe]++;
+        g_perf.pending[pe].push_back(CommandStartPerf{node_id, is_factor, g_cycle});
+      }
     }
   }
 }
@@ -701,6 +733,16 @@ static void clear_dut_inputs(Vmesh_2x2_gbp_system_top* dut) {
   dut->sys_start_node_id_pe1_i = 0;
   dut->sys_start_node_id_pe2_i = 0;
   dut->sys_start_node_id_pe3_i = 0;
+  dut->sys_range_start_valid_i = 0;
+  dut->sys_range_start_base_node_id_pe0_i = 0;
+  dut->sys_range_start_base_node_id_pe1_i = 0;
+  dut->sys_range_start_base_node_id_pe2_i = 0;
+  dut->sys_range_start_base_node_id_pe3_i = 0;
+  dut->sys_range_start_count_pe0_i = 0;
+  dut->sys_range_start_count_pe1_i = 0;
+  dut->sys_range_start_count_pe2_i = 0;
+  dut->sys_range_start_count_pe3_i = 0;
+  dut->sys_range_start_is_factor_i = 0;
   dut->gs_dma_enable_i = use_gs_dma_path() ? 1 : 0;
   dut->gs_dma_clear_i = 0;
   dut->gs_desc_valid_i = 0;
@@ -1001,6 +1043,92 @@ static int issue_start_wave(Vmesh_2x2_gbp_system_top* dut,
   tick(dut);
   dut->sys_start_valid_i = 0;
   dut->sys_start_is_factor_i = 0;
+  return 0;
+}
+
+struct PeNodeRange {
+  bool valid = false;
+  uint32_t base = 0;
+  uint16_t count = 0;
+};
+
+static void set_range_node_base(Vmesh_2x2_gbp_system_top* dut, int pe, uint32_t base) {
+  switch (pe) {
+    case 0: dut->sys_range_start_base_node_id_pe0_i = base; break;
+    case 1: dut->sys_range_start_base_node_id_pe1_i = base; break;
+    case 2: dut->sys_range_start_base_node_id_pe2_i = base; break;
+    case 3: dut->sys_range_start_base_node_id_pe3_i = base; break;
+    default: break;
+  }
+}
+
+static void set_range_count(Vmesh_2x2_gbp_system_top* dut, int pe, uint16_t count) {
+  switch (pe) {
+    case 0: dut->sys_range_start_count_pe0_i = count; break;
+    case 1: dut->sys_range_start_count_pe1_i = count; break;
+    case 2: dut->sys_range_start_count_pe2_i = count; break;
+    case 3: dut->sys_range_start_count_pe3_i = count; break;
+    default: break;
+  }
+}
+
+static bool build_contiguous_ranges(const vector<pair<int, uint32_t>>& nodes,
+                                    array<PeNodeRange, kNumPEs>& ranges,
+                                    array<vector<uint32_t>, kNumPEs>& expected_nodes) {
+  ranges = {};
+  expected_nodes = {};
+  array<vector<uint32_t>, kNumPEs> by_pe{};
+  for (const auto& n : nodes) {
+    if (n.first < 0 || n.first >= kNumPEs) return false;
+    by_pe[n.first].push_back(n.second);
+  }
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    if (by_pe[pe].empty()) continue;
+    for (size_t i = 1; i < by_pe[pe].size(); ++i) {
+      if (by_pe[pe][i] != by_pe[pe][i - 1] + 1u) return false;
+    }
+    if (by_pe[pe].size() > 65535u) return false;
+    ranges[pe].valid = true;
+    ranges[pe].base = by_pe[pe].front();
+    ranges[pe].count = static_cast<uint16_t>(by_pe[pe].size());
+    expected_nodes[pe] = by_pe[pe];
+  }
+  return true;
+}
+
+static int issue_range_wave(Vmesh_2x2_gbp_system_top* dut,
+                            const array<PeNodeRange, kNumPEs>& ranges,
+                            const char* label,
+                            bool factors) {
+  uint32_t valid_mask = 0;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    if (ranges[pe].valid && ranges[pe].count != 0) valid_mask |= 1u << pe;
+  }
+  if (valid_mask == 0) return 0;
+
+  int ready_timeout = 1000;
+  while (((dut->sys_range_start_ready_o & valid_mask) != valid_mask) && ready_timeout-- > 0) tick(dut);
+  if ((dut->sys_range_start_ready_o & valid_mask) != valid_mask) {
+    printf("FAIL: %s range ready timeout ready=0x%X need=0x%X\n",
+           label, dut->sys_range_start_ready_o & 0xF, valid_mask);
+    return 1;
+  }
+
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    if (ranges[pe].valid && ranges[pe].count != 0) {
+      set_range_node_base(dut, pe, ranges[pe].base);
+      set_range_count(dut, pe, ranges[pe].count);
+    }
+  }
+  dut->sys_range_start_is_factor_i = factors ? valid_mask : 0u;
+  dut->sys_range_start_valid_i = valid_mask;
+  tick(dut);
+  dut->sys_range_start_valid_i = 0;
+  dut->sys_range_start_is_factor_i = 0;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    set_range_node_base(dut, pe, 0);
+    set_range_count(dut, pe, 0);
+  }
   return 0;
 }
 
@@ -1579,6 +1707,40 @@ static int issue_node_list_by_pe(Vmesh_2x2_gbp_system_top* dut,
   array<size_t, kNumPEs> done_log_start{};
   for (int pe = 0; pe < kNumPEs; ++pe) done_log_start[pe] = g_done_log[pe].size();
   array<vector<uint32_t>, kNumPEs> expected_nodes{};
+
+  if (use_pe_range_path()) {
+    array<PeNodeRange, kNumPEs> ranges{};
+    if (build_contiguous_ranges(nodes, ranges, expected_nodes)) {
+      if (verbose) {
+        printf("  %s range starts:", label);
+        for (int pe = 0; pe < kNumPEs; ++pe) {
+          if (ranges[pe].valid) printf(" PE%d base=%u count=%u", pe, ranges[pe].base, ranges[pe].count);
+        }
+        printf("\n");
+      }
+      if (issue_range_wave(dut, ranges, label, factors) != 0) return 1;
+      int total_nodes = 0;
+      int nonempty_ranges = 0;
+      for (int pe = 0; pe < kNumPEs; ++pe) {
+        total_nodes += int(expected_nodes[pe].size());
+        if (ranges[pe].valid && ranges[pe].count != 0) ++nonempty_ranges;
+      }
+      if (wait_expected_done_set(dut, expected_nodes, factors, label,
+                                 std::max(20000, total_nodes * 2000), &done_log_start) != 0) {
+        return 1;
+      }
+      if (perf != nullptr) {
+        perf->cycles = g_cycle - start_cycle;
+        perf->waves = nonempty_ranges == 0 ? 0 : 1;
+        perf->nodes = int(nodes.size());
+      }
+      return 0;
+    }
+    if (verbose) {
+      printf("  %s range path requested but node ids are not contiguous per PE; using per-node starts\n", label);
+    }
+  }
+
   int max_waves = 0;
   for (int pe = 0; pe < kNumPEs; ++pe) {
     int c = 0;

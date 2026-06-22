@@ -190,6 +190,7 @@ variable latency:
 
 ```sh
 NOCBP_USE_DMA_LOAD=1 NOCBP_USE_DMA_DUMP=1 \
+NOCBP_USE_GS_DMA=1 NOCBP_USE_PE_RANGE=1 \
 NOCBP_SYNTHETIC_DATASET=/tmp/line1000_1d.yaml \
 NOCBP_DATASET_ITERS=1 \
 NOCBP_REMOTE_FACTORS=1 \
@@ -200,22 +201,22 @@ make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNIN
 
 ```text
 completed_cmds = 1998
-compute cycles = 30919
-throughput     = 0.064620 cmd/cycle
+compute cycles = 30922
+throughput     = 0.064614 cmd/cycle
 
 factor phase:
   nodes       = 999
-  cycles      = 16323
+  range waves = 1
+  cycles      = 16325
   cycles/node = 16.34
-  cycles/wave = 65.29
 
 variable phase:
   nodes       = 999
-  cycles      = 14556
+  range waves = 1
+  cycles      = 14557
   cycles/node = 14.57
-  cycles/wave = 58.22
 
-compute_pipeline_busy_util avg = 99.68%
+compute_pipeline_busy_util avg = 99.67%
 ```
 
 这里的 `cycles/node` 是 4 个 PE 并行执行后均摊出来的 system throughput 指标，不等同于单个 node 从 accept 到 done 的 latency。
@@ -825,7 +826,7 @@ DMA descriptor 目前由 C++ testbench 下发。后续需要接到真正的 Glob
    STAGING 是 fetch response 的临时存放处，不是 variable 的永久 message storage。
 
 5. **当前 PE 满载后 throughput 主要受 compute command latency/II 限制。**
-   line1000 一轮中 PE busy 接近 100%，单纯增加更多 host-side issue 不会明显提升。
+   line1000 一轮中 PE busy 接近 100%；把 per-node start 改成 PE-local range start 后，host issue wave 数减少，但 compute cycle 数基本不变。
 
 6. **dim=6 的最终数字还需要单独 system-level benchmark。**
    当前文档给出的是结构和已验证 dim=1 数字；dim=3/6 需要后续用对应 dataset 或专门 test 测量。

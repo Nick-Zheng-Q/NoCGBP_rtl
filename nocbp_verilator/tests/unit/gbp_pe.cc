@@ -226,7 +226,7 @@ static void probe_belief_pipeline(Vgbp_pe_top *dut, const char *tc_name, int d,
   NOCBP_DBG("[%s] ldlt_X_flat (solution x):\n", tc_name);
   for (int row = 0; row < d; row++) {
     uint32_t u =
-        r->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__ldlt_X_flat
+        r->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__int_ldlt_X_flat
             .m_storage[row * 7 + 0];
     X[row][0] = u2f(u);
     NOCBP_DBG("  row%d: %g (0x%08x)\n", row, X[row][0], u);
@@ -444,13 +444,13 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
       static int last_wrap = -1, last_core = -1, last_ldlt = -1;
       int wrap =
           (int)r
-              ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__state_r;
+              ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__slot_valid_r;
       int core =
           (int)r
               ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__state_r;
       int ldlt =
           (int)r
-              ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__state_r;
+              ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__state_r;
       int prev_core = last_core;
       if (wrap != last_wrap || core != last_core || ldlt != last_ldlt) {
         int acc_state =
@@ -465,11 +465,11 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
                 .__PVT__dim_i,
             acc_state, ldlt,
             (int)r
-                ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__k_r,
+                ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__k_r,
             (int)r
-                ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__i_r,
+                ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__i_r,
             (int)r
-                ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__j_r);
+                ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__j_r);
         last_wrap = wrap;
         last_core = core;
         last_ldlt = ldlt;
@@ -729,7 +729,7 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
                   cycle);
         for (int row = 0; row < 6; row++) {
           uint32_t u =
-              r->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__ldlt_X_flat
+              r->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__int_ldlt_X_flat
                   .m_storage[row * 7 + 0];
           NOCBP_DBG(" %g", u2f(u));
         }

@@ -53,6 +53,13 @@ module gbp_pe
     , output logic sys_start_ready_o
     , input  logic [NODE_ID_W-1:0] sys_start_node_id_i
     , input  logic sys_start_is_factor_i
+    , input  logic sys_range_start_valid_i
+    , output logic sys_range_start_ready_o
+    , input  logic [NODE_ID_W-1:0] sys_range_start_base_node_id_i
+    , input  logic [15:0] sys_range_start_count_i
+    , input  logic sys_range_start_is_factor_i
+    , output logic sys_range_seed_busy_o
+    , output logic sys_range_seed_done_o
     , output logic sys_done_valid_o
     , output logic [NODE_ID_W-1:0] sys_done_node_id_o
     , output logic sys_done_is_factor_o
@@ -332,6 +339,13 @@ module gbp_pe
     ,.start_ready_o(sys_start_ready_o)
     ,.start_node_id_i(sys_start_node_id_i)
     ,.start_is_factor_i(sys_start_is_factor_i)
+    ,.range_start_valid_i(sys_range_start_valid_i)
+    ,.range_start_ready_o(sys_range_start_ready_o)
+    ,.range_start_base_node_id_i(sys_range_start_base_node_id_i)
+    ,.range_start_count_i(sys_range_start_count_i)
+    ,.range_start_is_factor_i(sys_range_start_is_factor_i)
+    ,.range_seed_busy_o(sys_range_seed_busy_o)
+    ,.range_seed_done_o(sys_range_seed_done_o)
     ,.affected_valid_i(ri_affected_valid | local_affected_valid)
     ,.affected_local_id_i(local_affected_valid ? local_affected_node_id : ri_affected_local_id)
     ,.wb_done_i(ctrl_wb_done)

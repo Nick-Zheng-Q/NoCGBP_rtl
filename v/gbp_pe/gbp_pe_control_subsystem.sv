@@ -33,6 +33,17 @@ module gbp_pe_control_subsystem
     output logic                 start_ready_o,
     input  logic [NODE_ID_W-1:0] start_node_id_i,
     input  logic                 start_is_factor_i,
+
+    // Autonomous range seed.  This seeds one contiguous PE-local node-id range
+    // into node_scheduler; compute still uses the normal scheduler/metadata path.
+    input  logic                 range_start_valid_i,
+    output logic                 range_start_ready_o,
+    input  logic [NODE_ID_W-1:0] range_start_base_node_id_i,
+    input  logic [15:0]          range_start_count_i,
+    input  logic                 range_start_is_factor_i,
+    output logic                 range_seed_busy_o,
+    output logic                 range_seed_done_o,
+
     input  logic                 affected_valid_i,
     input  logic [NODE_ID_W-1:0] affected_local_id_i,
 
@@ -142,14 +153,62 @@ module gbp_pe_control_subsystem
   logic sched_affected_ready;
   logic [NODE_ID_W-1:0] sched_affected_id;
   logic sched_affected_is_factor;
+  logic sched_affected_force_legacy;
 
   logic [NUM_NODES-1:0] sched_node_ready;
 
+  logic range_active_r;
+  logic [NODE_ID_W-1:0] range_next_node_r;
+  logic [15:0] range_remaining_r;
+  logic range_is_factor_r;
+  logic range_seed_done_r;
+
+  wire range_issue_w = range_active_r && sched_affected_ready;
+  wire range_accept_w = range_start_valid_i && range_start_ready_o;
+
+  assign range_start_ready_o = !range_active_r && !start_valid_i;
+  assign range_seed_busy_o   = range_active_r;
+  assign range_seed_done_o   = range_seed_done_r;
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      range_active_r <= 1'b0;
+      range_next_node_r <= '0;
+      range_remaining_r <= '0;
+      range_is_factor_r <= 1'b0;
+      range_seed_done_r <= 1'b0;
+    end else begin
+      range_seed_done_r <= 1'b0;
+      if (range_accept_w) begin
+        if (range_start_count_i == 16'd0) begin
+          range_active_r <= 1'b0;
+          range_remaining_r <= '0;
+          range_seed_done_r <= 1'b1;
+        end else begin
+          range_active_r <= 1'b1;
+          range_next_node_r <= range_start_base_node_id_i;
+          range_remaining_r <= range_start_count_i;
+          range_is_factor_r <= range_start_is_factor_i;
+        end
+      end else if (range_issue_w) begin
+        range_next_node_r <= range_next_node_r + NODE_ID_W'(1);
+        range_remaining_r <= range_remaining_r - 16'd1;
+        if (range_remaining_r == 16'd1) begin
+          range_active_r <= 1'b0;
+          range_seed_done_r <= 1'b1;
+        end
+      end
+    end
+  end
+
   assign sched_node_ready = EXPLICIT_START_ONLY ? '0 : node_ready_i;
-  assign sched_affected_valid = start_valid_i || (!EXPLICIT_START_ONLY && affected_valid_i);
-  assign sched_affected_id    = start_valid_i ? start_node_id_i : affected_local_id_i;
-  assign sched_affected_is_factor = start_valid_i ? start_is_factor_i : 1'b0;
-  assign start_ready_o        = sched_affected_ready;
+  assign sched_affected_valid = range_active_r || start_valid_i || (!EXPLICIT_START_ONLY && affected_valid_i);
+  assign sched_affected_id    = range_active_r ? range_next_node_r
+                                : (start_valid_i ? start_node_id_i : affected_local_id_i);
+  assign sched_affected_is_factor = range_active_r ? range_is_factor_r
+                                      : (start_valid_i ? start_is_factor_i : 1'b0);
+  assign sched_affected_force_legacy = range_active_r || start_valid_i;
+  assign start_ready_o        = !range_active_r && sched_affected_ready;
 
   node_scheduler u_node_scheduler (
     .clk_i(clk)
@@ -161,7 +220,7 @@ module gbp_pe_control_subsystem
     ,.affected_ready_o(sched_affected_ready)
     ,.affected_local_id_i(sched_affected_id)
     ,.affected_is_factor_i(sched_affected_is_factor)
-    ,.affected_force_legacy_i(start_valid_i)
+    ,.affected_force_legacy_i(sched_affected_force_legacy)
     ,.sched_ready_i(sched_ready)
     ,.sched_valid_o(sched_valid)
     ,.sched_node_id_o(sched_node_id)

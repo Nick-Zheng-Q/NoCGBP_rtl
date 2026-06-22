@@ -482,3 +482,43 @@ The system test does not dump one large min-to-max SPM span. It builds descripto
 
 - small local 10-node test: load 23 descriptors / 182 words / 296 cycles; dump 23 descriptors / 192 words / 599 cycles.
 - line1000 1D one iteration: load 2015 descriptors / 30000 words / 47015 cycles; dump 2015 descriptors / 30000 words / 92015 cycles.
+
+## 8. PE-local contiguous node range start (implemented V0)
+
+The system top now exposes a PE-local range start path so the host/global control can start many contiguous local node IDs with one command per PE:
+
+```systemverilog
+sys_range_start_valid_i[pe]
+sys_range_start_ready_o[pe]
+sys_range_start_base_node_id_pe{0,1,2,3}_i
+sys_range_start_count_pe{0,1,2,3}_i
+sys_range_start_is_factor_i[pe]
+sys_range_seed_busy_o[pe]
+sys_range_seed_done_o[pe]
+```
+
+Timing rules:
+
+- A range command is accepted on `valid && ready`.
+- After accept, `gbp_pe_control_subsystem` writes one node ID per cycle into the existing `node_scheduler` affected-node input.
+- `range_seed_done_o` means all IDs in the range have been seeded into `node_scheduler`; it does not mean all nodes have finished compute.
+- The normal compute done path is still `sys_done_valid_o` / `sys_done_node_id_*_o`.
+- In the current system top, range-seeded nodes use the same explicit-start scheduler path as the old one-node start command. This keeps factor and variable phases controlled by the existing C++/global control sequence for now.
+
+C++ system test control:
+
+```sh
+NOCBP_USE_PE_RANGE=1 \
+NOCBP_SYNTHETIC_DATASET=/tmp/line1000_1d.yaml \
+NOCBP_DATASET_ITERS=1 NOCBP_REMOTE_FACTORS=1 \
+make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
+```
+
+Observed line1000 dim=1 one-iteration result with range start:
+
+- factor phase: 999 nodes, 1 range wave, 16329 cycles, 16.35 cycles/node
+- variable phase: 999 nodes, 1 range wave, 14553 cycles, 14.57 cycles/node
+- total compute: 30922 cycles, 1998 completed commands, 0.0646 command/cycle
+- compute busy utilization: about 99.7% average across 4 PEs
+
+The cycle count is almost unchanged from the old per-node C++ start loop because line1000 is already compute-bound in this test. The functional change is that host/global control no longer needs to issue 250 start waves per phase when local node IDs are contiguous per PE.
