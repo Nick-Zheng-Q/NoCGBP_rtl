@@ -403,13 +403,13 @@ Preferred slot count with READ and WRITEBACK overlap:
 If factor stage latency is roughly:
 
 ```text
-CAVITY 27 + LDLT 27 + SCHUR 27 + DAMP 27 ≈ 108 cycles
+CAVITY 27 + LDLT 27 + SCHUR 30 + DAMP 27 ≈ 111 cycles
 ```
 
 then two slots impose a slot-count throughput bound of:
 
 ```text
-II >= 108 / 2 ≈ 54 cycles
+II >= 111 / 2 ≈ 55 cycles
 ```
 
 So two slots are useful for a correctness prototype, but they are not enough for the 27-cycle stage-overlap target.
@@ -499,7 +499,9 @@ With alignment, tags, and small skid space:
 
 ```text
 ~1.2KB per factor slot
-2 slots ≈ 2.4KB
+2 slots ≈ 2.4KB for V1a correctness prototype only
+4 slots ≈ 4.8KB before extra banking/debug margin
+5 slots ≈ 6.0KB before extra banking/debug margin
 ```
 
 ### 11.2 Factor Slot Lifetime
@@ -566,7 +568,9 @@ Then a slot can approach:
 
 ```text
 ~1.3KB to 1.5KB per slot
-2 slots ≈ 2.7KB to 3.0KB
+2 slots ≈ 2.7KB to 3.0KB for V1a correctness prototype only
+3 slots ≈ 3.9KB to 4.5KB before extra banking/debug margin
+4 slots ≈ 5.2KB to 6.0KB before extra banking/debug margin
 ```
 
 ### 12.2 Variable Slot Lifetime
@@ -596,6 +600,7 @@ Use two capacity targets.
 ```text
 4KB/PE V1a minimum:
   enough for the two-slot correctness prototype
+  no claim of full 27-cycle stage-overlap II
   not the default target for true stage-overlap pipeline
 
 8KB/PE V1b target:
@@ -686,6 +691,35 @@ CAVITY/DAMP local slices:
 
 The staging slot is the capacity layer; the operand RF is the execution layer. V1 should not implement SCHUR or BEL_MSG as per-scalar staging-SRAM read-modify-write loops.
 
+For variable BEL_MSG, the intended data movement is:
+
+```text
+READ:
+  initialize local acc RF from prior eta/L
+
+BEL_MSG:
+  stream message scalars into 7 or 8 add lanes
+  update local acc RF
+  do not read-modify-write acc eta/L through staging SRAM every scalar
+
+WRITEBACK:
+  write final acc RF contents back to the owning slot or directly to variable state
+```
+
+For SCHUR, the intended data movement is:
+
+```text
+LOAD_EXECUTION_RF:
+  copy L_io_dense / solve_X / output accumulator init from the slot
+
+SCHUR:
+  feed six FMA lanes from the execution RF
+  keep partial sums in execution RF/registers
+
+WRITEBACK_TO_SLOT:
+  write raw_msg to the factor slot for DAMP
+```
+
 Dim=6 input pressure is high:
 
 ```text
@@ -708,7 +742,11 @@ A variable degree=8 dim=6 input stream alone requires:
 Therefore the final pipeline II is:
 
 ```text
-II = max(non_LDLT_compute_II, LDLT_II, SPM_or_staging_bandwidth_II, control_overhead)
+II = max(non_LDLT_compute_II,
+         LDLT_II,
+         SPM_or_staging_bandwidth_II,
+         slot_availability,
+         control_writeback_overhead)
 ```
 
 The 4KB staging buffer hides latency and provides local operand reuse. It does not create unlimited bandwidth. If dim=6 degree=8 becomes the main target, the SPM/staging read bandwidth must be revisited.

@@ -22,6 +22,7 @@
 #include "verilated.h"
 #include "Vmesh_2x2_gbp_system_top.h"
 #include "Vmesh_2x2_gbp_system_top_gbp_pe__pi1.h"
+#include "Vmesh_2x2_gbp_system_top_gbp_compute_core.h"
 
 using namespace std;
 
@@ -305,29 +306,11 @@ static void sample_system_perf(Vmesh_2x2_gbp_system_top* dut) {
       if (!g_perf.pending[pe].front().compute_started) {
         g_perf.prepare_cycles[pending_type]++;
       } else if (pe_model != nullptr) {
-        const unsigned wrapper_state =
-          pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__state_r;
-        const unsigned core_state =
-          pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__state_r;
-        const unsigned ldlt_state =
-          pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__state_r;
+        const unsigned slot_valid =
+          pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__slot_valid_r;
+        const unsigned wrapper_state = (slot_valid == 0) ? 0u : 2u;
         if (wrapper_state < 5) g_perf.wrapper_state_cycles[pending_type][wrapper_state]++;
-        if (core_state < 13) {
-          cur_core_state = int(core_state);
-          g_perf.core_state_cycles[pending_type][core_state]++;
-        }
-        if ((core_state == 5 || core_state == 11) && ldlt_state < 16) {
-          g_perf.ldlt_state_cycles[pending_type][ldlt_state]++;
-        }
-        const unsigned fma_issue =
-          pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__fma_v_i;
-        if (fma_issue != 0) {
-          g_perf.ldlt_fma_issue_cycles[pending_type]++;
-          g_perf.ldlt_fma_lane_issue[pending_type] += __builtin_popcount(fma_issue & 0xFFu);
-        }
-        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_ldlt__DOT__div_in_valid) {
-          g_perf.ldlt_div_issue_cycles[pending_type]++;
-        }
+
       }
     }
 

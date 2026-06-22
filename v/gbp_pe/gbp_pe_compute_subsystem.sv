@@ -210,9 +210,18 @@ module gbp_pe_compute_subsystem
   logic wrapper_done_valid, wrapper_done_ready;
   logic [31:0] wrapper_done_node_id;
   logic [ 3:0] wrapper_done_op;
-  logic done_pending_r;
-  logic [NODE_ID_W-1:0] done_node_id_r;
-  logic done_is_factor_r;
+
+  localparam int DONE_Q_DEPTH = 2;
+  localparam int DONE_Q_IDX_W = 1;
+  logic [DONE_Q_DEPTH-1:0][NODE_ID_W-1:0] done_q_node_id_r;
+  logic [DONE_Q_DEPTH-1:0]                done_q_is_factor_r;
+  logic [DONE_Q_IDX_W-1:0]                done_q_head_r;
+  logic [DONE_Q_IDX_W-1:0]                done_q_tail_r;
+  logic [1:0]                             done_q_count_r;
+  logic                                   done_q_empty_w;
+  logic                                   done_q_full_w;
+  logic                                   done_q_pop_w;
+  logic                                   done_q_push_w;
 
   // Reconstruct writeback_record_t for wb_to_wse_adapter
   always_comb begin
@@ -226,12 +235,14 @@ module gbp_pe_compute_subsystem
     wrapper_wb.payload[i] = wrapper_wb_payload_flat[i*32+:32];
   end
 
-  // Accept one compute command at a time until its writeback commit has been
-  // reported.  The wrapper can finish before write_stream_engine commits the
-  // SPM beat, so allowing another command here can overwrite the single done
-  // context before the previous writeback commit is visible.
-  assign wrapper_cmd_valid = cmd_valid_i && !done_pending_r;
-  assign cmd_ready_o       = wrapper_cmd_ready && !done_pending_r;
+  assign done_q_empty_w     = (done_q_count_r == 2'd0);
+  assign done_q_full_w      = (done_q_count_r == 2'(DONE_Q_DEPTH));
+  assign done_q_pop_w       = wse_done_valid && !done_q_empty_w;
+  assign wrapper_done_ready = !done_q_full_w || done_q_pop_w;
+  assign done_q_push_w      = wrapper_done_valid && wrapper_done_ready;
+
+  assign wrapper_cmd_valid = cmd_valid_i && !done_q_full_w;
+  assign cmd_ready_o       = wrapper_cmd_ready && !done_q_full_w;
 
   // Descriptor FIFO: wrapper issues all operand descriptors up-front; the
   // single operand_stream_assembler consumes them one at a time.
@@ -433,26 +444,42 @@ module gbp_pe_compute_subsystem
   // can safely read SPM immediately after observing done.
   always_ff @(posedge clk) begin
     if (!rst_n) begin
-      done_pending_r <= 1'b0;
-      done_node_id_r <= '0;
-      done_is_factor_r <= 1'b0;
+      done_q_head_r  <= '0;
+      done_q_tail_r  <= '0;
+      done_q_count_r <= '0;
+      for (int i = 0; i < DONE_Q_DEPTH; i++) begin
+        done_q_node_id_r[i]   <= '0;
+        done_q_is_factor_r[i] <= 1'b0;
+      end
     end else begin
-      if (wse_done_valid && done_pending_r) begin
-        done_pending_r <= 1'b0;
+      if (done_q_push_w) begin
+        done_q_node_id_r[done_q_tail_r]   <= NODE_ID_W'(wrapper_done_node_id);
+        done_q_is_factor_r[done_q_tail_r] <= (gbp_op_e'(wrapper_done_op) == OP_MSG_F2V);
       end
-      if (wrapper_done_valid) begin
-        done_pending_r <= 1'b1;
-        done_node_id_r <= NODE_ID_W'(wrapper_done_node_id);
-        done_is_factor_r <= (gbp_op_e'(wrapper_done_op) == OP_MSG_F2V);
-      end
+
+      unique case ({done_q_push_w, done_q_pop_w})
+        2'b10: begin
+          done_q_tail_r  <= done_q_tail_r + DONE_Q_IDX_W'(1);
+          done_q_count_r <= done_q_count_r + 2'd1;
+        end
+        2'b01: begin
+          done_q_head_r  <= done_q_head_r + DONE_Q_IDX_W'(1);
+          done_q_count_r <= done_q_count_r - 2'd1;
+        end
+        2'b11: begin
+          done_q_tail_r <= done_q_tail_r + DONE_Q_IDX_W'(1);
+          done_q_head_r <= done_q_head_r + DONE_Q_IDX_W'(1);
+        end
+        default: begin
+        end
+      endcase
     end
   end
 
   // Done -> legacy completion
-  assign wrapper_done_ready = 1'b1;
-  assign done_valid_o       = wse_done_valid && done_pending_r;
-  assign done_node_id_o     = done_node_id_r;
-  assign done_is_factor_o   = done_is_factor_r;
+  assign done_valid_o       = done_q_pop_w;
+  assign done_node_id_o     = done_q_node_id_r[done_q_head_r];
+  assign done_is_factor_o   = done_q_is_factor_r[done_q_head_r];
   assign batch_done_o       = done_valid_o;
 
   // Unused legacy / V0 ports

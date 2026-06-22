@@ -5,6 +5,9 @@
 
 module gbp_compute_core
   import gbp_op_pkg::*;
+#(
+    parameter bit EXTERNAL_LDLT_P = 1'b0
+)
 (
     input  logic clk_i,
     input  logic reset_i,
@@ -22,7 +25,28 @@ module gbp_compute_core
     // Response channel
     output logic          rsp_valid_o,
     input  logic          rsp_ready_i,
-    output gbp_core_rsp_t rsp_o
+    output gbp_core_rsp_t rsp_o,
+
+    // Optional external LDLT solve port.  When EXTERNAL_LDLT_P=0 these
+    // ports are unused and the core instantiates its own solver.  When
+    // EXTERNAL_LDLT_P=1 the wrapper owns the solver and arbitrates requests
+    // from multiple command slots.
+    output logic                                    ext_ldlt_req_valid_o,
+    input  logic                                    ext_ldlt_req_ready_i,
+    output gbp_dim_e                                ext_ldlt_req_dim_o,
+    output logic [2:0]                              ext_ldlt_req_nrhs_o,
+    output logic [GBP_MAX_PACKED_VAR*32-1:0]        ext_ldlt_req_A_flat_o,
+    output logic [GBP_MAX_VAR_DIM*GBP_MAX_RHS*32-1:0] ext_ldlt_req_B_flat_o,
+    output logic [31:0]                             ext_ldlt_req_diag_lambda_o,
+    output logic [31:0]                             ext_ldlt_req_pivot_eps_o,
+    output logic                                    ext_ldlt_req_regularize_en_o,
+    input  logic                                    ext_ldlt_rsp_valid_i,
+    output logic                                    ext_ldlt_rsp_ready_o,
+    input  logic [GBP_MAX_VAR_DIM*GBP_MAX_RHS*32-1:0] ext_ldlt_rsp_X_flat_i,
+    input  logic                                    ext_ldlt_rsp_fail_i,
+    input  logic                                    ext_ldlt_rsp_regularized_i,
+    input  logic                                    ext_ldlt_rsp_nan_guard_i,
+    input  logic [31:0]                             ext_ldlt_rsp_min_pivot_i
 );
 
   // ----------------------------------------------------------
@@ -210,6 +234,14 @@ module gbp_compute_core
   logic [GBP_MAX_VAR_DIM*GBP_MAX_RHS*32-1:0] ldlt_X_flat;
   logic        ldlt_fail, ldlt_regularized, ldlt_nan_guard;
   logic [31:0] ldlt_min_pivot;
+  logic [GBP_MAX_VAR_DIM*GBP_MAX_RHS*32-1:0] ldlt_X_hold_r;
+  logic        ldlt_fail_hold_r, ldlt_regularized_hold_r, ldlt_nan_guard_hold_r;
+  logic [31:0] ldlt_min_pivot_hold_r;
+  logic int_ldlt_req_ready;
+  logic int_ldlt_rsp_valid;
+  logic [GBP_MAX_VAR_DIM*GBP_MAX_RHS*32-1:0] int_ldlt_X_flat;
+  logic        int_ldlt_fail, int_ldlt_regularized, int_ldlt_nan_guard;
+  logic [31:0] int_ldlt_min_pivot;
 
   // LDLT request muxing between message and belief paths
   gbp_dim_e                              ldlt_req_dim;
@@ -231,28 +263,66 @@ module gbp_compute_core
     end
   end
 
-  ldlt_solve_core u_ldlt (
-      .clk_i              (clk_i),
-      .reset_i            (reset_i),
-      .req_valid_i        (ldlt_req_valid),
-      .req_ready_o        (ldlt_req_ready),
-      .req_dim_i          (ldlt_req_dim),
-      .req_nrhs_i         (ldlt_req_nrhs),
-      .req_A_flat_i       (ldlt_req_A_flat),
-      .req_B_flat_i       (ldlt_req_B_flat),
-      .req_diag_lambda_i  (cmd_r.diag_lambda),
-      .req_pivot_eps_i    (cmd_r.pivot_eps),
-      .req_regularize_en_i(cmd_r.regularize_en),
-      .rsp_valid_o        (ldlt_rsp_valid),
-      .rsp_ready_i        (ldlt_rsp_ready),
-      .rsp_dim_o          (),
-      .rsp_nrhs_o         (),
-      .rsp_X_flat_o       (ldlt_X_flat),
-      .rsp_fail_o         (ldlt_fail),
-      .rsp_regularized_o  (ldlt_regularized),
-      .rsp_nan_guard_o    (ldlt_nan_guard),
-      .rsp_min_pivot_o    (ldlt_min_pivot)
-  );
+  assign ext_ldlt_req_valid_o        = ldlt_req_valid;
+  assign ext_ldlt_req_dim_o          = ldlt_req_dim;
+  assign ext_ldlt_req_nrhs_o         = ldlt_req_nrhs;
+  assign ext_ldlt_req_A_flat_o       = ldlt_req_A_flat;
+  assign ext_ldlt_req_B_flat_o       = ldlt_req_B_flat;
+  assign ext_ldlt_req_diag_lambda_o  = cmd_r.diag_lambda;
+  assign ext_ldlt_req_pivot_eps_o    = cmd_r.pivot_eps;
+  assign ext_ldlt_req_regularize_en_o= cmd_r.regularize_en;
+  assign ext_ldlt_rsp_ready_o        = ldlt_rsp_ready;
+
+  generate
+    if (EXTERNAL_LDLT_P) begin : gen_external_ldlt
+      assign ldlt_req_ready   = ext_ldlt_req_ready_i;
+      assign ldlt_rsp_valid   = ext_ldlt_rsp_valid_i;
+      assign ldlt_X_flat      = ext_ldlt_rsp_X_flat_i;
+      assign ldlt_fail        = ext_ldlt_rsp_fail_i;
+      assign ldlt_regularized = ext_ldlt_rsp_regularized_i;
+      assign ldlt_nan_guard   = ext_ldlt_rsp_nan_guard_i;
+      assign ldlt_min_pivot   = ext_ldlt_rsp_min_pivot_i;
+
+      assign int_ldlt_req_ready   = 1'b0;
+      assign int_ldlt_rsp_valid   = 1'b0;
+      assign int_ldlt_X_flat      = '0;
+      assign int_ldlt_fail        = 1'b0;
+      assign int_ldlt_regularized = 1'b0;
+      assign int_ldlt_nan_guard   = 1'b0;
+      assign int_ldlt_min_pivot   = '0;
+    end else begin : gen_internal_ldlt
+      ldlt_solve_core u_ldlt (
+          .clk_i              (clk_i),
+          .reset_i            (reset_i),
+          .req_valid_i        (ldlt_req_valid),
+          .req_ready_o        (int_ldlt_req_ready),
+          .req_dim_i          (ldlt_req_dim),
+          .req_nrhs_i         (ldlt_req_nrhs),
+          .req_A_flat_i       (ldlt_req_A_flat),
+          .req_B_flat_i       (ldlt_req_B_flat),
+          .req_diag_lambda_i  (cmd_r.diag_lambda),
+          .req_pivot_eps_i    (cmd_r.pivot_eps),
+          .req_regularize_en_i(cmd_r.regularize_en),
+          .rsp_valid_o        (int_ldlt_rsp_valid),
+          .rsp_ready_i        (ldlt_rsp_ready),
+          .rsp_dim_o          (),
+          .rsp_nrhs_o         (),
+          .rsp_X_flat_o       (int_ldlt_X_flat),
+          .rsp_fail_o         (int_ldlt_fail),
+          .rsp_regularized_o  (int_ldlt_regularized),
+          .rsp_nan_guard_o    (int_ldlt_nan_guard),
+          .rsp_min_pivot_o    (int_ldlt_min_pivot)
+      );
+
+      assign ldlt_req_ready   = int_ldlt_req_ready;
+      assign ldlt_rsp_valid   = int_ldlt_rsp_valid;
+      assign ldlt_X_flat      = int_ldlt_X_flat;
+      assign ldlt_fail        = int_ldlt_fail;
+      assign ldlt_regularized = int_ldlt_regularized;
+      assign ldlt_nan_guard   = int_ldlt_nan_guard;
+      assign ldlt_min_pivot   = int_ldlt_min_pivot;
+    end
+  endgenerate
 
   // Schur update unit
   logic schur_valid_i, schur_ready_o, schur_valid_o, schur_ready_i;
@@ -269,7 +339,7 @@ module gbp_compute_core
       .factor_eta_flat_i  (ow_eta_flat),
       .factor_L_ii_flat_i (ow_L_ii_flat),
       .L_io_dense_flat_i  (ow_L_io_flat),
-      .solve_X_flat_i     (ldlt_X_flat),
+      .solve_X_flat_i     (ldlt_X_hold_r),
       .valid_o            (schur_valid_o),
       .ready_i            (schur_ready_i),
       .msg_eta_raw_flat_o (schur_eta_flat),
@@ -419,11 +489,11 @@ module gbp_compute_core
       .acc_L_flat_i              (acc_L_flat),
       .mu_old_flat_i             (mu_old_flat),
       .solve_dim_i               (cmd_r.dim_i),
-      .solve_X_flat_i            (ldlt_X_flat),
-      .solve_fail_i              (ldlt_fail),
-      .solve_regularized_i       (ldlt_regularized),
-      .solve_nan_guard_i         (ldlt_nan_guard),
-      .solve_min_pivot_i         (ldlt_min_pivot),
+      .solve_X_flat_i            (ldlt_X_hold_r),
+      .solve_fail_i              (ldlt_fail_hold_r),
+      .solve_regularized_i       (ldlt_regularized_hold_r),
+      .solve_nan_guard_i         (ldlt_nan_guard_hold_r),
+      .solve_min_pivot_i         (ldlt_min_pivot_hold_r),
       .valid_o                   (brb_valid_o),
       .ready_i                   (brb_ready_i),
       .result_dim_o              (),
@@ -604,9 +674,22 @@ module gbp_compute_core
       rsp_degree_mismatch_r <= 1'b0;
       rsp_stream_error_r <= 1'b0;
       rsp_min_pivot_r <= '0;
+      ldlt_X_hold_r <= '0;
+      ldlt_fail_hold_r <= 1'b0;
+      ldlt_regularized_hold_r <= 1'b0;
+      ldlt_nan_guard_hold_r <= 1'b0;
+      ldlt_min_pivot_hold_r <= '0;
 
       bel_residual_r <= '0;
     end else begin
+      if (ldlt_rsp_valid && ldlt_rsp_ready) begin
+        ldlt_X_hold_r <= ldlt_X_flat;
+        ldlt_fail_hold_r <= ldlt_fail;
+        ldlt_regularized_hold_r <= ldlt_regularized;
+        ldlt_nan_guard_hold_r <= ldlt_nan_guard;
+        ldlt_min_pivot_hold_r <= ldlt_min_pivot;
+      end
+
       case (state_r)
         ST_IDLE: begin
           rsp_valid_o <= 1'b0;
@@ -718,7 +801,7 @@ module gbp_compute_core
         end
 
         ST_BEL_B3_ADAPT: begin
-          if (bsa_req_valid) begin
+          if (bsa_req_valid && ldlt_req_ready) begin
             state_r <= ST_BEL_B4_SOLVE;
           end
         end

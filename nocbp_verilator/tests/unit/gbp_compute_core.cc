@@ -13,6 +13,51 @@
 static int error_count = 0;
 static int test_count  = 0;
 
+struct CoreProfile {
+  bool active = false;
+  uint64_t cycles = 0;
+  uint64_t core_state[16] = {0};
+  uint64_t cav_state[16] = {0};
+  uint64_t schur_state[32] = {0};
+  uint64_t damp_state[16] = {0};
+  uint64_t acc_state[8] = {0};
+  uint64_t brb_state[16] = {0};
+  uint64_t ldlt_state[16] = {0};
+};
+static CoreProfile g_prof;
+
+static void profile_start() {
+  g_prof = CoreProfile{};
+  g_prof.active = true;
+}
+static void profile_stop() { g_prof.active = false; }
+static void profile_sample(Vgbp_compute_core_top* d) {
+  if (!g_prof.active) return;
+  auto* r = d->rootp;
+  g_prof.cycles++;
+  g_prof.core_state[r->gbp_compute_core_top__DOT__u_core__DOT__state_r & 15]++;
+  g_prof.cav_state[r->gbp_compute_core_top__DOT__u_core__DOT__u_cav__DOT__state_r & 15]++;
+  g_prof.schur_state[r->gbp_compute_core_top__DOT__u_core__DOT__u_schur__DOT__state_r & 31]++;
+  g_prof.damp_state[r->gbp_compute_core_top__DOT__u_core__DOT__u_damp__DOT__state_r & 15]++;
+  g_prof.acc_state[r->gbp_compute_core_top__DOT__u_core__DOT__u_acc__DOT__state_r & 7]++;
+  g_prof.brb_state[r->gbp_compute_core_top__DOT__u_core__DOT__u_brb__DOT__state_r & 15]++;
+  g_prof.ldlt_state[r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__state_r & 15]++;
+}
+static void profile_print(const char* name) {
+  std::printf("  PERF %s total_cycles=%llu\n", name, (unsigned long long)g_prof.cycles);
+  const char* core_names[13] = {"IDLE","RSP","MSG_STATIC","MSG_CAVITY","MSG_RHS","MSG_SOLVE","MSG_SCHUR","MSG_DAMP","BEL_PRIOR","BEL_MSG","BEL_ADAPT","BEL_SOLVE","BEL_RESULT"};
+  for (int i = 0; i < 13; i++) if (g_prof.core_state[i])
+    std::printf("    core %-10s %llu\n", core_names[i], (unsigned long long)g_prof.core_state[i]);
+  std::printf("    submodule cavity_active=%llu schur_active=%llu damp_active=%llu acc_active=%llu brb_active=%llu ldlt_active=%llu\n",
+    (unsigned long long)(g_prof.core_state[3]),
+    (unsigned long long)(g_prof.core_state[6]),
+    (unsigned long long)(g_prof.core_state[7]),
+    (unsigned long long)(g_prof.core_state[9]),
+    (unsigned long long)(g_prof.core_state[12]),
+    (unsigned long long)(g_prof.core_state[5] + g_prof.core_state[11]));
+}
+
+
 static void check(bool condition, const char* msg) {
   test_count++;
   if (!condition) {
@@ -33,6 +78,7 @@ static float u2f(uint32_t u) {
 static void tick(Vgbp_compute_core_top* d) {
   d->clk_i = 0; d->eval();
   d->clk_i = 1; d->eval();
+  profile_sample(d);
 }
 
 static void reset(Vgbp_compute_core_top* d) {
@@ -391,6 +437,7 @@ static void test_msg_3x3_identity(Vgbp_compute_core_top* d) {
   reset(d);
   d->rsp_ready_i = 0;
 
+  profile_start();
   issue_cmd(d, OP_MSG_F2V, FACTOR_SE2, DIM_3, DIM_3, 0,
             0xD1D1, 0x3000, 0.0f, 0.0f, 1e-12f, 0, 0);
 
@@ -423,6 +470,8 @@ static void test_msg_3x3_identity(Vgbp_compute_core_top* d) {
   send_operand_stream(d, OST_CAV_OLD_TO_O, cav_old, 0xD1D1);
 
   bool ok = wait_rsp(d, 5000);
+  profile_stop();
+  profile_print("msg_3x3");
   check(ok, "msg 3x3: rsp_valid_o");
   if (!ok) return;
 
@@ -461,6 +510,7 @@ static void test_belief_3x3(Vgbp_compute_core_top* d) {
   reset(d);
   d->rsp_ready_i = 0;
 
+  profile_start();
   issue_cmd(d, OP_BELIEF, FACTOR_SE2, DIM_3, DIM_3, 0,
             0xD2D2, 0x4000, 0.0f, 0.0f, 1e-12f, 0, 2);
 
@@ -490,6 +540,8 @@ static void test_belief_3x3(Vgbp_compute_core_top* d) {
   send_operand_beat(d, OST_BELIEF_MSG, msg_beat, 1, 0xD2D2, 1);
 
   bool ok = wait_rsp(d, 5000);
+  profile_stop();
+  profile_print("belief_3x3_degree2");
   check(ok, "belief 3x3: rsp_valid_o");
   if (!ok) return;
 
@@ -527,6 +579,7 @@ static void test_belief_6x6_identity(Vgbp_compute_core_top* d) {
   d->rsp_ready_i = 0;
 
   // dim_i=2 -> DIM_6; factor type does not matter for OP_BELIEF.
+  profile_start();
   issue_cmd(d, OP_BELIEF, FACTOR_SE3, DIM_6, DIM_6, 0,
             0xD6D6, 0x5000, 0.0f, 0.0f, 1e-12f, 0, 0);
 
@@ -544,6 +597,8 @@ static void test_belief_6x6_identity(Vgbp_compute_core_top* d) {
   send_operand_stream(d, OST_BELIEF_PRIOR, prior, 0xD6D6);
 
   bool ok = wait_rsp(d, 5000);
+  profile_stop();
+  profile_print("belief_6x6_degree0");
   check(ok, "belief 6x6: rsp_valid_o");
   if (!ok) return;
 
@@ -573,6 +628,50 @@ static void test_belief_6x6_identity(Vgbp_compute_core_top* d) {
     check(std::fabs(mu[i] - float(i + 1)) < 0.05f, "belief 6x6: mu=eta");
   check(std::fabs(residual - 91.0f) < 0.5f, "belief 6x6: residual=91");
 
+  consume_rsp(d);
+}
+
+
+// ============================================================
+static void test_msg_6x6_identity_perf(Vgbp_compute_core_top* d) {
+  std::printf("\n=== OP_MSG_F2V 6x6 identity perf ===\n");
+  reset(d);
+  d->rsp_ready_i = 0;
+
+  profile_start();
+  issue_cmd(d, OP_MSG_F2V, FACTOR_SE3, DIM_6, DIM_6, 0,
+            0xD7D7, 0x7000, 0.0f, 0.0f, 1e-12f, 0, 0);
+
+  const int dim = 6;
+  std::vector<uint32_t> stat;
+  for (int i = 0; i < dim; i++) stat.push_back(f2u(i == 0 ? 1.0f : 0.0f));
+  for (int row = 0; row < dim; row++)
+    for (int col = row; col < dim; col++)
+      stat.push_back(f2u((row == col) ? 1.0f : 0.0f));
+  for (int r = 0; r < dim; r++)
+    for (int c = 0; c < dim; c++)
+      stat.push_back(f2u((r == c) ? 1.0f : 0.0f));
+  for (int i = 0; i < dim; i++) stat.push_back(f2u(0.0f));
+  for (int i = 0; i < dim * (dim + 1) / 2; i++) stat.push_back(f2u(0.0f));
+  send_operand_stream(d, OST_MSG_STATIC, stat, 0xD7D7);
+
+  std::vector<uint32_t> cav;
+  for (int i = 0; i < dim; i++) cav.push_back(f2u(i == 0 ? 1.0f : 0.0f));
+  for (int row = 0; row < dim; row++)
+    for (int col = row; col < dim; col++)
+      cav.push_back(f2u((row == col) ? 1.0f : 0.0f));
+  send_operand_stream(d, OST_CAV_FACTOR_O, cav, 0xD7D7);
+  send_operand_stream(d, OST_CAV_BELIEF_O, cav, 0xD7D7);
+  std::vector<uint32_t> cav_old(27, f2u(0.0f));
+  send_operand_stream(d, OST_CAV_OLD_TO_O, cav_old, 0xD7D7);
+
+  bool ok = wait_rsp(d, 10000);
+  profile_stop();
+  profile_print("msg_6x6_identity");
+  check(ok, "msg 6x6: rsp_valid_o");
+  if (!ok) return;
+  check(d->rsp_fail_o == 0, "msg 6x6: fail=0");
+  check(d->rsp_stream_error_o == 0, "msg 6x6: stream_error=0");
   consume_rsp(d);
 }
 
@@ -675,6 +774,7 @@ int run_test(int argc, char** argv) {
   test_msg_3x3_identity(dut);
   test_belief_3x3(dut);
   test_belief_6x6_identity(dut);
+  test_msg_6x6_identity_perf(dut);
   test_msg_damped(dut);
   test_belief_degree_mismatch(dut);
 
