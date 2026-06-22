@@ -20,6 +20,42 @@ module mesh_2x2_gbp_system_top (
   , output logic [gbp_pkg::NODE_ID_W-1:0] sys_done_node_id_pe3_o
   , output logic [3:0] sys_done_is_factor_o
 
+  // Shared 4PE DMA descriptor and AXI BFM interface.
+  , input  logic        dma_desc_valid_i
+  , output logic        dma_desc_ready_o
+  , input  logic        dma_desc_direction_i
+  , input  logic [1:0]  dma_desc_pe_id_i
+  , input  logic [31:0] dma_desc_dram_addr_i
+  , input  logic [gbp_pkg::SPM_ADDR_W-1:0] dma_desc_spm_addr_i
+  , input  logic [15:0] dma_desc_length_words_i
+  , input  logic [7:0]  dma_desc_tag_i
+  , output logic        dma_busy_o
+  , output logic        dma_done_valid_o
+  , output logic [7:0]  dma_done_tag_o
+  , output logic [1:0]  dma_done_pe_id_o
+  , output logic        dma_error_o
+  , output logic [31:0] dma_axi_araddr_o
+  , output logic [7:0]  dma_axi_arlen_o
+  , output logic [2:0]  dma_axi_arsize_o
+  , output logic        dma_axi_arvalid_o
+  , input  logic        dma_axi_arready_i
+  , input  logic [63:0] dma_axi_rdata_i
+  , input  logic        dma_axi_rvalid_i
+  , output logic        dma_axi_rready_o
+  , input  logic        dma_axi_rlast_i
+  , output logic [31:0] dma_axi_awaddr_o
+  , output logic [7:0]  dma_axi_awlen_o
+  , output logic [2:0]  dma_axi_awsize_o
+  , output logic        dma_axi_awvalid_o
+  , input  logic        dma_axi_awready_i
+  , output logic [63:0] dma_axi_wdata_o
+  , output logic [7:0]  dma_axi_wstrb_o
+  , output logic        dma_axi_wlast_o
+  , output logic        dma_axi_wvalid_o
+  , input  logic        dma_axi_wready_i
+  , input  logic        dma_axi_bvalid_i
+  , output logic        dma_axi_bready_o
+
   // NoC link observation (one per PE)
   , output logic [link_sif_width_lp-1:0] pe0_link_sif_o
   , output logic [link_sif_width_lp-1:0] pe1_link_sif_o
@@ -120,6 +156,16 @@ module mesh_2x2_gbp_system_top (
   logic [3:0][gbp_pkg::NODE_ID_W-1:0] sys_start_node_id_i;
   logic [3:0][gbp_pkg::NODE_ID_W-1:0] sys_done_node_id_o;
 
+  logic [3:0] dma_spm_rd_valid;
+  logic [3:0] dma_spm_rd_ready;
+  logic [3:0][gbp_pkg::SPM_ADDR_W-1:0] dma_spm_rd_addr;
+  logic [3:0][gbp_pkg::BEAT_BITS-1:0] dma_spm_rd_data;
+  logic [3:0] dma_spm_wr_valid;
+  logic [3:0] dma_spm_wr_ready;
+  logic [3:0][gbp_pkg::SPM_ADDR_W-1:0] dma_spm_wr_addr;
+  logic [3:0][gbp_pkg::BEAT_BITS-1:0] dma_spm_wr_data;
+  logic [3:0][gbp_pkg::WSTRB_W-1:0] dma_spm_wr_wstrb;
+
   assign sys_start_node_id_i[0] = sys_start_node_id_pe0_i;
   assign sys_start_node_id_i[1] = sys_start_node_id_pe1_i;
   assign sys_start_node_id_i[2] = sys_start_node_id_pe2_i;
@@ -170,6 +216,15 @@ module mesh_2x2_gbp_system_top (
         ,.sys_done_valid_o(sys_done_valid_o[pe_idx])
         ,.sys_done_node_id_o(sys_done_node_id_o[pe_idx])
         ,.sys_done_is_factor_o(sys_done_is_factor_o[pe_idx])
+        ,.dma_spm_rd_valid_i(dma_spm_rd_valid[pe_idx])
+        ,.dma_spm_rd_ready_o(dma_spm_rd_ready[pe_idx])
+        ,.dma_spm_rd_addr_i(dma_spm_rd_addr[pe_idx])
+        ,.dma_spm_rd_data_o(dma_spm_rd_data[pe_idx])
+        ,.dma_spm_wr_valid_i(dma_spm_wr_valid[pe_idx])
+        ,.dma_spm_wr_ready_o(dma_spm_wr_ready[pe_idx])
+        ,.dma_spm_wr_addr_i(dma_spm_wr_addr[pe_idx])
+        ,.dma_spm_wr_data_i(dma_spm_wr_data[pe_idx])
+        ,.dma_spm_wr_wstrb_i(dma_spm_wr_wstrb[pe_idx])
       );
 
       assign dbg_tx_fetch_req_valid_o[pe_idx] = pe.tx_fetch_req_valid;
@@ -316,4 +371,58 @@ module mesh_2x2_gbp_system_top (
       .x_cord_width_p(x_cord_width_p), .y_cord_width_p(y_cord_width_p)
     ) tie_south (.clk_i(clk), .reset_i(reset_i), .link_sif_i(tie_south_li[i]), .link_sif_o(tie_south_lo[i]));
   end
+
+  dma_engine #(
+    .NUM_PE(4),
+    .SPM_ADDR_W(gbp_pkg::SPM_ADDR_W),
+    .AXI_ADDR_W(32),
+    .AXI_DATA_W(64),
+    .TAG_W(8)
+  ) u_dma (
+    .clk_i(clk),
+    .rst_n_i(rst_n),
+    .desc_valid_i(dma_desc_valid_i),
+    .desc_ready_o(dma_desc_ready_o),
+    .desc_direction_i(dma_desc_direction_i),
+    .desc_pe_id_i(dma_desc_pe_id_i),
+    .desc_dram_addr_i(dma_desc_dram_addr_i),
+    .desc_spm_addr_i(dma_desc_spm_addr_i),
+    .desc_length_words_i(dma_desc_length_words_i),
+    .desc_tag_i(dma_desc_tag_i),
+    .busy_o(dma_busy_o),
+    .done_valid_o(dma_done_valid_o),
+    .done_tag_o(dma_done_tag_o),
+    .done_pe_id_o(dma_done_pe_id_o),
+    .error_o(dma_error_o),
+    .axi_araddr_o(dma_axi_araddr_o),
+    .axi_arlen_o(dma_axi_arlen_o),
+    .axi_arsize_o(dma_axi_arsize_o),
+    .axi_arvalid_o(dma_axi_arvalid_o),
+    .axi_arready_i(dma_axi_arready_i),
+    .axi_rdata_i(dma_axi_rdata_i),
+    .axi_rvalid_i(dma_axi_rvalid_i),
+    .axi_rready_o(dma_axi_rready_o),
+    .axi_rlast_i(dma_axi_rlast_i),
+    .axi_awaddr_o(dma_axi_awaddr_o),
+    .axi_awlen_o(dma_axi_awlen_o),
+    .axi_awsize_o(dma_axi_awsize_o),
+    .axi_awvalid_o(dma_axi_awvalid_o),
+    .axi_awready_i(dma_axi_awready_i),
+    .axi_wdata_o(dma_axi_wdata_o),
+    .axi_wstrb_o(dma_axi_wstrb_o),
+    .axi_wlast_o(dma_axi_wlast_o),
+    .axi_wvalid_o(dma_axi_wvalid_o),
+    .axi_wready_i(dma_axi_wready_i),
+    .axi_bvalid_i(dma_axi_bvalid_i),
+    .axi_bready_o(dma_axi_bready_o),
+    .spm_rd_valid_o(dma_spm_rd_valid),
+    .spm_rd_ready_i(dma_spm_rd_ready),
+    .spm_rd_addr_o(dma_spm_rd_addr),
+    .spm_rd_data_i(dma_spm_rd_data),
+    .spm_wr_valid_o(dma_spm_wr_valid),
+    .spm_wr_ready_i(dma_spm_wr_ready),
+    .spm_wr_addr_o(dma_spm_wr_addr),
+    .spm_wr_data_o(dma_spm_wr_data),
+    .spm_wr_wstrb_o(dma_spm_wr_wstrb)
+  );
 endmodule

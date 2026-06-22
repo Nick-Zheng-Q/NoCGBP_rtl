@@ -1,0 +1,3 @@
+top: dma_memory_tile_top
+top_sv: tops/unit/dma_memory_tile_top.sv
+rtl_f: tests/unit/dma_memory_tile.f

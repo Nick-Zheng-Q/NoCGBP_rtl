@@ -33,7 +33,15 @@ static constexpr int kRowsPerBank   = 4096;
 static constexpr int kBankWords     = kRowsPerBank * kWordsPerBeat;
 
 static array<array<vector<uint32_t>, kNumBanks>, kNumPEs> g_dpi_bank_mem;
+static array<array<vector<uint32_t>, kNumBanks>, kNumPEs> g_loader_bank_mem;
 static array<array<vector<uint8_t>, kNumBanks>, kNumPEs> g_spm_written;
+static bool g_loader_spm_active = false;
+static vector<uint64_t> g_dma_dram;
+static bool g_dma_read_pending = false;
+static uint64_t g_dma_read_data = 0;
+static uint32_t g_dma_write_addr = 0;
+static uint64_t g_dma_load_cycles = 0;
+static uint64_t g_dma_dump_cycles = 0;
 static gbp_system_debug::EventTrace g_event_trace;
 static uint64_t g_cycle = 0;
 
@@ -113,6 +121,23 @@ struct SystemPerf {
   uint64_t ldlt_fma_issue_cycles[2]{};
   uint64_t ldlt_fma_lane_issue[2]{};
   uint64_t ldlt_div_issue_cycles[2]{};
+  uint64_t cavity_add_issue_cycles[2]{};
+  uint64_t cavity_add_lane_issue[2]{};
+  uint64_t belief_msg_add_issue_cycles[2]{};
+  uint64_t belief_msg_add_lane_issue[2]{};
+  uint64_t schur_fma_issue_cycles[2]{};
+  uint64_t schur_fma_lane_issue[2]{};
+  uint64_t damp_sub_issue_cycles[2]{};
+  uint64_t damp_fma_issue_cycles[2]{};
+  uint64_t belief_result_sub_issue_cycles[2]{};
+  uint64_t belief_result_mul_issue_cycles[2]{};
+  uint64_t belief_result_add_issue_cycles[2]{};
+  uint64_t ldlt_scalar_add_issue_cycles[2]{};
+  uint64_t ldlt_scalar_mul_issue_cycles[2]{};
+  uint64_t ldlt_vec_add_issue_cycles[2]{};
+  uint64_t ldlt_vec_add_lane_issue[2]{};
+  uint64_t ldlt_vec_mul_issue_cycles[2]{};
+  uint64_t ldlt_vec_mul_lane_issue[2]{};
   uint64_t no_command_cycles[kNumPEs]{};
   std::deque<CommandStartPerf> pending[kNumPEs];
 
@@ -125,6 +150,8 @@ static array<vector<DoneEvent>, kNumPEs> g_done_log;
 static uint32_t f2u(float f) { union { float f; uint32_t u; } c; c.f = f; return c.u; }
 static float u2f(uint32_t u) { union { float f; uint32_t u; } c; c.u = u; return c.f; }
 static bool float_eq(float a, float b, float eps = 0.04f) { return std::fabs(a - b) <= eps; }
+static bool use_dma_load_path() { return std::getenv("NOCBP_USE_DMA_LOAD") != nullptr; }
+static bool use_dma_dump_path() { return std::getenv("NOCBP_USE_DMA_DUMP") != nullptr; }
 
 static bool resolve_pe_and_bank_from_scope(int& pe, int& bank) {
   svScope scope = svGetScope();
@@ -192,7 +219,8 @@ static uint32_t get_packed18(const VlWide<3>& w, int idx) {
   return uint32_t(v & 0x3FFFFu);
 }
 
-static uint32_t get_packed18_from4(const VlWide<4>& w, int idx) {
+template <size_t N>
+static uint32_t get_packed18_from_wide(const VlWide<N>& w, int idx) {
   const int bit = idx * 18;
   const int word = bit / 32;
   const int off = bit % 32;
@@ -311,6 +339,59 @@ static void sample_system_perf(Vmesh_2x2_gbp_system_top* dut) {
         const unsigned wrapper_state = (slot_valid == 0) ? 0u : 2u;
         if (wrapper_state < 5) g_perf.wrapper_state_cycles[pending_type][wrapper_state]++;
 
+        cur_core_state = pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__state_r;
+        if (cur_core_state >= 0 && cur_core_state < 13)
+          g_perf.core_state_cycles[pending_type][cur_core_state]++;
+
+        const unsigned ldlt_state = pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__state_r;
+        if (ldlt_state < 16) g_perf.ldlt_state_cycles[pending_type][ldlt_state]++;
+
+        const uint32_t cav_issue = pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_cav__DOT__fp_v_i & 0xFFu;
+        if (cav_issue != 0u) {
+          g_perf.cavity_add_issue_cycles[pending_type]++;
+          g_perf.cavity_add_lane_issue[pending_type] += __builtin_popcount(cav_issue);
+        }
+        const uint32_t acc_issue = pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_acc__DOT__fp_v_i & 0xFFu;
+        if (acc_issue != 0u) {
+          g_perf.belief_msg_add_issue_cycles[pending_type]++;
+          g_perf.belief_msg_add_lane_issue[pending_type] += __builtin_popcount(acc_issue);
+        }
+        const uint32_t schur_issue = pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__fma_v_i & 0x7u;
+        if (schur_issue != 0u) {
+          g_perf.schur_fma_issue_cycles[pending_type]++;
+          g_perf.schur_fma_lane_issue[pending_type] += __builtin_popcount(schur_issue);
+        }
+        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_damp__DOT__sub_v_i)
+          g_perf.damp_sub_issue_cycles[pending_type]++;
+        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_damp__DOT__fma_v_i)
+          g_perf.damp_fma_issue_cycles[pending_type]++;
+        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_brb__DOT__sub_v_i)
+          g_perf.belief_result_sub_issue_cycles[pending_type]++;
+        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_brb__DOT__mul_v_i)
+          g_perf.belief_result_mul_issue_cycles[pending_type]++;
+        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_brb__DOT__add_v_i)
+          g_perf.belief_result_add_issue_cycles[pending_type]++;
+        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__add_v_i)
+          g_perf.ldlt_scalar_add_issue_cycles[pending_type]++;
+        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__mul_v_i)
+          g_perf.ldlt_scalar_mul_issue_cycles[pending_type]++;
+        const uint32_t ldlt_add_vec = pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__add_vec_v_i & 0x7Fu;
+        if (ldlt_add_vec != 0u) {
+          g_perf.ldlt_vec_add_issue_cycles[pending_type]++;
+          g_perf.ldlt_vec_add_lane_issue[pending_type] += __builtin_popcount(ldlt_add_vec);
+        }
+        const uint32_t ldlt_mul_vec = pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__mul_vec_v_i & 0x7Fu;
+        if (ldlt_mul_vec != 0u) {
+          g_perf.ldlt_vec_mul_issue_cycles[pending_type]++;
+          g_perf.ldlt_vec_mul_lane_issue[pending_type] += __builtin_popcount(ldlt_mul_vec);
+        }
+        const uint32_t ldlt_fma = pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__fma_v_i & 0xFFu;
+        if (ldlt_fma != 0u) {
+          g_perf.ldlt_fma_issue_cycles[pending_type]++;
+          g_perf.ldlt_fma_lane_issue[pending_type] += __builtin_popcount(ldlt_fma);
+        }
+        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__div_in_valid)
+          g_perf.ldlt_div_issue_cycles[pending_type]++;
       }
     }
 
@@ -359,9 +440,9 @@ static void sample_system_perf(Vmesh_2x2_gbp_system_top* dut) {
         if (pe_model != nullptr) {
           const uint32_t comp_bank = (pe_model->comp_spm_rd0_addr >> 1) & 0x7u;
           const uint32_t mem_valid = pe_model->__PVT__mem_rd_valid;
-          const uint32_t ctrl_addr = get_packed18_from4(pe_model->__PVT__mem_rd_addr, 0);
-          const uint32_t pull_addr = get_packed18_from4(pe_model->__PVT__mem_rd_addr, 4);
-          const uint32_t ri_addr = get_packed18_from4(pe_model->__PVT__mem_rd_addr, 6);
+          const uint32_t ctrl_addr = get_packed18_from_wide(pe_model->__PVT__mem_rd_addr, 0);
+          const uint32_t pull_addr = get_packed18_from_wide(pe_model->__PVT__mem_rd_addr, 4);
+          const uint32_t ri_addr = get_packed18_from_wide(pe_model->__PVT__mem_rd_addr, 6);
           if ((mem_valid & (1u << 0)) && (((ctrl_addr >> 1) & 0x7u) == comp_bank)) {
             g_perf.comp_rd_wait_ctrl_same_bank[pe]++;
             explained = true;
@@ -540,15 +621,74 @@ static void monitor_remote_debug(Vmesh_2x2_gbp_system_top* dut) {
   }
 }
 
+
+static uint32_t word_addr_from_bank_index(int bank, uint32_t bank_word_addr) {
+  const uint32_t row = bank_word_addr >> 1;
+  const uint32_t word_in_row = bank_word_addr & 1u;
+  return (row << 4) | (uint32_t(bank & 0x7) << 1) | word_in_row;
+}
+
+static uint32_t loader_read_word_direct(int pe, uint32_t word_addr) {
+  uint32_t bank = (word_addr >> 1) & 0x7;
+  uint32_t row = word_addr >> 4;
+  uint32_t word_in_row = word_addr & 0x1;
+  uint32_t bank_word_addr = row * 2 + word_in_row;
+  if (bank_word_addr < g_loader_bank_mem[pe][bank].size()) return g_loader_bank_mem[pe][bank][bank_word_addr];
+  return 0;
+}
+
+static void dma_bfm_pre_eval(Vmesh_2x2_gbp_system_top* dut) {
+  dut->dma_axi_arready_i = 1;
+  dut->dma_axi_awready_i = 1;
+  dut->dma_axi_wready_i = 1;
+  dut->dma_axi_bvalid_i = 1;
+  dut->dma_axi_rlast_i = 1;
+  dut->dma_axi_rvalid_i = g_dma_read_pending ? 1 : 0;
+  dut->dma_axi_rdata_i = g_dma_read_pending ? g_dma_read_data : 0;
+}
+
+static void dma_bfm_post_eval(Vmesh_2x2_gbp_system_top* dut, bool ar_fire, bool r_fire, bool aw_fire, bool w_fire) {
+  bool next_pending = g_dma_read_pending;
+  uint64_t next_data = g_dma_read_data;
+  if (r_fire) next_pending = false;
+  if (ar_fire) {
+    const uint32_t idx = dut->dma_axi_araddr_o >> 3;
+    next_data = idx < g_dma_dram.size() ? g_dma_dram[idx] : 0;
+    next_pending = true;
+  }
+  if (aw_fire) g_dma_write_addr = dut->dma_axi_awaddr_o;
+  if (w_fire) {
+    const uint32_t idx = g_dma_write_addr >> 3;
+    if (idx >= g_dma_dram.size()) g_dma_dram.resize(idx + 1, 0);
+    uint64_t old = g_dma_dram[idx];
+    uint64_t data = dut->dma_axi_wdata_o;
+    uint8_t strobe = dut->dma_axi_wstrb_o;
+    for (int b = 0; b < 8; ++b) {
+      if (strobe & (1u << b)) {
+        old = (old & ~(0xFFULL << (8 * b))) | (data & (0xFFULL << (8 * b)));
+      }
+    }
+    g_dma_dram[idx] = old;
+  }
+  g_dma_read_pending = next_pending;
+  g_dma_read_data = next_data;
+}
+
 static inline void tick(Vmesh_2x2_gbp_system_top* dut) {
   dut->clk = 0;
+  dma_bfm_pre_eval(dut);
   dut->eval();
+  const bool ar_fire = dut->dma_axi_arvalid_o && dut->dma_axi_arready_i;
+  const bool r_fire = dut->dma_axi_rvalid_i && dut->dma_axi_rready_o;
+  const bool aw_fire = dut->dma_axi_awvalid_o && dut->dma_axi_awready_i;
+  const bool w_fire = dut->dma_axi_wvalid_o && dut->dma_axi_wready_i;
   g_event_trace.set_cycle(g_cycle);
   monitor_start_accepts(dut);
   sample_system_perf(dut);
   monitor_remote_debug(dut);
   dut->clk = 1;
   dut->eval();
+  dma_bfm_post_eval(dut, ar_fire, r_fire, aw_fire, w_fire);
   monitor_done_events(dut);
   ++g_cycle;
 }
@@ -560,6 +700,20 @@ static void clear_dut_inputs(Vmesh_2x2_gbp_system_top* dut) {
   dut->sys_start_node_id_pe1_i = 0;
   dut->sys_start_node_id_pe2_i = 0;
   dut->sys_start_node_id_pe3_i = 0;
+  dut->dma_desc_valid_i = 0;
+  dut->dma_desc_direction_i = 0;
+  dut->dma_desc_pe_id_i = 0;
+  dut->dma_desc_dram_addr_i = 0;
+  dut->dma_desc_spm_addr_i = 0;
+  dut->dma_desc_length_words_i = 0;
+  dut->dma_desc_tag_i = 0;
+  dut->dma_axi_arready_i = 1;
+  dut->dma_axi_rdata_i = 0;
+  dut->dma_axi_rvalid_i = 0;
+  dut->dma_axi_rlast_i = 1;
+  dut->dma_axi_awready_i = 1;
+  dut->dma_axi_wready_i = 1;
+  dut->dma_axi_bvalid_i = 1;
 }
 
 static void reset_dut(Vmesh_2x2_gbp_system_top* dut, int cycles = 10) {
@@ -611,8 +765,9 @@ static void spm_write_word(int pe, uint32_t word_addr, uint32_t data) {
   uint32_t row = word_addr >> 4;
   uint32_t word_in_row = word_addr & 0x1;
   uint32_t bank_word_addr = row * 2 + word_in_row;
-  if (bank_word_addr < g_dpi_bank_mem[pe][bank].size()) {
-    g_dpi_bank_mem[pe][bank][bank_word_addr] = data;
+  auto& target = g_loader_spm_active ? g_loader_bank_mem : g_dpi_bank_mem;
+  if (bank_word_addr < target[pe][bank].size()) {
+    target[pe][bank][bank_word_addr] = data;
     g_spm_written[pe][bank][bank_word_addr] = 1;
   }
 }
@@ -622,7 +777,8 @@ static uint32_t spm_read_word(int pe, uint32_t word_addr) {
   uint32_t row = word_addr >> 4;
   uint32_t word_in_row = word_addr & 0x1;
   uint32_t bank_word_addr = row * 2 + word_in_row;
-  if (bank_word_addr < g_dpi_bank_mem[pe][bank].size()) return g_dpi_bank_mem[pe][bank][bank_word_addr];
+  const auto& source = g_loader_spm_active ? g_loader_bank_mem : g_dpi_bank_mem;
+  if (bank_word_addr < source[pe][bank].size()) return source[pe][bank][bank_word_addr];
   return 0;
 }
 
@@ -1172,6 +1328,36 @@ static uint64_t sum4(const uint64_t v[kNumPEs]) {
   return s;
 }
 
+static void print_resource_util(const char* label,
+                                uint64_t issue_cycles,
+                                uint64_t lane_issues,
+                                uint64_t available_cycles,
+                                int lanes) {
+  const double avg_lanes_when_issued = issue_cycles ? double(lane_issues) / double(issue_cycles) : 0.0;
+  const double util_in_window = (available_cycles && lanes > 0)
+      ? 100.0 * double(lane_issues) / double(available_cycles * uint64_t(lanes))
+      : 0.0;
+  printf("    %-24s issue_cycles=%llu lane_issues=%llu avg_lanes/issue=%.2f util_in_window=%.2f%% window_cycles=%llu lanes=%d\n",
+         label,
+         static_cast<unsigned long long>(issue_cycles),
+         static_cast<unsigned long long>(lane_issues),
+         avg_lanes_when_issued,
+         util_in_window,
+         static_cast<unsigned long long>(available_cycles),
+         lanes);
+}
+
+static void print_single_lane_util(const char* label,
+                                   uint64_t issue_cycles,
+                                   uint64_t available_cycles) {
+  const double util_in_window = available_cycles ? 100.0 * double(issue_cycles) / double(available_cycles) : 0.0;
+  printf("    %-24s issue_cycles=%llu util_in_window=%.2f%% window_cycles=%llu lanes=1\n",
+         label,
+         static_cast<unsigned long long>(issue_cycles),
+         util_in_window,
+         static_cast<unsigned long long>(available_cycles));
+}
+
 static void print_latency_perf(const char* label, const LatencyPerf& p) {
   printf("  latency %-10s count=%llu avg=%.2f min=%llu max=%llu\n",
          label,
@@ -1342,15 +1528,33 @@ static void print_system_perf_summary(const SystemPerf& p) {
              ideal_speedup);
     }
 
+    printf("    compute_resource_utilization:\n");
+    print_resource_util("cavity_addsub_8lane", p.cavity_add_issue_cycles[t],
+                        p.cavity_add_lane_issue[t], p.core_state_cycles[t][3], 8);
+    print_resource_util("belief_msg_add_8lane", p.belief_msg_add_issue_cycles[t],
+                        p.belief_msg_add_lane_issue[t], p.core_state_cycles[t][9], 8);
+    print_resource_util("schur_fma_3lane", p.schur_fma_issue_cycles[t],
+                        p.schur_fma_lane_issue[t], p.core_state_cycles[t][6], 3);
+    print_single_lane_util("damp_sub", p.damp_sub_issue_cycles[t], p.core_state_cycles[t][7]);
+    print_single_lane_util("damp_fma", p.damp_fma_issue_cycles[t], p.core_state_cycles[t][7]);
+    print_single_lane_util("belief_result_sub", p.belief_result_sub_issue_cycles[t], p.core_state_cycles[t][12]);
+    print_single_lane_util("belief_result_mul", p.belief_result_mul_issue_cycles[t], p.core_state_cycles[t][12]);
+    print_single_lane_util("belief_result_add", p.belief_result_add_issue_cycles[t], p.core_state_cycles[t][12]);
+
     print_cycle_breakdown((std::string(type) + " ldlt states").c_str(),
                           p.ldlt_state_cycles[t], ldlt_names, 16);
-    printf("    ldlt_fma_issue_cycles=%llu ldlt_fma_lane_issues=%llu ldlt_div_issue_cycles=%llu\n",
-           static_cast<unsigned long long>(p.ldlt_fma_issue_cycles[t]),
-           static_cast<unsigned long long>(p.ldlt_fma_lane_issue[t]),
-           static_cast<unsigned long long>(p.ldlt_div_issue_cycles[t]));
+    const uint64_t ldlt_window = p.core_state_cycles[t][5] + p.core_state_cycles[t][11];
+    printf("    ldlt_resource_utilization:\n");
+    print_single_lane_util("ldlt_scalar_add", p.ldlt_scalar_add_issue_cycles[t], ldlt_window);
+    print_single_lane_util("ldlt_scalar_mul", p.ldlt_scalar_mul_issue_cycles[t], ldlt_window);
+    print_resource_util("ldlt_vec_add_7lane", p.ldlt_vec_add_issue_cycles[t],
+                        p.ldlt_vec_add_lane_issue[t], ldlt_window, 7);
+    print_resource_util("ldlt_vec_mul_7lane", p.ldlt_vec_mul_issue_cycles[t],
+                        p.ldlt_vec_mul_lane_issue[t], ldlt_window, 7);
+    print_resource_util("ldlt_fma_8lane", p.ldlt_fma_issue_cycles[t],
+                        p.ldlt_fma_lane_issue[t], ldlt_window, 8);
+    print_single_lane_util("ldlt_div", p.ldlt_div_issue_cycles[t], ldlt_window);
   }
-  printf("  NOTE: compute utilization here is command-to-done busy time of each PE compute path. "
-         "FMA-lane utilization needs additional RTL probes inside the compute core.\n");
 }
 
 static int issue_node_list_by_pe(Vmesh_2x2_gbp_system_top* dut,
@@ -1407,6 +1611,184 @@ static int issue_node_list_by_pe(Vmesh_2x2_gbp_system_top* dut,
   return 0;
 }
 
+
+static int issue_dma_descriptor(Vmesh_2x2_gbp_system_top* dut, bool direction, int pe,
+                                uint32_t dram_addr, uint32_t spm_addr, uint16_t words, uint8_t tag) {
+  dut->dma_desc_valid_i = 1;
+  dut->dma_desc_direction_i = direction ? 1 : 0;
+  dut->dma_desc_pe_id_i = pe;
+  dut->dma_desc_dram_addr_i = dram_addr;
+  dut->dma_desc_spm_addr_i = spm_addr;
+  dut->dma_desc_length_words_i = words;
+  dut->dma_desc_tag_i = tag;
+  for (int i = 0; i < 1000; ++i) {
+    if (dut->dma_desc_ready_o) {
+      tick(dut);
+      dut->dma_desc_valid_i = 0;
+      return 0;
+    }
+    tick(dut);
+  }
+  dut->dma_desc_valid_i = 0;
+  printf("FAIL: DMA descriptor not accepted pe=%d tag=0x%02x\n", pe, tag);
+  return 1;
+}
+
+static int wait_dma_done(Vmesh_2x2_gbp_system_top* dut, int pe, uint8_t tag, uint64_t* cycle_accum) {
+  const uint64_t start = g_cycle;
+  for (int i = 0; i < 200000; ++i) {
+    if (dut->dma_done_valid_o && dut->dma_done_pe_id_o == pe && dut->dma_done_tag_o == tag) {
+      tick(dut);
+      if (cycle_accum != nullptr) *cycle_accum += g_cycle - start;
+      return 0;
+    }
+    tick(dut);
+  }
+  printf("FAIL: DMA timeout pe=%d tag=0x%02x\n", pe, tag);
+  return 1;
+}
+
+
+struct DmaWordRange {
+  uint32_t start_word = 0;
+  uint32_t length_words = 0;
+};
+
+static vector<DmaWordRange> collect_dma_word_ranges(int pe, uint32_t max_gap_words = 8) {
+  vector<uint32_t> words;
+  for (int b = 0; b < kNumBanks; ++b) {
+    for (uint32_t idx = 0; idx < g_spm_written[pe][b].size(); ++idx) {
+      if (g_spm_written[pe][b][idx]) words.push_back(word_addr_from_bank_index(b, idx));
+    }
+  }
+  if (words.empty()) return {};
+  sort(words.begin(), words.end());
+  words.erase(unique(words.begin(), words.end()), words.end());
+
+  vector<DmaWordRange> ranges;
+  uint32_t start = words[0] & ~1u;
+  uint32_t end = words[0] | 1u;
+  for (size_t i = 1; i < words.size(); ++i) {
+    const uint32_t w_start = words[i] & ~1u;
+    const uint32_t w_end = words[i] | 1u;
+    if (w_start <= end + 1u + max_gap_words) {
+      end = std::max(end, w_end);
+    } else {
+      ranges.push_back(DmaWordRange{start, end - start + 1u});
+      start = w_start;
+      end = w_end;
+    }
+  }
+  ranges.push_back(DmaWordRange{start, end - start + 1u});
+
+  vector<DmaWordRange> split;
+  for (const auto& r : ranges) {
+    uint32_t cur = r.start_word;
+    uint32_t rem = r.length_words;
+    while (rem != 0) {
+      uint32_t len = std::min<uint32_t>(rem, 0xFFFEu);
+      if (len & 1u) ++len;
+      if (len > rem) len = rem;
+      split.push_back(DmaWordRange{cur, len});
+      cur += len;
+      rem -= len;
+    }
+  }
+  return split;
+}
+
+static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char* label) {
+  g_dma_dram.assign(1, 0);
+  g_dma_read_pending = false;
+  g_dma_read_data = 0;
+  g_dma_load_cycles = 0;
+  uint32_t total_desc = 0;
+  uint32_t total_words = 0;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    const auto ranges = collect_dma_word_ranges(pe);
+    if (ranges.empty()) continue;
+    uint32_t dram_addr = 0x100000u * uint32_t(pe);
+    for (const auto& r : ranges) {
+      const uint32_t beats = (r.length_words + 1u) / 2u;
+      const uint32_t dram_idx_base = dram_addr >> 3;
+      if (g_dma_dram.size() < dram_idx_base + beats) g_dma_dram.resize(dram_idx_base + beats, 0);
+      for (uint32_t bi = 0; bi < beats; ++bi) {
+        const uint32_t w0 = loader_read_word_direct(pe, r.start_word + bi * 2u);
+        const uint32_t w1 = loader_read_word_direct(pe, r.start_word + bi * 2u + 1u);
+        g_dma_dram[dram_idx_base + bi] = uint64_t(w0) | (uint64_t(w1) << 32);
+      }
+      const uint8_t tag = uint8_t(0x80u + ((pe + total_desc) & 0x3Fu));
+      if (issue_dma_descriptor(dut, false, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
+      if (wait_dma_done(dut, pe, tag, &g_dma_load_cycles) != 0) return 1;
+      dram_addr += beats * 8u;
+      total_desc++;
+      total_words += r.length_words;
+    }
+    printf("  DMA load %s PE%d descriptors=%zu words=%u\n",
+           label, pe, ranges.size(),
+           [&]() { uint32_t n = 0; for (const auto& r : ranges) n += r.length_words; return n; }());
+  }
+  printf("  DMA load total_cycles=%llu descriptors=%u words=%u\n",
+         static_cast<unsigned long long>(g_dma_load_cycles), total_desc, total_words);
+  return 0;
+}
+
+static void start_loader_image_if_needed() {
+  g_loader_spm_active = use_dma_load_path();
+}
+
+static int finish_loader_image_if_needed(Vmesh_2x2_gbp_system_top* dut, const char* label) {
+  if (!g_loader_spm_active) return 0;
+  const int rc = dma_load_from_loader_image(dut, label);
+  g_loader_spm_active = false;
+  return rc;
+}
+
+
+static int dma_dump_to_dram_and_verify(Vmesh_2x2_gbp_system_top* dut, const char* label) {
+  if (!use_dma_dump_path()) return 0;
+  g_dma_dump_cycles = 0;
+  uint32_t total_desc = 0;
+  uint32_t total_words = 0;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    const auto ranges = collect_dma_word_ranges(pe);
+    if (ranges.empty()) continue;
+    uint32_t dram_addr = 0x800000u + 0x100000u * uint32_t(pe);
+    for (const auto& r : ranges) {
+      const uint32_t beats = (r.length_words + 1u) / 2u;
+      const uint32_t dram_idx_base = dram_addr >> 3;
+      if (g_dma_dram.size() < dram_idx_base + beats) g_dma_dram.resize(dram_idx_base + beats, 0);
+      for (uint32_t bi = 0; bi < beats; ++bi) g_dma_dram[dram_idx_base + bi] = 0;
+
+      const uint8_t tag = uint8_t(0xC0u + ((pe + total_desc) & 0x3Fu));
+      if (issue_dma_descriptor(dut, true, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
+      if (wait_dma_done(dut, pe, tag, &g_dma_dump_cycles) != 0) return 1;
+
+      for (uint32_t bi = 0; bi < beats; ++bi) {
+        const uint64_t got = g_dma_dram[dram_idx_base + bi];
+        const uint32_t w0 = spm_read_word(pe, r.start_word + bi * 2u);
+        const uint32_t w1 = spm_read_word(pe, r.start_word + bi * 2u + 1u);
+        const uint64_t exp = uint64_t(w0) | (uint64_t(w1) << 32);
+        if (got != exp) {
+          printf("FAIL: DMA dump mismatch %s PE%d dram=0x%08x spm_word=0x%05x got=0x%016llx exp=0x%016llx\n",
+                 label, pe, dram_addr + bi * 8u, r.start_word + bi * 2u,
+                 static_cast<unsigned long long>(got), static_cast<unsigned long long>(exp));
+          return 1;
+        }
+      }
+      dram_addr += beats * 8u;
+      total_desc++;
+      total_words += r.length_words;
+    }
+    printf("  DMA dump %s PE%d descriptors=%zu words=%u verified\n",
+           label, pe, ranges.size(),
+           [&]() { uint32_t n = 0; for (const auto& r : ranges) n += r.length_words; return n; }());
+  }
+  printf("  DMA dump total_cycles=%llu descriptors=%u words=%u\n",
+         static_cast<unsigned long long>(g_dma_dump_cycles), total_desc, total_words);
+  return 0;
+}
+
 static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& dataset_path) {
   printf("\n=== TC: synthetic_1d dataset local factor graph smoke ===\n");
   Dataset1D ds;
@@ -1414,9 +1796,13 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   printf("Dataset: %s V=%d F=%d\n", dataset_path.c_str(), ds.n_vars, ds.n_factors);
 
   for (int pe = 0; pe < kNumPEs; ++pe) {
-    for (int b = 0; b < kNumBanks; ++b) fill(g_dpi_bank_mem[pe][b].begin(), g_dpi_bank_mem[pe][b].end(), 0u);
+    for (int b = 0; b < kNumBanks; ++b) {
+      fill(g_dpi_bank_mem[pe][b].begin(), g_dpi_bank_mem[pe][b].end(), 0u);
+      fill(g_loader_bank_mem[pe][b].begin(), g_loader_bank_mem[pe][b].end(), 0u);
+    }
   }
   clear_spm_write_footprint();
+  start_loader_image_if_needed();
 
   vector<int> degree(ds.n_vars, 0);
   for (const auto& e : ds.edges) degree[e.dst]++;
@@ -1514,6 +1900,8 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
       printf("\n");
     }
   }
+
+  if (finish_loader_image_if_needed(dut, "synthetic_1d") != 0) return 1;
 
   vector<pair<int, uint32_t>> factor_starts;
   for (const auto& f : factors) factor_starts.push_back({f.pe, f.node_id});
@@ -1646,6 +2034,7 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   if (completed_iters > 1) {
     printf("NOTE: this uses the current one-neighbor factor message path. Pairwise factor math for both endpoints is still separate work.\n");
   }
+  if (dma_dump_to_dram_and_verify(dut, "synthetic_1d") != 0) return 1;
   return 0;
 }
 
@@ -1664,7 +2053,16 @@ static int tc_line10_real_system(Vmesh_2x2_gbp_system_top* dut) {
     num_pairs = std::atoi(env);
     if (num_pairs <= 0) num_pairs = 5;
   }
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    for (int b = 0; b < kNumBanks; ++b) {
+      fill(g_dpi_bank_mem[pe][b].begin(), g_dpi_bank_mem[pe][b].end(), 0u);
+      fill(g_loader_bank_mem[pe][b].begin(), g_loader_bank_mem[pe][b].end(), 0u);
+    }
+  }
+  clear_spm_write_footprint();
+  start_loader_image_if_needed();
   init_spm(pairs, num_pairs);
+  if (finish_loader_image_if_needed(dut, "small_local") != 0) return 1;
 
   printf("Phase 1: start %zu factor nodes across 4 PEs\n", pairs.size());
   if (issue_nodes_by_pe(dut, pairs, true) != 0) return 1;
@@ -1681,12 +2079,22 @@ static int tc_line10_real_system(Vmesh_2x2_gbp_system_top* dut) {
   printf("PASS: %zu system nodes completed: %zu factor messages consumed by %zu variable beliefs\n",
          pairs.size() * 2, pairs.size(), pairs.size());
   print_system_perf_summary(g_perf);
+  if (dma_dump_to_dram_and_verify(dut, "small_local") != 0) return 1;
   return 0;
 }
 
 static int tc_2pe_remote_dependency(Vmesh_2x2_gbp_system_top* dut) {
   printf("\n=== TC: 2x2 mesh remote factor->variable dependency ===\n");
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    for (int b = 0; b < kNumBanks; ++b) {
+      fill(g_dpi_bank_mem[pe][b].begin(), g_dpi_bank_mem[pe][b].end(), 0u);
+      fill(g_loader_bank_mem[pe][b].begin(), g_loader_bank_mem[pe][b].end(), 0u);
+    }
+  }
+  clear_spm_write_footprint();
+  start_loader_image_if_needed();
   RemoteCase rc = init_remote_dependency_spm();
+  if (finish_loader_image_if_needed(dut, "remote_dependency") != 0) return 1;
 
   array<int, kNumPEs> expected_done_by_pe{};
   expected_done_by_pe.fill(0);
@@ -1729,6 +2137,7 @@ static int tc_2pe_remote_dependency(Vmesh_2x2_gbp_system_top* dut) {
   }
 
   printf("PASS: PE0 factor notified PE1, PE1 fetched the remote message and consumed it\n");
+  if (dma_dump_to_dram_and_verify(dut, "remote_dependency") != 0) return 1;
   return 0;
 }
 
@@ -1744,6 +2153,7 @@ int run_test(int argc, char** argv) {
   for (int pe = 0; pe < kNumPEs; ++pe) {
     for (int b = 0; b < kNumBanks; ++b) {
       g_dpi_bank_mem[pe][b].resize(kBankWords, 0u);
+      g_loader_bank_mem[pe][b].resize(kBankWords, 0u);
       g_spm_written[pe][b].resize(kBankWords, 0u);
     }
   }

@@ -1,7 +1,7 @@
 # Global Scheduler & DMA Spec
 
 > 版本：2026-06-11
-> 状态：Draft
+> 状态：Draft，V0 decisions updated 2026-06-22
 
 ---
 
@@ -153,28 +153,36 @@ Cycle Z:   All iterations done → IDLE, host_task_done_o = 1
 
 ### 3.1 职责
 
-1. 接收 PE 的 DMA 请求（DRAM → SPM）
-2. 通过 AXI master 从 DRAM 读取数据
-3. 将数据写入目标 PE 的 SPM
-4. 支持多个 PE 并发请求（round-robin 仲裁）
-5. 报告完成状态
+V0 使用 4 个 PE 共用 1 个 DMA。DMA 由 Global Scheduler / host-side control 下发 descriptor，不由 PE 自己发起请求。
+
+1. 接收 Global Scheduler / host-side control 的 DMA descriptor
+2. 支持 DRAM → SPM load
+3. 支持 SPM → DRAM dump
+4. 通过一个 AXI master 和 DRAM 交互
+5. 直接访问每个 PE memory subsystem 暴露的 DMA SPM port
+6. 报告每个 descriptor 完成状态
 
 ### 3.2 设计约束
 
-- **PE 触发**：PE 发起 DMA 请求，不是 Global Scheduler 直接控制
-- **AXI 接口**：AXI master read（从 DRAM 读）
-- **SPM 写入**：直接写入 PE 的 SPM（通过 SPM arbiter 的 DMA 端口）
-- **全量传输**：NodeHeader + AdjEntry + STATE，一次 DMA 完成一个 PE 的完整 subgraph 数据
+- **Scheduler/host-side control 触发**：V0 不让 PE 自己知道 DRAM layout。
+- **AXI 接口**：64-bit AXI4 memory-mapped master。V0 支持 read 和 write，但只允许 one outstanding beat/burst。
+- **SPM 访问**：直接访问每个 PE 的 SPM DMA client port，不走 NoC。
+- **传输粒度**：descriptor 长度使用 32-bit word count；AXI/SPM 传输使用 64-bit beat；奇数 word 的最后一个 beat 使用 byte strobe。
+- **调度粒度**：V0 一次只执行一个 descriptor；多个 PE 的 descriptor 由 scheduler/host-side control 顺序下发。
+- **不做 overlap**：V0 不做 DMA 和 PE compute overlap，先完成 load → run → dump。
 
 ### 3.3 DMA 请求格式
 
-每个 PE 发送一个 DMA 请求：
+Global Scheduler / host-side control 下发 descriptor：
 ```systemverilog
 typedef struct packed {
-    logic [31:0]  dram_addr;     // DRAM 源地址
-    logic [SPM_ADDR_W-1:0] spm_addr;  // SPM 目标地址（word address）
-    logic [15:0]  length;        // 传输长度（32-bit words）
-} dma_request_t;
+    logic         direction;      // 0 = DRAM -> SPM, 1 = SPM -> DRAM
+    logic [1:0]   pe_id;          // target PE in the 2x2 tile
+    logic [31:0]  dram_addr;      // byte address
+    logic [SPM_ADDR_W-1:0] spm_addr; // SPM word address
+    logic [15:0]  length_words;   // 32-bit words to transfer
+    logic [7:0]   tag;            // completion tag
+} dma_descriptor_t;
 ```
 
 ### 3.4 接口定义
@@ -376,11 +384,11 @@ DMA 不需要理解数据格式，只做地址映射。
 
 | 层级 | 测试内容 | 状态 |
 |------|---------|------|
-| L1: DMA 单元 | AXI read + SPM write | 待实现 |
+| L1: DMA 单元 | AXI read/write + SPM read/write | 已实现并通过 unit test |
 | L2: Global Scheduler 单元 | 状态机 + PE 交互 | 待实现 |
 | L3: DMA + GS 集成 | DMA + GS 联动 | 待实现 |
-| L4: PE + DMA 集成 | PE 发起 DMA + 执行 | 待实现 |
-| L5: 全系统端到端 | 4 PE mesh + GBP 收敛 | 待实现 |
+| L4: PE + DMA 集成 | C++ 通过 top-level descriptor 触发 DMA load/dump，PE 计算 | 已实现 system test 路径；还未接 Global Scheduler |
+| L5: 全系统端到端 | 4 PE mesh + GBP 收敛 | line1000 1D smoke 已通过；完整真实数据调度仍待实现 |
 
 ---
 
@@ -391,3 +399,42 @@ DMA 不需要理解数据格式，只做地址映射。
 3. **PE 发起 DMA 的时机**：收到 subgraph_switch_i 后立即发起？还是需要额外的触发？
 4. **多个 subgraph 的迭代**：一个 subgraph 迭代多少轮才切换到下一个？还是所有 subgraph 各迭代一轮算一轮？
 5. **subgraph 之间的 overlap**：你提到"需要判断 overlap 来进行 load"。overlap 是指什么？相邻 subgraph 共享的节点？还是指 DMA 加载和 PE 执行可以重叠？
+
+### 3.7 V0 implementation status
+
+Implemented module: `v/gbp_pe/dma_engine.sv`.
+
+Current verified behavior:
+
+- DRAM → SPM load
+- SPM → DRAM dump
+- zero-length descriptor completion
+- AXI read and SPM write backpressure during load
+- sequential descriptors targeting all 4 PE ports
+
+Unit tests:
+
+```sh
+make -C nocbp_verilator LEVEL=unit TEST=dma_engine VERILATOR_WARNINGS=none run
+make -C nocbp_verilator LEVEL=unit TEST=dma_memory_tile VERILATOR_WARNINGS=none run
+```
+
+`dma_memory_tile` instantiates one shared DMA and four `gbp_pe_memory_subsystem` instances. It verifies DMA load into a real PE SPM and DMA dump from a real PE SPM through memory subsystem client 7.
+
+System-level C++ path:
+
+```sh
+NOCBP_USE_DMA_LOAD=1 make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
+NOCBP_USE_DMA_LOAD=1 NOCBP_USE_DMA_DUMP=1 make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
+NOCBP_USE_DMA_LOAD=1 NOCBP_USE_DMA_DUMP=1 NOCBP_SYNTHETIC_DATASET=/tmp/line1000_1d.yaml NOCBP_DATASET_ITERS=1 NOCBP_REMOTE_FACTORS=1 \
+  make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
+```
+
+With `NOCBP_USE_DMA_LOAD=1`, the C++ loader writes a host-side SPM image, packs it into a DRAM BFM, issues DMA load descriptors through `mesh_2x2_gbp_system_top`, and starts PE compute only after DMA completion. The default path still uses direct DPI SPM writes for compatibility.
+
+With `NOCBP_USE_DMA_DUMP=1`, the testbench issues SPM → DRAM descriptors after compute and verifies the DRAM BFM contents against the final SPM contents. The C++ path now checks both directions at the system top.
+
+The system test does not dump one large min-to-max SPM span. It builds descriptor ranges from the written SPM word footprint and merges only small gaps. This keeps sparse SPM images from turning into long zero-filled DMA transfers. Current observed examples:
+
+- small local 10-node test: load 23 descriptors / 182 words / 296 cycles; dump 23 descriptors / 192 words / 599 cycles.
+- line1000 1D one iteration: load 2015 descriptors / 30000 words / 47015 cycles; dump 2015 descriptors / 30000 words / 92015 cycles.

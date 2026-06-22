@@ -1,0 +1,832 @@
+# GBP PE Compute / SPM / NoC Summary
+
+本文档汇总当前 RTL 中一个 PE 负责的两件事：
+
+1. PE 计算核心现在算什么、使用哪些主要硬件、目前 latency/throughput 大概是多少。
+2. SPM 里如何构造 node/edge/state，factor/variable 各自存什么，以及 PE 之间通过 NoC 实际发送什么。
+
+本文档描述的是当前已实现路径，不是 `10_COMPUTE_PIPELINE_SLOT_DESIGN.md` 里的完整 V1b 多 slot pipeline 目标。
+
+---
+
+## 1. PE 计算核心
+
+### 1.1 计算核心的位置
+
+当前系统路径是：
+
+```text
+host / global control
+  -> PE start command
+  -> control subsystem scans SPM metadata
+  -> local/remote dependency fetch
+  -> compute_unit_wrapper
+  -> gbp_compute_core
+  -> writeback packer
+  -> SPM writeback
+  -> notification to affected neighbors
+```
+
+`gbp_compute_core` 本身不生成 SPM 地址，也不直接处理 NoC。它只接收已经流进来的 canonical Gaussian operands，并输出一条 writeback record。
+
+SPM 地址生成、adjacency scan、local/remote 判断、remote fetch、NoC mailbox 编解码都在 compute core 外面。
+
+---
+
+### 1.2 支持的计算类型
+
+当前核心主要支持两类 GBP update：
+
+#### A. Factor-to-variable message
+
+数学上对应：
+
+```text
+A_cav = Lambda_oo_factor + Lambda_belief_o - Lambda_old_a_to_o
+b_cav = eta_o_factor    + eta_belief_o    - eta_old_a_to_o
+
+X_L = solve(A_cav, Lambda_oi)
+X_e = solve(A_cav, b_cav)
+
+Lambda_msg_raw = Lambda_ii_factor - Lambda_io * X_L
+eta_msg_raw    = eta_i_factor     - Lambda_io * X_e
+
+message_new = raw + damping * (old_msg - raw)
+```
+
+RTL stage 顺序：
+
+```text
+ST_MSG_M1_STATIC
+ST_MSG_M2_CAVITY
+ST_MSG_M3_RHS
+ST_MSG_M4_SOLVE
+ST_MSG_M5_SCHUR
+ST_MSG_M6_DAMP
+ST_RSP
+```
+
+当前 factor message 的 writeback payload 是 compact Gaussian：
+
+```text
+[eta words]      dim FP32
+[Lambda words]   dim*(dim+1)/2 FP32, upper-triangular packed
+```
+
+即：
+
+```text
+E(dim) = dim + dim*(dim+1)/2
+E(1)=2, E(3)=9, E(6)=27
+```
+
+#### B. Variable belief update
+
+数学上对应：
+
+```text
+Lambda_belief = Lambda_prior + sum incoming Lambda_msg
+eta_belief    = eta_prior    + sum incoming eta_msg
+mu            = solve(Lambda_belief, eta_belief)
+residual      = ||mu - mu_old||^2
+```
+
+RTL stage 顺序：
+
+```text
+ST_BEL_B1_PRIOR
+ST_BEL_B2_MSG
+ST_BEL_B3_ADAPT
+ST_BEL_B4_SOLVE
+ST_BEL_B5_RESULT
+ST_RSP
+```
+
+Variable belief 的 writeback payload 是：
+
+```text
+[eta words]       dim FP32
+[Lambda words]    dim*(dim+1)/2 FP32
+[mu words]        dim FP32
+[residual]        1 FP32
+```
+
+也就是：
+
+```text
+E(dim) + dim + 1 words
+```
+
+dim=1 时就是：
+
+```text
+state_base + 0: eta
+state_base + 1: Lambda
+state_base + 2: mu
+state_base + 3: residual
+```
+
+---
+
+### 1.3 当前主要计算资源
+
+当前 RTL 里已经实现的主要资源：
+
+| 模块 | 当前资源 | 用途 |
+|------|----------|------|
+| `cavity_builder` | 8 条 FP32 add/sub lane | 并行构造 `factor_o + belief_o - old_msg` |
+| `packed_accumulator` | 8 条 FP32 add lane | 累加 variable prior 和 incoming messages |
+| `schur_update_unit` | 3 条 FP32 FMA lane | 计算 `factor_self - L_io * solve_X` |
+| `damping_unit` | 1 条 FP32 sub + 1 条 FP32 FMA | `raw + damping * (old - raw)` |
+| `belief_result_builder` | 1 条 sub + 1 条 mul + 1 条 add | 计算 `mu` writeback 和 residual |
+| `ldlt_solve_core` | 8 条 FMA/MAC lane + 1 条 div/reciprocal + vector add/mul | 解 `A * X = B` |
+
+注意：
+
+```text
+SCHUR 现在是 3 条 FMA lane，不是文档计划里的 6 或 8 条。
+当前也还不是 V1b 的多 slot stage-overlap pipeline。
+```
+
+---
+
+### 1.4 当前 latency 情况
+
+#### 小 10-node dim=1 system test
+
+命令：
+
+```sh
+make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
+```
+
+当前结果：
+
+```text
+completed_cmds = 10
+measured_cycles = 405
+throughput = 0.024691 cmd/cycle
+
+factor latency:
+  count = 5
+  avg   = 147.80 cycles
+  min   = 135
+  max   = 199
+
+variable latency:
+  count = 5
+  avg   = 118.40 cycles
+  min   = 107
+  max   = 164
+```
+
+这个测试只有 5 个 factor + 5 个 variable，PE 很多时间没有命令，所以它主要看单 node latency，不适合看满载 throughput。
+
+---
+
+#### line1000 dim=1, remote-factor layout, 1 iteration
+
+命令：
+
+```sh
+NOCBP_USE_DMA_LOAD=1 NOCBP_USE_DMA_DUMP=1 \
+NOCBP_SYNTHETIC_DATASET=/tmp/line1000_1d.yaml \
+NOCBP_DATASET_ITERS=1 \
+NOCBP_REMOTE_FACTORS=1 \
+make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
+```
+
+当前结果：
+
+```text
+completed_cmds = 1998
+compute cycles = 30919
+throughput     = 0.064620 cmd/cycle
+
+factor phase:
+  nodes       = 999
+  cycles      = 16323
+  cycles/node = 16.34
+  cycles/wave = 65.29
+
+variable phase:
+  nodes       = 999
+  cycles      = 14556
+  cycles/node = 14.57
+  cycles/wave = 58.22
+
+compute_pipeline_busy_util avg = 99.68%
+```
+
+这里的 `cycles/node` 是 4 个 PE 并行执行后均摊出来的 system throughput 指标，不等同于单个 node 从 accept 到 done 的 latency。
+
+---
+
+### 1.5 dim=1 stage breakdown
+
+line1000 一轮的 C++ performance counter 显示：
+
+#### Factor core
+
+```text
+factor total sampled core cycles = 65172
+
+ST_IDLE       2235    3.43%
+ST_RSP        1998    3.07%
+MSG_STATIC    2997    4.60%
+MSG_CAVITY   12987   19.93%
+MSG_RHS        999    1.53%
+MSG_SOLVE    27972   42.92%
+MSG_SCHUR     6993   10.73%
+MSG_DAMP      8991   13.80%
+```
+
+Factor 主要时间仍在：
+
+```text
+MSG_SOLVE  42.92%
+MSG_CAVITY 19.93%
+MSG_DAMP   13.80%
+MSG_SCHUR  10.73%
+```
+
+#### Variable core
+
+```text
+variable total sampled core cycles = 58109
+
+ST_IDLE       2165    3.73%
+ST_RSP        1998    3.44%
+BEL_PRIOR     1998    3.44%
+BEL_MSG       6993   12.03%
+BEL_ADAPT     1998    3.44%
+BEL_SOLVE    27972   48.14%
+BEL_RESULT   14985   25.79%
+```
+
+Variable 主要时间在：
+
+```text
+BEL_SOLVE   48.14%
+BEL_RESULT  25.79%
+BEL_MSG     12.03%
+```
+
+---
+
+### 1.6 dim=3 / dim=6 latency 口径
+
+当前 system-level 长跑主要是 dim=1 synthetic line/lattice。
+
+对 dim=3/dim=6，当前硬件支持 packed Gaussian format 和 LDLT solve 路径，但 system-level dataset 还没有长期稳定跑出和 line1000 同等级的完整统计。因此这里先给结构性判断：
+
+```text
+dim=3:
+  compact message E(3)=9
+  non-LDLT stage 比 dim=6 小很多
+  主要看 LDLT 和 SPM stream 开销
+
+dim=6:
+  compact message E(6)=27
+  factor/variable 非 LDLT stage 变重
+  LDLT 和 SPM/staging fill 仍然可能是主瓶颈
+```
+
+`09_LDLT_V1_OPTIMIZATION.md` 里记录过历史 dim=6 LDLT-only 情况：
+
+```text
+旧 V0 dim=6,nrhs=7 LDLT 约 900~1000 cycles
+目标 V1 优化方向是 200~400 cycles
+```
+
+当前已经做了：
+
+```text
+1. reciprocal reuse
+2. RHS/vector parallel solve
+3. fixed dim scheduling 的一部分
+4. 8-lane FMA/MAC cluster
+```
+
+但是 PE-level dim=6 end-to-end latency 还需要单独 test 来给最终数字。
+
+---
+
+## 2. SPM 构造
+
+### 2.1 SPM 中的主要区域
+
+每个 PE 的 SPM 里放：
+
+```text
+1. NodeHeader
+   每个本地 node 一条 header。
+
+2. Forward adjacency list
+   每个本地 node 的邻居列表。
+
+3. Reverse index
+   收到 notification 后，用 source node id 找到本 PE 上受影响的 consumer nodes。
+
+4. STATE
+   variable belief 或 factor-owned message/factor data。
+
+5. STAGING
+   remote fetch response 暂存区域。
+```
+
+DMA load 只负责把 host/DRAM 中已经排好的 SPM image 搬进每个 PE 的 SPM。DMA 不理解 node/factor/edge 的含义。
+
+---
+
+### 2.2 NodeHeader
+
+每个本地 node 有一个 header。当前 system test 里 header 地址是：
+
+```text
+header_addr = node_id * 2
+```
+
+header packed fields：
+
+```text
+node_id       [9:0]
+dof           [13:10]
+adj_count     [17:14]
+adj_base      [35:18]
+state_base    [53:36]
+state_words   [59:54]
+```
+
+含义：
+
+| 字段 | 含义 |
+|------|------|
+| `node_id` | PE-local node id |
+| `dof` | node dimension，当前 synthetic 先用 1 |
+| `adj_count` | 邻居数量 |
+| `adj_base` | forward adjacency list 起始 word address |
+| `state_base` | node 的 STATE block 起始 word address |
+| `state_words` | STATE block word 数 |
+
+当前 C++ loader 使用 PE-local node id：
+
+```text
+variable node_id = 128 + local_variable_index_on_this_PE
+factor   node_id = 512 + local_factor_index_on_this_PE
+```
+
+全局 graph id 保留在 C++ loader/golden model 里。写 SPM 前，loader 已经把全局 id 映射成目标 PE 上的 local node id。
+
+---
+
+### 2.3 Forward adjacency entry
+
+每条 adjacency entry 说明当前 node 的一个邻居在哪里，以及读这个邻居时需要什么信息。
+
+当前 packed fields：
+
+```text
+neighbor_id      [9:0]
+neighbor_x       [15:10]
+neighbor_y       [20:16]
+neighbor_dof     [24:21]
+msg_slot         [28:25]
+```
+
+含义：
+
+| 字段 | 含义 |
+|------|------|
+| `neighbor_id` | 邻居在 owner PE 内的 local node id |
+| `neighbor_x/y` | 邻居所在 PE 的 NoC 坐标 |
+| `neighbor_dof` | 邻居 dimension |
+| `msg_slot` | consumer 侧用于区分同一 consumer 的不同 incoming edge |
+
+当前测试里 local/remote 不单独存一个 bit，而是由坐标判断：
+
+```text
+neighbor_x/y == this PE x/y => local
+otherwise                   => remote
+```
+
+---
+
+### 2.4 Variable node STATE
+
+Variable node STATE 保存当前 belief 和上一次 `mu`。
+
+通用 dim=d 布局：
+
+```text
+state_base + 0 ... d-1:
+  eta[d]
+
+state_base + d ... d + P(d)-1:
+  Lambda upper-triangular packed, P(d)=d*(d+1)/2
+
+state_base + E(d) ... E(d)+d-1:
+  mu[d]
+
+state_base + E(d)+d:
+  residual
+```
+
+dim=1 时：
+
+```text
+state_base + 0: eta
+state_base + 1: Lambda
+state_base + 2: mu
+state_base + 3: residual
+```
+
+Variable update 时，variable 不保存每条 incoming factor message 的永久副本。它在执行时根据 adjacency list 逐条读取邻居 factor 的 message：
+
+```text
+belief = prior/current belief + sum incoming factor-owned messages
+```
+
+如果邻居 factor 在远端 PE，则先通过 NoC fetch 到本地 STAGING，再由 variable compute 消费。
+
+---
+
+### 2.5 Factor node STATE
+
+Factor node STATE 的核心原则是：
+
+```text
+factor 计算出来的 factor->variable message 写回 factor 自己的 STATE 区域。
+variable 后续通过 adjacency 指向这个 factor，再去读取这个 factor-owned message。
+```
+
+也就是说，factor 计算完成后不会把 payload 直接写进 variable 的 STATE。
+
+当前 dim=1 synthetic test 中，factor STATE 主要使用：
+
+```text
+state_base + 0: factor-owned outgoing message eta
+state_base + 1: factor-owned outgoing message Lambda
+state_base + 2 ...:
+  factor input / old message / cavity operands / simple test payload
+```
+
+通用 factor 设计中，factor STATE 应该按 edge 保存 factor-owned messages：
+
+```text
+state_base
+  [message_0]  E(dof_0) words
+  [message_1]  E(dof_1) words
+  ...
+  [message_k]  E(dof_k) words
+  [measurement]
+  [Jacobian]
+```
+
+当前 1D synthetic path 是一条 factor 只给一个 target variable 产生一条 message，所以 message 位于 `state_base + 0`。
+
+后续支持真正 binary factor / BA factor 时，需要把：
+
+```text
+target endpoint
+other endpoint
+old message
+measurement
+Jacobian
+```
+
+完整线性化后写入 factor STATE，并按 `msg_slot` 或 edge offset 选择写回哪条 factor-owned message。
+
+---
+
+### 2.6 Reverse index
+
+Reverse index 用于 notification。
+
+当 PE 收到：
+
+```text
+source node S updated
+```
+
+它需要知道：
+
+```text
+本 PE 上哪些 local nodes 依赖 S？
+```
+
+因此 SPM 里有 reverse index：
+
+```text
+source_node_id -> affected local node list
+```
+
+当前 2PE remote dependency test 中，C++ loader 会写入：
+
+```text
+RevKeyHash
+RevHeader
+RevEntryArray
+```
+
+这样 PE1 收到 PE0 factor 的 notification 后，可以找到 PE1 上受影响的 variable node。
+
+---
+
+### 2.7 STAGING
+
+STAGING 用于远端数据。
+
+当 consumer node 的 adjacency 指向 remote neighbor 时：
+
+```text
+1. consumer PE 发 FETCH_REQUEST 到 producer PE
+2. producer PE 读取 producer node 的 STATE
+3. producer PE 通过 NoC 返回 FETCH_RESPONSE data
+4. consumer PE 把 response 写入本地 STAGING
+5. compute 从 STAGING 读 operand
+```
+
+当前实现里，STAGING 是 remote source state 的暂存，不是 variable 的永久 message table。
+
+重复请求同一个 remote source 时，可以复用同一份 staged state；不同 consumer 是否复用由 scoreboard/prefetcher 的 tag table 决定。
+
+---
+
+## 3. NoC 上传输什么
+
+### 3.1 NoC 不直接传完整 compute command
+
+PE 间 NoC 不传：
+
+```text
+1. Host start command
+2. 完整 SPM image
+3. 完整 factor graph
+4. 直接写 variable belief 的 payload
+```
+
+这些由 host/DMA/SPM 初始化处理。
+
+PE 间 NoC 传的是 GBP runtime dependency 相关的 mailbox stores。
+
+---
+
+### 3.2 Notification
+
+当一个 node 计算完成并写回自己的 STATE 后，writeback/controller 会给受影响邻居发送 notification。
+
+Notification 表达的是：
+
+```text
+source node 已更新，你可能需要重新计算。
+```
+
+Notification 里核心信息是 source node identity 和 source PE 坐标。它不是 Gaussian payload。
+
+收到 notification 的 PE 使用 reverse index：
+
+```text
+source node id -> affected local consumer nodes
+```
+
+然后把这些 local consumer nodes 标记为可调度或 pending。
+
+---
+
+### 3.3 Fetch request
+
+当一个 consumer node 需要 remote neighbor 的 state/message 时，它发 FETCH_REQUEST。
+
+FETCH_REQUEST 表达的是：
+
+```text
+请把 source node 的 STATE 发给我。
+```
+
+请求里需要：
+
+```text
+target/source node_id
+requester PE x/y
+必要的 tag/store index
+```
+
+producer PE 收到 request 后：
+
+```text
+1. 查 source node 的 NodeHeader
+2. 得到 state_base/state_words
+3. 从本地 SPM 读取 source node STATE
+4. 通过 NoC 返回 response data
+```
+
+---
+
+### 3.4 Fetch response
+
+FETCH_RESPONSE 是真正携带 payload 的 NoC 消息。
+
+payload 是 producer node 的 compact STATE words。对于当前最常见的 dim=1 factor message：
+
+```text
+word0 = eta
+word1 = Lambda
+```
+
+对于 variable belief 或更高维 message，则是：
+
+```text
+eta + packed Lambda + optional mu/residual
+```
+
+response collector 收到 data 后写入本地 STAGING。
+
+---
+
+### 3.5 Done / response done
+
+FETCH_RESPONSE data 之后会有 done 标记，表示本次 response stream 完成。
+
+consumer PE 只有在 required remote operands 到齐后，才会启动 compute。
+
+---
+
+## 4. Factor / Variable 在本地和远端时的行为
+
+### 4.1 Local dependency
+
+如果 factor 和 variable 在同一个 PE：
+
+```text
+factor compute:
+  写 factor 自己的 STATE message slot
+
+variable compute:
+  直接从同 PE SPM 读取 factor STATE message
+```
+
+不需要 NoC payload。
+
+---
+
+### 4.2 Remote dependency
+
+如果 factor 和 variable 在不同 PE：
+
+```text
+factor PE:
+  factor compute 完成
+  写 factor 自己的 STATE
+  发 notification 给 variable PE
+
+variable PE:
+  收到 notification
+  reverse index 找到受影响 variable
+  variable 调度时发现邻居 factor 是 remote
+  发 FETCH_REQUEST 到 factor PE
+  收 FETCH_RESPONSE 到 STAGING
+  compute 从 STAGING 消费 factor message
+```
+
+关键点：
+
+```text
+factor-owned message 的 owner 是 factor 所在 PE。
+remote variable 不永久保存这条 message，只在需要计算时 fetch/stage。
+```
+
+---
+
+## 5. 当前 system test 中的实际 SPM 构造
+
+### 5.1 small 10-node test
+
+每个 pair 包含：
+
+```text
+factor node
+variable node
+factor -> variable adjacency
+variable -> factor adjacency
+```
+
+factor node：
+
+```text
+node_id     = 512 + local factor index
+state_base  = factor_input_base
+state_words = 8
+```
+
+variable node：
+
+```text
+node_id     = 128 或测试指定 id
+state_base  = variable_state_base
+state_words = 4 for dim=1
+```
+
+执行顺序：
+
+```text
+1. start all factor nodes
+2. factor writes factor-owned message at factor STATE
+3. wait phase gap
+4. start all variable nodes
+5. variable reads factor-owned messages and updates variable STATE
+```
+
+---
+
+### 5.2 line1000 / lattice1000 dim=1 synthetic dataset
+
+loader 做的事情：
+
+```text
+1. 将 global variable/factor 分配到 4 个 PE
+2. 给每个 PE 内的 variable/factor 分配 local node_id
+3. 写 NodeHeader
+4. 写 adjacency entry
+5. 写 variable initial belief
+6. 写 factor-owned initial message/input
+7. 可选：通过 DMA load 把 host-side SPM image 搬进 PE SPM
+```
+
+当前 node id 分配：
+
+```text
+variable local id: 128 + local_idx
+factor   local id: 512 + local_idx
+```
+
+`NOCBP_REMOTE_FACTORS=1` 时，factor 会按 `f % 4` 分布到 4 个 PE，从而覆盖 remote dependency 路径。
+
+---
+
+## 6. 当前 DMA 相关说明
+
+DMA 和 NoC 是两条不同路径：
+
+```text
+DMA:
+  DRAM <-> PE SPM
+  用于加载初始 SPM image 和 dump 结果
+  不走 NoC
+
+NoC:
+  PE <-> PE runtime dependency
+  notification / fetch request / fetch response
+```
+
+当前 system test 已支持：
+
+```text
+NOCBP_USE_DMA_LOAD=1:
+  C++ DRAM BFM -> DMA -> PE SPM
+
+NOCBP_USE_DMA_DUMP=1:
+  PE SPM -> DMA -> C++ DRAM BFM -> verify
+```
+
+line1000 dim=1 一轮观察到：
+
+```text
+DMA load:
+  descriptors = 2015
+  words       = 30000
+  cycles      = 47015
+
+compute:
+  cycles      = 30919
+
+DMA dump:
+  descriptors = 2015
+  words       = 30000
+  cycles      = 92015
+```
+
+DMA descriptor 目前由 C++ testbench 下发。后续需要接到真正的 Global Scheduler。
+
+---
+
+## 7. 当前结论
+
+1. **PE compute 已经能跑通 factor phase + variable phase。**
+   dim=1 synthetic line1000/lattice1000 路径已经能多轮下降。
+
+2. **Factor message 当前写回 factor 自己的 STATE。**
+   Variable 不应该直接拥有 factor 的 output payload；variable 通过 adjacency 读取 factor-owned message。
+
+3. **NoC notification 不传 Gaussian payload。**
+   它只通知 dependency 发生变化。真正 payload 通过 FETCH_RESPONSE 返回。
+
+4. **Remote payload 的本地落点是 STAGING。**
+   STAGING 是 fetch response 的临时存放处，不是 variable 的永久 message storage。
+
+5. **当前 PE 满载后 throughput 主要受 compute command latency/II 限制。**
+   line1000 一轮中 PE busy 接近 100%，单纯增加更多 host-side issue 不会明显提升。
+
+6. **dim=6 的最终数字还需要单独 system-level benchmark。**
+   当前文档给出的是结构和已验证 dim=1 数字；dim=3/6 需要后续用对应 dataset 或专门 test 测量。
+

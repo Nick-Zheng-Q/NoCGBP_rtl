@@ -56,6 +56,17 @@ module gbp_pe
     , output logic sys_done_valid_o
     , output logic [NODE_ID_W-1:0] sys_done_node_id_o
     , output logic sys_done_is_factor_o
+
+    // External DMA / loader SPM client. Used by system DMA before/after PE run.
+    , input  logic dma_spm_rd_valid_i
+    , output logic dma_spm_rd_ready_o
+    , input  logic [SPM_ADDR_W-1:0] dma_spm_rd_addr_i
+    , output logic [BEAT_BITS-1:0] dma_spm_rd_data_o
+    , input  logic dma_spm_wr_valid_i
+    , output logic dma_spm_wr_ready_o
+    , input  logic [SPM_ADDR_W-1:0] dma_spm_wr_addr_i
+    , input  logic [BEAT_BITS-1:0] dma_spm_wr_data_i
+    , input  logic [WSTRB_W-1:0] dma_spm_wr_wstrb_i
 `ifdef GBP_WHITEBOX_TEST
     , input logic wb_cmd_valid_i
     , input logic [NODE_ID_W-1:0] wb_cmd_node_id_i
@@ -699,8 +710,9 @@ module gbp_pe
   //   3: compute wr
   //   4: fetch rd (tied off — pull_server not integrated)
   //   5: fetch wr
-  //   6: DMA (tied off)
-  localparam int MEM_CLIENTS = 7;
+  //   6: reverse_index_lookup (rd)
+  //   7: external DMA / loader (rd/wr)
+  localparam int MEM_CLIENTS = 8;
   logic [MEM_CLIENTS-1:0]                 mem_rd_valid;
   logic [MEM_CLIENTS-1:0]                 mem_rd_ready;
   logic [MEM_CLIENTS-1:0][SPM_ADDR_W-1:0] mem_rd_addr;
@@ -762,6 +774,17 @@ module gbp_pe
   assign mem_wr_addr[6]  = '0;
   assign mem_wr_data[6]  = '0;
   assign mem_wr_wstrb[6] = '0;
+
+  // Client 7: external DMA / loader
+  assign mem_rd_valid[7] = dma_spm_rd_valid_i;
+  assign dma_spm_rd_ready_o = mem_rd_ready[7];
+  assign mem_rd_addr[7] = dma_spm_rd_addr_i;
+  assign dma_spm_rd_data_o = mem_rd_data[7];
+  assign mem_wr_valid[7] = dma_spm_wr_valid_i;
+  assign dma_spm_wr_ready_o = mem_wr_ready[7];
+  assign mem_wr_addr[7] = dma_spm_wr_addr_i;
+  assign mem_wr_data[7] = dma_spm_wr_data_i;
+  assign mem_wr_wstrb[7] = dma_spm_wr_wstrb_i;
 
   // ========================================================================
   // Reverse Index Lookup (v3: Reverse CSR)
