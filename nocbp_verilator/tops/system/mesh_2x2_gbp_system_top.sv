@@ -20,6 +20,29 @@ module mesh_2x2_gbp_system_top (
   , output logic [gbp_pkg::NODE_ID_W-1:0] sys_done_node_id_pe3_o
   , output logic [3:0] sys_done_is_factor_o
 
+  // Optional RTL DMA descriptor sequencer. When gs_dma_enable_i is 1,
+  // descriptors are written into the sequencer and it drives dma_engine.
+  // When gs_dma_enable_i is 0, the legacy direct dma_desc_* ports drive dma_engine.
+  , input  logic        gs_dma_enable_i
+  , input  logic        gs_dma_clear_i
+  , input  logic        gs_desc_valid_i
+  , output logic        gs_desc_ready_o
+  , input  logic        gs_desc_direction_i
+  , input  logic [1:0]  gs_desc_pe_id_i
+  , input  logic [31:0] gs_desc_dram_addr_i
+  , input  logic [gbp_pkg::SPM_ADDR_W-1:0] gs_desc_spm_addr_i
+  , input  logic [15:0] gs_desc_length_words_i
+  , input  logic [7:0]  gs_desc_tag_i
+  , input  logic        gs_start_valid_i
+  , output logic        gs_start_ready_o
+  , input  logic        gs_start_direction_i
+  , output logic        gs_busy_o
+  , output logic        gs_done_valid_o
+  , output logic [15:0] gs_loaded_desc_count_o
+  , output logic [15:0] gs_issued_desc_count_o
+  , output logic        gs_overflow_o
+  , output logic        gs_mismatch_o
+
   // Shared 4PE DMA descriptor and AXI BFM interface.
   , input  logic        dma_desc_valid_i
   , output logic        dma_desc_ready_o
@@ -165,6 +188,24 @@ module mesh_2x2_gbp_system_top (
   logic [3:0][gbp_pkg::SPM_ADDR_W-1:0] dma_spm_wr_addr;
   logic [3:0][gbp_pkg::BEAT_BITS-1:0] dma_spm_wr_data;
   logic [3:0][gbp_pkg::WSTRB_W-1:0] dma_spm_wr_wstrb;
+
+  logic        gs_dma_desc_valid;
+  logic        gs_dma_desc_ready;
+  logic        gs_dma_desc_direction;
+  logic [1:0]  gs_dma_desc_pe_id;
+  logic [31:0] gs_dma_desc_dram_addr;
+  logic [gbp_pkg::SPM_ADDR_W-1:0] gs_dma_desc_spm_addr;
+  logic [15:0] gs_dma_desc_length_words;
+  logic [7:0]  gs_dma_desc_tag;
+
+  logic        dma_desc_valid_mux;
+  logic        dma_desc_direction_mux;
+  logic [1:0]  dma_desc_pe_id_mux;
+  logic [31:0] dma_desc_dram_addr_mux;
+  logic [gbp_pkg::SPM_ADDR_W-1:0] dma_desc_spm_addr_mux;
+  logic [15:0] dma_desc_length_words_mux;
+  logic [7:0]  dma_desc_tag_mux;
+  logic        dma_desc_ready_o_int;
 
   assign sys_start_node_id_i[0] = sys_start_node_id_pe0_i;
   assign sys_start_node_id_i[1] = sys_start_node_id_pe1_i;
@@ -372,6 +413,57 @@ module mesh_2x2_gbp_system_top (
     ) tie_south (.clk_i(clk), .reset_i(reset_i), .link_sif_i(tie_south_li[i]), .link_sif_o(tie_south_lo[i]));
   end
 
+  global_scheduler_dma_v0 #(
+    .NUM_PE(4),
+    .SPM_ADDR_W(gbp_pkg::SPM_ADDR_W),
+    .AXI_ADDR_W(32),
+    .TAG_W(8),
+    .MAX_DESC(4096)
+  ) u_gs_dma (
+    .clk_i(clk),
+    .rst_n_i(rst_n),
+    .clear_i(gs_dma_clear_i),
+    .host_desc_valid_i(gs_desc_valid_i),
+    .host_desc_ready_o(gs_desc_ready_o),
+    .host_desc_direction_i(gs_desc_direction_i),
+    .host_desc_pe_id_i(gs_desc_pe_id_i),
+    .host_desc_dram_addr_i(gs_desc_dram_addr_i),
+    .host_desc_spm_addr_i(gs_desc_spm_addr_i),
+    .host_desc_length_words_i(gs_desc_length_words_i),
+    .host_desc_tag_i(gs_desc_tag_i),
+    .start_valid_i(gs_start_valid_i),
+    .start_ready_o(gs_start_ready_o),
+    .start_direction_i(gs_start_direction_i),
+    .busy_o(gs_busy_o),
+    .done_valid_o(gs_done_valid_o),
+    .loaded_desc_count_o(gs_loaded_desc_count_o),
+    .issued_desc_count_o(gs_issued_desc_count_o),
+    .overflow_o(gs_overflow_o),
+    .mismatch_o(gs_mismatch_o),
+    .dma_desc_valid_o(gs_dma_desc_valid),
+    .dma_desc_ready_i(gs_dma_desc_ready),
+    .dma_desc_direction_o(gs_dma_desc_direction),
+    .dma_desc_pe_id_o(gs_dma_desc_pe_id),
+    .dma_desc_dram_addr_o(gs_dma_desc_dram_addr),
+    .dma_desc_spm_addr_o(gs_dma_desc_spm_addr),
+    .dma_desc_length_words_o(gs_dma_desc_length_words),
+    .dma_desc_tag_o(gs_dma_desc_tag),
+    .dma_done_valid_i(dma_done_valid_o),
+    .dma_done_tag_i(dma_done_tag_o),
+    .dma_done_pe_id_i(dma_done_pe_id_o),
+    .dma_error_i(dma_error_o)
+  );
+
+  assign dma_desc_valid_mux        = gs_dma_enable_i ? gs_dma_desc_valid        : dma_desc_valid_i;
+  assign dma_desc_direction_mux    = gs_dma_enable_i ? gs_dma_desc_direction    : dma_desc_direction_i;
+  assign dma_desc_pe_id_mux        = gs_dma_enable_i ? gs_dma_desc_pe_id        : dma_desc_pe_id_i;
+  assign dma_desc_dram_addr_mux    = gs_dma_enable_i ? gs_dma_desc_dram_addr    : dma_desc_dram_addr_i;
+  assign dma_desc_spm_addr_mux     = gs_dma_enable_i ? gs_dma_desc_spm_addr     : dma_desc_spm_addr_i;
+  assign dma_desc_length_words_mux = gs_dma_enable_i ? gs_dma_desc_length_words : dma_desc_length_words_i;
+  assign dma_desc_tag_mux          = gs_dma_enable_i ? gs_dma_desc_tag          : dma_desc_tag_i;
+  assign dma_desc_ready_o          = gs_dma_enable_i ? 1'b0 : dma_desc_ready_o_int;
+  assign gs_dma_desc_ready         = gs_dma_enable_i ? dma_desc_ready_o_int : 1'b0;
+
   dma_engine #(
     .NUM_PE(4),
     .SPM_ADDR_W(gbp_pkg::SPM_ADDR_W),
@@ -381,14 +473,14 @@ module mesh_2x2_gbp_system_top (
   ) u_dma (
     .clk_i(clk),
     .rst_n_i(rst_n),
-    .desc_valid_i(dma_desc_valid_i),
-    .desc_ready_o(dma_desc_ready_o),
-    .desc_direction_i(dma_desc_direction_i),
-    .desc_pe_id_i(dma_desc_pe_id_i),
-    .desc_dram_addr_i(dma_desc_dram_addr_i),
-    .desc_spm_addr_i(dma_desc_spm_addr_i),
-    .desc_length_words_i(dma_desc_length_words_i),
-    .desc_tag_i(dma_desc_tag_i),
+    .desc_valid_i(dma_desc_valid_mux),
+    .desc_ready_o(dma_desc_ready_o_int),
+    .desc_direction_i(dma_desc_direction_mux),
+    .desc_pe_id_i(dma_desc_pe_id_mux),
+    .desc_dram_addr_i(dma_desc_dram_addr_mux),
+    .desc_spm_addr_i(dma_desc_spm_addr_mux),
+    .desc_length_words_i(dma_desc_length_words_mux),
+    .desc_tag_i(dma_desc_tag_mux),
     .busy_o(dma_busy_o),
     .done_valid_o(dma_done_valid_o),
     .done_tag_o(dma_done_tag_o),

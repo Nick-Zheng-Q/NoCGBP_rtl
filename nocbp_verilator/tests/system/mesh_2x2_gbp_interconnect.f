@@ -73,6 +73,7 @@
 ../v/gbp_pe/spm_arbiter.sv
 ../v/gbp_pe/spm_bank_dpi.sv
 ../v/gbp_pe/dma_engine.sv
+../v/gbp_pe/global_scheduler_dma_v0.sv
 
 ../v/gbp_pe/gbp_pe_control_subsystem.sv
 ../v/gbp_pe/gbp_pe_compute_subsystem.sv

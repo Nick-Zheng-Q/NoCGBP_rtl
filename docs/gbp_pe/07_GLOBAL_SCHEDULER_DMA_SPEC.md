@@ -419,7 +419,22 @@ Covered cases:
 - dump-only run skips load descriptors
 - table clear
 
-This is not yet connected to `mesh_2x2_gbp_system_top`. The current system test still drives `dma_engine` directly from C++. The next step is to put this sequencer between the system test host ports and `dma_engine`, while preserving the existing direct-DMA path as a compatibility option.
+This sequencer is now connected to `mesh_2x2_gbp_system_top` behind `gs_dma_enable_i`. The legacy direct `dma_desc_*` path is preserved when `gs_dma_enable_i=0`.
+
+System test path:
+
+```sh
+NOCBP_USE_DMA_LOAD=1 NOCBP_USE_DMA_DUMP=1 NOCBP_USE_GS_DMA=1 \
+  make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
+```
+
+Observed small 10-node result:
+
+- load through RTL sequencer: 23 descriptors / 182 words / 320 cycles
+- compute pass: 10 nodes completed
+- dump through RTL sequencer: 23 descriptors / 192 words / 623 cycles
+
+The PE node starts are still driven by C++ in this test. The next step is PE-side automatic node scheduling, so host/global control does not issue every node wave.
 
 ## 7. 待确认项
 

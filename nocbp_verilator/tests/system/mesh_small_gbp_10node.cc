@@ -152,6 +152,7 @@ static float u2f(uint32_t u) { union { float f; uint32_t u; } c; c.u = u; return
 static bool float_eq(float a, float b, float eps = 0.04f) { return std::fabs(a - b) <= eps; }
 static bool use_dma_load_path() { return std::getenv("NOCBP_USE_DMA_LOAD") != nullptr; }
 static bool use_dma_dump_path() { return std::getenv("NOCBP_USE_DMA_DUMP") != nullptr; }
+static bool use_gs_dma_path() { return std::getenv("NOCBP_USE_GS_DMA") != nullptr; }
 
 static bool resolve_pe_and_bank_from_scope(int& pe, int& bank) {
   svScope scope = svGetScope();
@@ -700,6 +701,17 @@ static void clear_dut_inputs(Vmesh_2x2_gbp_system_top* dut) {
   dut->sys_start_node_id_pe1_i = 0;
   dut->sys_start_node_id_pe2_i = 0;
   dut->sys_start_node_id_pe3_i = 0;
+  dut->gs_dma_enable_i = use_gs_dma_path() ? 1 : 0;
+  dut->gs_dma_clear_i = 0;
+  dut->gs_desc_valid_i = 0;
+  dut->gs_desc_direction_i = 0;
+  dut->gs_desc_pe_id_i = 0;
+  dut->gs_desc_dram_addr_i = 0;
+  dut->gs_desc_spm_addr_i = 0;
+  dut->gs_desc_length_words_i = 0;
+  dut->gs_desc_tag_i = 0;
+  dut->gs_start_valid_i = 0;
+  dut->gs_start_direction_i = 0;
   dut->dma_desc_valid_i = 0;
   dut->dma_desc_direction_i = 0;
   dut->dma_desc_pe_id_i = 0;
@@ -1612,6 +1624,71 @@ static int issue_node_list_by_pe(Vmesh_2x2_gbp_system_top* dut,
 }
 
 
+
+static int push_gs_dma_descriptor(Vmesh_2x2_gbp_system_top* dut, bool direction, int pe,
+                                  uint32_t dram_addr, uint32_t spm_addr, uint16_t words, uint8_t tag) {
+  dut->gs_desc_valid_i = 1;
+  dut->gs_desc_direction_i = direction ? 1 : 0;
+  dut->gs_desc_pe_id_i = pe;
+  dut->gs_desc_dram_addr_i = dram_addr;
+  dut->gs_desc_spm_addr_i = spm_addr;
+  dut->gs_desc_length_words_i = words;
+  dut->gs_desc_tag_i = tag;
+  for (int i = 0; i < 1000; ++i) {
+    if (dut->gs_desc_ready_o) {
+      tick(dut);
+      dut->gs_desc_valid_i = 0;
+      return 0;
+    }
+    tick(dut);
+  }
+  dut->gs_desc_valid_i = 0;
+  printf("FAIL: GS DMA descriptor not accepted pe=%d tag=0x%02x\n", pe, tag);
+  return 1;
+}
+
+static int start_gs_dma(Vmesh_2x2_gbp_system_top* dut, bool direction) {
+  dut->gs_start_valid_i = 1;
+  dut->gs_start_direction_i = direction ? 1 : 0;
+  for (int i = 0; i < 1000; ++i) {
+    if (dut->gs_start_ready_o) {
+      tick(dut);
+      dut->gs_start_valid_i = 0;
+      return 0;
+    }
+    tick(dut);
+  }
+  dut->gs_start_valid_i = 0;
+  printf("FAIL: GS DMA start not accepted direction=%u\n", unsigned(direction));
+  return 1;
+}
+
+static int wait_gs_dma_done(Vmesh_2x2_gbp_system_top* dut, uint64_t* cycle_accum) {
+  const uint64_t start = g_cycle;
+  for (int i = 0; i < 400000; ++i) {
+    if (dut->gs_done_valid_o) {
+      if (cycle_accum != nullptr) *cycle_accum += g_cycle - start;
+      if (dut->gs_mismatch_o || dut->gs_overflow_o) {
+        printf("FAIL: GS DMA status mismatch=%u overflow=%u issued=%u loaded=%u\n",
+               unsigned(dut->gs_mismatch_o), unsigned(dut->gs_overflow_o),
+               unsigned(dut->gs_issued_desc_count_o), unsigned(dut->gs_loaded_desc_count_o));
+        return 1;
+      }
+      tick(dut);
+      return 0;
+    }
+    tick(dut);
+  }
+  printf("FAIL: GS DMA timeout\n");
+  return 1;
+}
+
+static void clear_gs_dma_table(Vmesh_2x2_gbp_system_top* dut) {
+  dut->gs_dma_clear_i = 1;
+  tick(dut);
+  dut->gs_dma_clear_i = 0;
+}
+
 static int issue_dma_descriptor(Vmesh_2x2_gbp_system_top* dut, bool direction, int pe,
                                 uint32_t dram_addr, uint32_t spm_addr, uint16_t words, uint8_t tag) {
   dut->dma_desc_valid_i = 1;
@@ -1704,6 +1781,8 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
   g_dma_load_cycles = 0;
   uint32_t total_desc = 0;
   uint32_t total_words = 0;
+  const bool gs_dma = use_gs_dma_path();
+  if (gs_dma) clear_gs_dma_table(dut);
   for (int pe = 0; pe < kNumPEs; ++pe) {
     const auto ranges = collect_dma_word_ranges(pe);
     if (ranges.empty()) continue;
@@ -1718,8 +1797,12 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
         g_dma_dram[dram_idx_base + bi] = uint64_t(w0) | (uint64_t(w1) << 32);
       }
       const uint8_t tag = uint8_t(0x80u + ((pe + total_desc) & 0x3Fu));
-      if (issue_dma_descriptor(dut, false, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
-      if (wait_dma_done(dut, pe, tag, &g_dma_load_cycles) != 0) return 1;
+      if (gs_dma) {
+        if (push_gs_dma_descriptor(dut, false, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
+      } else {
+        if (issue_dma_descriptor(dut, false, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
+        if (wait_dma_done(dut, pe, tag, &g_dma_load_cycles) != 0) return 1;
+      }
       dram_addr += beats * 8u;
       total_desc++;
       total_words += r.length_words;
@@ -1728,8 +1811,13 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
            label, pe, ranges.size(),
            [&]() { uint32_t n = 0; for (const auto& r : ranges) n += r.length_words; return n; }());
   }
-  printf("  DMA load total_cycles=%llu descriptors=%u words=%u\n",
-         static_cast<unsigned long long>(g_dma_load_cycles), total_desc, total_words);
+  if (gs_dma && total_desc != 0) {
+    if (start_gs_dma(dut, false) != 0) return 1;
+    if (wait_gs_dma_done(dut, &g_dma_load_cycles) != 0) return 1;
+  }
+  printf("  DMA load total_cycles=%llu descriptors=%u words=%u%s\n",
+         static_cast<unsigned long long>(g_dma_load_cycles), total_desc, total_words,
+         gs_dma ? " via_gs" : "");
   return 0;
 }
 
@@ -1750,6 +1838,8 @@ static int dma_dump_to_dram_and_verify(Vmesh_2x2_gbp_system_top* dut, const char
   g_dma_dump_cycles = 0;
   uint32_t total_desc = 0;
   uint32_t total_words = 0;
+  const bool gs_dma = use_gs_dma_path();
+  if (gs_dma) clear_gs_dma_table(dut);
   for (int pe = 0; pe < kNumPEs; ++pe) {
     const auto ranges = collect_dma_word_ranges(pe);
     if (ranges.empty()) continue;
@@ -1761,10 +1851,14 @@ static int dma_dump_to_dram_and_verify(Vmesh_2x2_gbp_system_top* dut, const char
       for (uint32_t bi = 0; bi < beats; ++bi) g_dma_dram[dram_idx_base + bi] = 0;
 
       const uint8_t tag = uint8_t(0xC0u + ((pe + total_desc) & 0x3Fu));
-      if (issue_dma_descriptor(dut, true, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
-      if (wait_dma_done(dut, pe, tag, &g_dma_dump_cycles) != 0) return 1;
+      if (gs_dma) {
+        if (push_gs_dma_descriptor(dut, true, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
+      } else {
+        if (issue_dma_descriptor(dut, true, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
+        if (wait_dma_done(dut, pe, tag, &g_dma_dump_cycles) != 0) return 1;
+      }
 
-      for (uint32_t bi = 0; bi < beats; ++bi) {
+      if (!gs_dma) for (uint32_t bi = 0; bi < beats; ++bi) {
         const uint64_t got = g_dma_dram[dram_idx_base + bi];
         const uint32_t w0 = spm_read_word(pe, r.start_word + bi * 2u);
         const uint32_t w1 = spm_read_word(pe, r.start_word + bi * 2u + 1u);
@@ -1784,8 +1878,35 @@ static int dma_dump_to_dram_and_verify(Vmesh_2x2_gbp_system_top* dut, const char
            label, pe, ranges.size(),
            [&]() { uint32_t n = 0; for (const auto& r : ranges) n += r.length_words; return n; }());
   }
-  printf("  DMA dump total_cycles=%llu descriptors=%u words=%u\n",
-         static_cast<unsigned long long>(g_dma_dump_cycles), total_desc, total_words);
+  if (gs_dma && total_desc != 0) {
+    if (start_gs_dma(dut, true) != 0) return 1;
+    if (wait_gs_dma_done(dut, &g_dma_dump_cycles) != 0) return 1;
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      const auto ranges = collect_dma_word_ranges(pe);
+      if (ranges.empty()) continue;
+      uint32_t dram_addr = 0x800000u + 0x100000u * uint32_t(pe);
+      for (const auto& r : ranges) {
+        const uint32_t beats = (r.length_words + 1u) / 2u;
+        const uint32_t dram_idx_base = dram_addr >> 3;
+        for (uint32_t bi = 0; bi < beats; ++bi) {
+          const uint64_t got = g_dma_dram[dram_idx_base + bi];
+          const uint32_t w0 = spm_read_word(pe, r.start_word + bi * 2u);
+          const uint32_t w1 = spm_read_word(pe, r.start_word + bi * 2u + 1u);
+          const uint64_t exp = uint64_t(w0) | (uint64_t(w1) << 32);
+          if (got != exp) {
+            printf("FAIL: GS DMA dump mismatch %s PE%d dram=0x%08x spm_word=0x%05x got=0x%016llx exp=0x%016llx\n",
+                   label, pe, dram_addr + bi * 8u, r.start_word + bi * 2u,
+                   static_cast<unsigned long long>(got), static_cast<unsigned long long>(exp));
+            return 1;
+          }
+        }
+        dram_addr += beats * 8u;
+      }
+    }
+  }
+  printf("  DMA dump total_cycles=%llu descriptors=%u words=%u%s\n",
+         static_cast<unsigned long long>(g_dma_dump_cycles), total_desc, total_words,
+         gs_dma ? " via_gs" : "");
   return 0;
 }
 
