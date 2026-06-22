@@ -392,6 +392,35 @@ DMA 不需要理解数据格式，只做地址映射。
 
 ---
 
+
+### 3.8 Global Scheduler DMA descriptor sequencer status
+
+Implemented first P1 substep: `v/gbp_pe/global_scheduler_dma_v0.sv`.
+
+Current behavior:
+
+- Host/testbench writes DMA descriptors into a small RTL table.
+- Each descriptor contains direction, PE id, DRAM address, SPM address, length, and tag.
+- `start_direction=0` issues only DRAM -> SPM load descriptors.
+- `start_direction=1` issues only SPM -> DRAM dump descriptors.
+- The sequencer issues one descriptor to `dma_engine`, waits for the matching `(pe_id, tag)` completion, then advances to the next matching descriptor.
+- Mismatched completion or DMA error sets `mismatch_o`.
+
+Unit test:
+
+```sh
+make -C nocbp_verilator LEVEL=unit TEST=global_scheduler_dma_v0 VERILATOR_WARNINGS=none run
+```
+
+Covered cases:
+
+- mixed load/dump descriptor table
+- load-only run skips dump descriptors
+- dump-only run skips load descriptors
+- table clear
+
+This is not yet connected to `mesh_2x2_gbp_system_top`. The current system test still drives `dma_engine` directly from C++. The next step is to put this sequencer between the system test host ports and `dma_engine`, while preserving the existing direct-DMA path as a compatibility option.
+
 ## 7. 待确认项
 
 1. **AXI 接口宽度**：64-bit? 128-bit? 256-bit?

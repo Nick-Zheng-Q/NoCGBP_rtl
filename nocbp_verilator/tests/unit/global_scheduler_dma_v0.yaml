@@ -1,0 +1,3 @@
+top: global_scheduler_dma_v0_top
+top_sv: tops/unit/global_scheduler_dma_v0_top.sv
+rtl_f: tests/unit/global_scheduler_dma_v0.f
