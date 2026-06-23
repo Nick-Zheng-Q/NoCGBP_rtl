@@ -469,8 +469,20 @@ variable 后续通过 adjacency 指向这个 factor，再去读取这个 factor-
 state_base + 0: factor-owned outgoing message eta
 state_base + 1: factor-owned outgoing message Lambda
 state_base + 2 ...:
-  factor input / old message / cavity operands / simple test payload
+  factor input / old message / cavity operands
 ```
+
+Factor input follows the same padded operand-stream layout for dim=1/3/6:
+
+```text
+static stream        at state_base + 0
+cavity factor stream at state_base + static_stride
+cavity belief stream at state_base + static_stride + stream_stride
+old-to-other stream  at state_base + static_stride + 2*stream_stride
+```
+
+where `static_stride` and `stream_stride` are 16-word aligned.  Current slot
+sizes are 64 words for dim=1, 80 words for dim=3, and 192 words for dim=6.
 
 通用 factor 设计中，factor STATE 应该按 edge 保存 factor-owned messages：
 
@@ -717,7 +729,7 @@ factor node：
 ```text
 node_id     = 512 + local factor index
 state_base  = factor_input_base
-state_words = 8
+state_words = 64 for dim=1
 ```
 
 variable node：
@@ -794,17 +806,12 @@ line1000 dim=1 一轮观察到：
 
 ```text
 DMA load:
-  descriptors = 2015
-  words       = 30000
-  cycles      = 47015
+  descriptors = 12
+  words       = 75930
+  cycles      = 113920
 
 compute:
-  cycles      = 30919
-
-DMA dump:
-  descriptors = 2015
-  words       = 30000
-  cycles      = 92015
+  cycles      = 30940
 ```
 
 DMA descriptor 目前由 C++ testbench 下发。后续需要接到真正的 Global Scheduler。
@@ -830,4 +837,3 @@ DMA descriptor 目前由 C++ testbench 下发。后续需要接到真正的 Glob
 
 6. **dim=6 的最终数字还需要单独 system-level benchmark。**
    当前文档给出的是结构和已验证 dim=1 数字；dim=3/6 需要后续用对应 dataset 或专门 test 测量。
-

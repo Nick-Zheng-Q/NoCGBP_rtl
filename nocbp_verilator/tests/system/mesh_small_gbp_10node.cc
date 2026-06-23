@@ -966,17 +966,27 @@ static void set_start_node(Vmesh_2x2_gbp_system_top* dut, int pe, uint32_t node_
 static pair<int, int> pe_xy(int pe) { return {pe & 1, pe >> 1}; }
 
 static void write_factor_input(int pe, uint32_t base) {
-  for (int i = 0; i < 24; ++i) spm_write_word(pe, base + i, 0);
-  // Scalar factor input uses four operand windows at base+0, +2, +4, +6.
-  // These values are chosen so the overlapping dim=1 windows are consistent.
+  for (int i = 0; i < 64; ++i) spm_write_word(pe, base + uint32_t(i), 0);
+  // Scalar factor input uses the same padded operand stream layout as the RTL
+  // factor descriptor path:
+  //   static       : base + 0
+  //   cavity factor: base + 16
+  //   cavity belief: base + 32
+  //   old-to-other : base + 48
+  // L_io=0 keeps the Schur subtract term zero, so the output message equals
+  // static eta/Lambda at base+0/base+1.
   spm_write_float(pe, base + 0, 3.0f);  // static eta_i
   spm_write_float(pe, base + 1, 2.0f);  // static L_ii
-  spm_write_float(pe, base + 2, 1.0f);  // static L_io and cavity factor eta
-  spm_write_float(pe, base + 3, 1.0f);  // static old_eta and cavity factor L
-  spm_write_float(pe, base + 4, 1.0f);  // static old_L and cavity belief eta
-  spm_write_float(pe, base + 5, 1.0f);  // cavity belief L
-  spm_write_float(pe, base + 6, 0.0f);  // old to variable eta
-  spm_write_float(pe, base + 7, 0.0f);  // old to variable L
+  spm_write_float(pe, base + 2, 0.0f);  // static L_io
+  spm_write_float(pe, base + 3, 0.0f);  // static old_eta
+  spm_write_float(pe, base + 4, 0.0f);  // static old_L
+
+  spm_write_float(pe, base + 16, 0.0f); // cavity factor eta
+  spm_write_float(pe, base + 17, 1.0f); // cavity factor L
+  spm_write_float(pe, base + 32, 0.0f); // cavity belief eta
+  spm_write_float(pe, base + 33, 0.0f); // cavity belief L
+  spm_write_float(pe, base + 48, 0.0f); // old to variable eta
+  spm_write_float(pe, base + 49, 0.0f); // old to variable L
 }
 
 static void init_spm(vector<PairNode>& pairs, int num_pairs) {
@@ -991,7 +1001,7 @@ static void init_spm(vector<PairNode>& pairs, int num_pairs) {
     p.pe = i % kNumPEs;
     p.variable_id = uint32_t(8 + i);
     p.factor_id = uint32_t(512 + i);
-    p.factor_input_base = 0x3000 + uint32_t(i) * 16;
+    p.factor_input_base = 0x3000 + uint32_t(i) * 64;
     p.factor_out_base = p.factor_input_base;
     p.variable_state_base = 0x2000 + uint32_t(i) * 16;
     p.prior_eta = 0.25f * float(i + 1);
@@ -1004,7 +1014,7 @@ static void init_spm(vector<PairNode>& pairs, int num_pairs) {
     uint32_t adj_factor = 0x200 + uint32_t(i) * 4;
     uint32_t adj_var = adj_factor + 2;
 
-    spm_write_node_header(p.pe, p.factor_id, 1, 1, adj_factor, p.factor_input_base, 8);
+    spm_write_node_header(p.pe, p.factor_id, 1, 1, adj_factor, p.factor_input_base, 64);
     spm_write_adj_entry(p.pe, adj_factor, p.variable_id, x, y, 1);
     write_factor_input(p.pe, p.factor_input_base);
 
@@ -1032,7 +1042,7 @@ static RemoteCase init_remote_dependency_spm() {
   const uint32_t variable_adj_base = 0x280;
 
   // PE0 owns factor F64.  Its only neighbor is remote variable V12 on PE1.
-  spm_write_node_header(0, rc.factor_id, 1, 1, factor_adj_base, rc.factor_base, 8);
+  spm_write_node_header(0, rc.factor_id, 1, 1, factor_adj_base, rc.factor_base, 64);
   spm_write_adj_entry(0, factor_adj_base, rc.variable_id, 1, 0, 1);
   write_factor_input(0, rc.factor_base);
 
@@ -1559,26 +1569,29 @@ static uint32_t variable_state_stride_words(int dof) {
 
 static uint32_t factor_state_stride_words(int dof) {
   switch (dof) {
-    case 6: return 128;
-    case 3: return 64;
-    default: return 8;
+    case 6: return 192;
+    case 3: return 80;
+    default: return 64;
   }
 }
 
 static void write_factor_anchor_message_input(int pe, uint32_t base, float eta, float lam) {
   for (uint32_t i = 0; i < factor_state_stride_words(1); ++i) spm_write_word(pe, base + i, 0);
-  // For dim=1, set L_io=0 so the Schur subtract term is zero.  The factor
-  // compute path still runs the normal operand-window, cavity, LDLT, Schur,
-  // damping, and writeback sequence, but the output message equals the static
-  // target-side eta/Lambda stored at base+0/base+1.
+  // Full dim=1 factor stream layout, padded to 16-word operand stream
+  // boundaries.  L_io=0 makes the Schur subtract term zero, so the output
+  // message equals the static target-side eta/Lambda stored at base+0/base+1.
   spm_write_float(pe, base + 0, eta);   // static factor eta_i -> message eta
   spm_write_float(pe, base + 1, lam);   // static factor L_ii -> message Lambda
-  spm_write_float(pe, base + 2, 0.0f);  // static L_io and cavity factor eta
-  spm_write_float(pe, base + 3, 1.0f);  // static old eta and cavity factor L
-  spm_write_float(pe, base + 4, 0.0f);  // static old L and cavity belief eta
-  spm_write_float(pe, base + 5, 0.0f);  // cavity belief L
-  spm_write_float(pe, base + 6, 0.0f);  // old-to-variable eta
-  spm_write_float(pe, base + 7, 0.0f);  // old-to-variable L
+  spm_write_float(pe, base + 2, 0.0f);  // static L_io
+  spm_write_float(pe, base + 3, 0.0f);  // static old eta
+  spm_write_float(pe, base + 4, 0.0f);  // static old L
+
+  spm_write_float(pe, base + 16, 0.0f); // cavity factor eta
+  spm_write_float(pe, base + 17, 1.0f); // cavity factor L
+  spm_write_float(pe, base + 32, 0.0f); // cavity belief eta
+  spm_write_float(pe, base + 33, 0.0f); // cavity belief L
+  spm_write_float(pe, base + 48, 0.0f); // old-to-other eta
+  spm_write_float(pe, base + 49, 0.0f); // old-to-other L
 }
 
 static double dataset_mae_from_mu(const vector<DatasetVariableNode>& vars) {

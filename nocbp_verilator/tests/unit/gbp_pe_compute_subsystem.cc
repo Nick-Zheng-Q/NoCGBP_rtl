@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cmath>
+#include <vector>
 
 #include "verilated.h"
 #include "Vgbp_pe_compute_subsystem_top.h"
@@ -79,6 +80,14 @@ static uint32_t spm_read_word(Vgbp_pe_compute_subsystem_top* d, uint32_t addr) {
 }
 
 static int packed_count(int d) { return d * (d + 1) / 2; }
+static int message_words(int d) { return d + packed_count(d); }
+static int factor_static_words(int d) { return 2 * message_words(d) + d * d; }
+static int stream_stride_words(int words) { return ((words + 15) / 16) * 16; }
+static int factor_static_stride_words(int d) { return stream_stride_words(factor_static_words(d)); }
+static int factor_msg_stride_words(int d) { return stream_stride_words(message_words(d)); }
+static int factor_state_words(int d) {
+  return factor_static_stride_words(d) + 3 * factor_msg_stride_words(d);
+}
 static int packed_index(int row, int col, int d) {
   return row * d - row * (row - 1) / 2 + (col - row);
 }
@@ -355,15 +364,173 @@ static int test_two_sequential_belief_dim1(Vgbp_pe_compute_subsystem_top* d) {
 static void write_scalar_factor_input(Vgbp_pe_compute_subsystem_top* d,
                                       uint32_t base,
                                       float lambda, float eta) {
-  for (int i = 0; i < 24; i++) spm_write_word(d, base + i, 0);
-  spm_write_word(d, base + 0, f2u(lambda));
-  spm_write_word(d, base + 1, f2u(eta));
+  for (int i = 0; i < factor_state_words(1); i++) spm_write_word(d, base + uint32_t(i), 0);
+
+  // Full dim=1 factor state layout:
+  //   static: eta_i, L_ii, L_io, old_eta_i, old_L_i
+  //   cavity factor_o: eta_o, L_oo
+  //   cavity belief_o: eta_o, L_oo
+  //   old_to_o: eta_o, L_oo
+  spm_write_word(d, base + 0, f2u(eta));
+  spm_write_word(d, base + 1, f2u(lambda));
   spm_write_word(d, base + 2, f2u(1.0f));
-  spm_write_word(d, base + 3, f2u(1.0f));
-  spm_write_word(d, base + 4, f2u(1.0f));
-  spm_write_word(d, base + 5, f2u(1.0f));
-  spm_write_word(d, base + 6, f2u(0.0f));
-  spm_write_word(d, base + 7, f2u(0.0f));
+  spm_write_word(d, base + 3, f2u(0.0f));
+  spm_write_word(d, base + 4, f2u(0.0f));
+  const uint32_t cav_factor_base = base + uint32_t(factor_static_stride_words(1));
+  const uint32_t cav_belief_base = cav_factor_base + uint32_t(factor_msg_stride_words(1));
+  const uint32_t old_to_o_base   = cav_belief_base + uint32_t(factor_msg_stride_words(1));
+  spm_write_word(d, cav_factor_base + 0, f2u(1.0f));
+  spm_write_word(d, cav_factor_base + 1, f2u(1.0f));
+  spm_write_word(d, cav_belief_base + 0, f2u(1.0f));
+  spm_write_word(d, cav_belief_base + 1, f2u(1.0f));
+  spm_write_word(d, old_to_o_base + 0, f2u(0.0f));
+  spm_write_word(d, old_to_o_base + 1, f2u(0.0f));
+}
+
+static void append_identity_message(std::vector<uint32_t>& out, int dim, float eta0) {
+  for (int i = 0; i < dim; i++) out.push_back(f2u(i == 0 ? eta0 : 0.0f));
+  for (int row = 0; row < dim; row++) {
+    for (int col = row; col < dim; col++) {
+      out.push_back(f2u((row == col) ? 1.0f : 0.0f));
+    }
+  }
+}
+
+static void write_words(Vgbp_pe_compute_subsystem_top* d,
+                        uint32_t base,
+                        const std::vector<uint32_t>& words) {
+  for (uint32_t i = 0; i < words.size(); ++i) spm_write_word(d, base + i, words[i]);
+}
+
+static void write_identity_factor_input(Vgbp_pe_compute_subsystem_top* d,
+                                        uint32_t base,
+                                        int dim) {
+  const int total_words = factor_state_words(dim);
+  for (int i = 0; i < total_words + 16; i++) spm_write_word(d, base + uint32_t(i), 0);
+
+  std::vector<uint32_t> static_stream;
+  static_stream.reserve(factor_static_words(dim));
+
+  // OST_MSG_STATIC:
+  // eta_i=[1,0,...], L_ii=I, L_io=I dense, old_msg_to_i=0.
+  append_identity_message(static_stream, dim, 1.0f);
+  for (int r = 0; r < dim; r++) {
+    for (int c = 0; c < dim; c++) {
+      static_stream.push_back(f2u((r == c) ? 1.0f : 0.0f));
+    }
+  }
+  for (int i = 0; i < message_words(dim); i++) static_stream.push_back(f2u(0.0f));
+  write_words(d, base, static_stream);
+
+  // Cavity factor_o and belief_o are both eta=[1,0,...], L=I.
+  std::vector<uint32_t> cav;
+  append_identity_message(cav, dim, 1.0f);
+  const uint32_t cav_factor_base = base + uint32_t(factor_static_stride_words(dim));
+  const uint32_t cav_belief_base = cav_factor_base + uint32_t(factor_msg_stride_words(dim));
+  const uint32_t old_to_o_base   = cav_belief_base + uint32_t(factor_msg_stride_words(dim));
+  write_words(d, cav_factor_base, cav);
+  write_words(d, cav_belief_base, cav);
+
+  // old_to_o = 0.
+  std::vector<uint32_t> old_msg(message_words(dim), f2u(0.0f));
+  write_words(d, old_to_o_base, old_msg);
+}
+
+static int check_factor_identity_output(Vgbp_pe_compute_subsystem_top* d,
+                                        uint32_t base,
+                                        int dim,
+                                        const char* label) {
+  int local_errors = 0;
+  const int p = packed_count(dim);
+  for (int i = 0; i < dim; i++) {
+    float eta = u2f(spm_read_word(d, base + uint32_t(i)));
+    char msg[96]; std::snprintf(msg, sizeof(msg), "%s: eta[%d]=0", label, i);
+    int before = error_count;
+    check(std::fabs(eta) < 0.08f, msg);
+    local_errors += (error_count > before);
+  }
+  int idx = 0;
+  for (int row = 0; row < dim; row++) {
+    for (int col = row; col < dim; col++) {
+      float L = u2f(spm_read_word(d, base + uint32_t(dim + idx)));
+      float expected = (row == col) ? 0.5f : 0.0f;
+      char msg[96]; std::snprintf(msg, sizeof(msg), "%s: L[%d,%d]", label, row, col);
+      int before = error_count;
+      check(std::fabs(L - expected) < 0.08f, msg);
+      local_errors += (error_count > before);
+      idx++;
+    }
+  }
+  check(idx == p, "factor identity: checked packed L count");
+  return local_errors;
+}
+
+static int check_factor_finite_output(Vgbp_pe_compute_subsystem_top* d,
+                                      uint32_t base,
+                                      int dim,
+                                      const char* label) {
+  int local_errors = 0;
+  const int total = message_words(dim);
+  for (int i = 0; i < total; i++) {
+    float v = u2f(spm_read_word(d, base + uint32_t(i)));
+    char msg[96]; std::snprintf(msg, sizeof(msg), "%s: output[%d] finite", label, i);
+    int before = error_count;
+    check(std::isfinite(v), msg);
+    local_errors += (error_count > before);
+  }
+  return local_errors;
+}
+
+static int test_factor_dim3_full_static_layout(Vgbp_pe_compute_subsystem_top* d) {
+  std::printf("\n=== Compute Subsystem: factor dim=3 full static layout ===\n");
+  reset_dut(d);
+
+  const int dim = 3;
+  const uint32_t node_id = 0x91;
+  const uint32_t base = 0x1000;
+  write_identity_factor_input(d, base, dim);
+
+  issue_command_ex(d, node_id, 1, dim, 1, uint32_t(factor_state_words(dim)), base);
+  bool ok = wait_done(d, 10000);
+  check(ok, "factor_dim3: done_valid_o asserted");
+  if (!ok) return 1;
+  check(d->done_node_id_o == node_id, "factor_dim3: done_node_id");
+  check(d->done_is_factor_o == 1, "factor_dim3: done_is_factor=1");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_fail_r,
+        "factor_dim3: core fail=0");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_stream_error_r,
+        "factor_dim3: stream_error=0");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_nan_guard_r,
+        "factor_dim3: nan_guard=0");
+  for (int i = 0; i < 300; i++) tick(d);
+
+  return check_factor_identity_output(d, base, dim, "factor_dim3");
+}
+
+static int test_factor_dim6_full_static_layout(Vgbp_pe_compute_subsystem_top* d) {
+  std::printf("\n=== Compute Subsystem: factor dim=6 full static layout ===\n");
+  reset_dut(d);
+
+  const int dim = 6;
+  const uint32_t node_id = 0x92;
+  const uint32_t base = 0x1800;
+  write_identity_factor_input(d, base, dim);
+
+  issue_command_ex(d, node_id, 1, dim, 1, uint32_t(factor_state_words(dim)), base);
+  bool ok = wait_done(d, 20000);
+  check(ok, "factor_dim6: done_valid_o asserted");
+  if (!ok) return 1;
+  check(d->done_node_id_o == node_id, "factor_dim6: done_node_id");
+  check(d->done_is_factor_o == 1, "factor_dim6: done_is_factor=1");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_fail_r,
+        "factor_dim6: core fail=0");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_stream_error_r,
+        "factor_dim6: stream_error=0");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_nan_guard_r,
+        "factor_dim6: nan_guard=0");
+  for (int i = 0; i < 500; i++) tick(d);
+
+  return check_factor_finite_output(d, base, dim, "factor_dim6");
 }
 
 // ============================================================
@@ -378,7 +545,7 @@ static int test_two_sequential_factor_dim1(Vgbp_pe_compute_subsystem_top* d) {
   write_scalar_factor_input(d, base_a, 3.0f, 2.0f);
   write_scalar_factor_input(d, base_b, 4.0f, 8.0f);
 
-  issue_command_ex(d, node_a, 1, 1, 1, 8, base_a);
+  issue_command_ex(d, node_a, 1, 1, 1, uint32_t(factor_state_words(1)), base_a);
   bool ok_a = wait_done(d, 10000);
   check(ok_a, "seq_factor: first done_valid_o asserted");
   if (ok_a) {
@@ -387,7 +554,7 @@ static int test_two_sequential_factor_dim1(Vgbp_pe_compute_subsystem_top* d) {
   }
   for (int i = 0; i < 200; i++) tick(d);
 
-  issue_command_ex(d, node_b, 1, 1, 1, 8, base_b);
+  issue_command_ex(d, node_b, 1, 1, 1, uint32_t(factor_state_words(1)), base_b);
   bool ok_b = wait_done(d, 10000);
   check(ok_b, "seq_factor: second done_valid_o asserted");
   if (ok_b) {
@@ -531,6 +698,14 @@ int run_test(int argc, char** argv) {
 
   start_err = error_count;
   test_two_sequential_factor_dim1(dut);
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_factor_dim3_full_static_layout(dut);
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_factor_dim6_full_static_layout(dut);
   failures += (error_count > start_err);
 
   std::printf("\n========================================\n");

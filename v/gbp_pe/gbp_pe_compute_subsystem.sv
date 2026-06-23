@@ -75,7 +75,11 @@ module gbp_pe_compute_subsystem
   cu_cmd_t cu_cmd;
   logic [2:0] cu_cmd_d_i;
   logic [15:0] cu_cmd_e_i;
+  logic [15:0] cu_cmd_static_words_i;
   logic [15:0] cu_cmd_nbeats_per_stream;
+  logic [15:0] cu_cmd_static_nbeats;
+  logic [15:0] cu_cmd_stream_stride_i;
+  logic [15:0] cu_cmd_static_stride_i;
 
   always_comb begin
     cu_cmd.op = cmd_is_factor_i ? OP_MSG_F2V : OP_BELIEF;
@@ -119,36 +123,59 @@ module gbp_pe_compute_subsystem
     cu_cmd.regularize_en     = 1'b0;
     cu_cmd.degree            = 16'(cmd_adj_count_i);
 
-    // Decode input dimension and message scalar count E(d) = d + P(d).
-    cu_cmd_d_i               = (cmd_dof_i == 4'd6) ? 3'd6 : (cmd_dof_i == 4'd3) ? 3'd3 : 3'd1;
-    cu_cmd_e_i               = 16'(E(int'(cu_cmd_d_i)));
-    cu_cmd_nbeats_per_stream = (cu_cmd_e_i + 16'd15) / 16'd16;
+    // Decode input dimension, message scalar count E(d) = d + P(d), and
+    // full factor static stream length 2*E(d) + d*d.  This subsystem only
+    // receives one dof value today, so dim_i == dim_o.
+    unique case (cmd_dof_i)
+      4'd6: begin
+        cu_cmd_d_i            = 3'd6;
+        cu_cmd_e_i            = 16'd27;
+        cu_cmd_static_words_i = 16'd90;
+      end
+      4'd3: begin
+        cu_cmd_d_i            = 3'd3;
+        cu_cmd_e_i            = 16'd9;
+        cu_cmd_static_words_i = 16'd27;
+      end
+      default: begin
+        cu_cmd_d_i            = 3'd1;
+        cu_cmd_e_i            = 16'd2;
+        cu_cmd_static_words_i = 16'd5;
+      end
+    endcase
+    cu_cmd_nbeats_per_stream = (cu_cmd_e_i + 16'd15) >> 4;
+    cu_cmd_static_nbeats     = (cu_cmd_static_words_i + 16'd15) >> 4;
+    cu_cmd_stream_stride_i   = cu_cmd_nbeats_per_stream << 4;
+    cu_cmd_static_stride_i   = cu_cmd_static_nbeats << 4;
 
     if (cmd_is_factor_i) begin
-      // Factor (OP_MSG_F2V): four cavity operand streams, each E(d) scalars.
+      // Factor (OP_MSG_F2V): the static stream is
+      //   eta_i/L_ii, L_io_dense, old_msg_to_i
+      // with length 2*E(d) + d*d.  The three cavity streams each have E(d)
+      // scalars and are stored immediately after the static stream.
       cu_cmd.operand_desc[0].valid = 1'b1;
       cu_cmd.operand_desc[0].kind = OST_MSG_STATIC;
       cu_cmd.operand_desc[0].base_addr = {{32 - SPM_ADDR_W{1'b0}}, cmd_state_base_i};
-      cu_cmd.operand_desc[0].nbeats = cu_cmd_nbeats_per_stream;
+      cu_cmd.operand_desc[0].nbeats = cu_cmd_static_nbeats;
 
       cu_cmd.operand_desc[1].valid = 1'b1;
       cu_cmd.operand_desc[1].kind = OST_CAV_FACTOR_O;
       cu_cmd.operand_desc[1].base_addr = {
-        {32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + cu_cmd_e_i)
+        {32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + cu_cmd_static_stride_i)
       };
       cu_cmd.operand_desc[1].nbeats = cu_cmd_nbeats_per_stream;
 
       cu_cmd.operand_desc[2].valid = 1'b1;
       cu_cmd.operand_desc[2].kind = OST_CAV_BELIEF_O;
       cu_cmd.operand_desc[2].base_addr = {
-        {32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + 2 * cu_cmd_e_i)
+        {32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + cu_cmd_static_stride_i + cu_cmd_stream_stride_i)
       };
       cu_cmd.operand_desc[2].nbeats = cu_cmd_nbeats_per_stream;
 
       cu_cmd.operand_desc[3].valid = 1'b1;
       cu_cmd.operand_desc[3].kind = OST_CAV_OLD_TO_O;
       cu_cmd.operand_desc[3].base_addr = {
-        {32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + 3 * cu_cmd_e_i)
+        {32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + cu_cmd_static_stride_i + (cu_cmd_stream_stride_i << 1))
       };
       cu_cmd.operand_desc[3].nbeats = cu_cmd_nbeats_per_stream;
 

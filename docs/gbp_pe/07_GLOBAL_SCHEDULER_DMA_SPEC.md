@@ -481,8 +481,8 @@ With `NOCBP_USE_DMA_DUMP=1`, the testbench issues SPM → DRAM descriptors after
 The system test does not dump one large min-to-max SPM span. It builds descriptor ranges from explicit loader sections for dataset loads.  For the current dim=1 synthetic datasets, the loader places variable state, factor state, variable adjacency, and factor adjacency in compact per-PE sections, so DMA load uses a small number of long descriptors instead of many small sparse descriptors. Current observed examples:
 
 - small local 10-node test: load 23 descriptors / 182 words / 296 cycles; dump 23 descriptors / 192 words / 599 cycles.
-- line1000 1D one iteration: load 12 descriptors / 19986 words / 30004 cycles through the shared DMA path.
-- lattice1000 1D one iteration: load 12 descriptors / 32846 words / 49294 cycles through the shared DMA path.
+- line1000 1D one iteration: load 12 descriptors / 75930 words / 113920 cycles through the shared DMA path.
+- lattice1000 1D one iteration: load 12 descriptors / 140422 words / 210658 cycles through the shared DMA path.
 
 SPM -> DRAM dump remains available for functional checking, but the current synthetic-dataset flow does not need to dump results back before subgraph scheduling is implemented.
 
@@ -608,17 +608,17 @@ NOCBP_SYNTHETIC_DATASET=/tmp/line1000_1d.yaml NOCBP_DATASET_ITERS=1 NOCBP_REMOTE
 make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
 ```
 
-Observed line1000 dim=1 result after compact per-PE sections:
+Observed line1000 dim=1 result after factor state was changed to the full padded operand-stream layout:
 
-- DMA load: 12 descriptors, 19986 words, 30004 cycles through the shared DMA path.
-- Compute: 999 factors + 999 variables, 30944 cycles, MAE 10.0 -> 5.0008.
+- DMA load: 12 descriptors, 75930 words, 113920 cycles through the shared DMA path.
+- Compute: 999 factors + 999 variables, 30940 cycles, MAE 10.0 -> 5.0008.
 
-Observed lattice1000 dim=1 result after compact per-PE sections:
+Observed lattice1000 dim=1 result after factor state was changed to the full padded operand-stream layout:
 
-- DMA load: 12 descriptors, 32846 words, 49294 cycles through the shared DMA path.
-- Compute: 1921 factors + 991 variables, 47508 cycles, MAE 10.0 -> 5.0008.
+- DMA load: 12 descriptors, 140422 words, 210658 cycles through the shared DMA path.
+- Compute: 1921 factors + 991 variables, 47513 cycles, MAE 10.0 -> 5.0008.
 
-The DMA load path is now close to the compute time for these one-iteration smoke tests.  SPM -> DRAM dump is still supported for checking, but the synthetic-dataset run path does not require it until subgraph scheduling needs result writeback.
+The DMA load path is now larger than compute time for these one-iteration smoke tests because dim=1 factors use the same padded four-stream factor layout as dim=3 and dim=6.  SPM -> DRAM dump is still supported for checking, but the synthetic-dataset run path does not require it until subgraph scheduling needs result writeback.
 
 ## 12. DMA descriptor statistics and load range selection
 
@@ -635,34 +635,51 @@ Two correct load plans are built in C++:
 1. **Written-word footprint ranges**: scan the SPM words actually written by the loader and merge only small gaps. This avoids transferring large zero-filled holes.
 2. **Section ranges**: use explicit loader-known sections for headers, variable state slots, factor state slots, variable adjacency slots, and factor adjacency slots.
 
-The synthetic-dataset loader now uses a compact per-PE layout for dim=1:
+The synthetic-dataset loader uses compact per-PE sections, but factor state slots are no longer the old 8-word dim=1 shortcut.  Each factor state slot follows the RTL operand descriptor layout:
 
 - variable state stride: 4 words per local variable.
-- factor state stride: 8 words per local factor.
+- factor state stride: 64 words per local dim=1 factor.
 - variable adjacency: prefix-sum packed two-word entries.
 - factor adjacency: packed two-word entries.
 - headers remain at the existing header section, while dataset payload sections start at `0x9000` in each PE SPM.
 
-For future dim=3 and dim=6 data, the loader has power-of-two state stride helpers so state base calculations can use shifts instead of general multiplication. The RTL header address calculations that used `node_id * 2` were changed to `node_id << 1`.
+The factor state slot is four padded operand streams:
+
+```text
+static stream       = 2*E(d) + d*d words, padded to a 16-word boundary
+cavity factor       = E(d) words, padded to a 16-word boundary
+cavity belief       = E(d) words, padded to a 16-word boundary
+old-to-other message = E(d) words, padded to a 16-word boundary
+```
+
+Current slot sizes are:
+
+```text
+dim=1: 16 + 16 + 16 + 16 = 64 words
+dim=3: 32 + 16 + 16 + 16 = 80 words
+dim=6: 96 + 32 + 32 + 32 = 192 words
+```
+
+The padding keeps every operand stream at the start of a 16-scalar operand beat.  This matches the current read-stream path, which is beat-addressed and does not realign odd or sub-beat descriptor bases.  For future dim=3 and dim=6 data, the loader has power-of-two state stride helpers so state base calculations can use shifts instead of general multiplication. The RTL header address calculations that used `node_id * 2` were changed to `node_id << 1`.
 
 The test chooses the lower estimated-cost plan by default.  If footprint and section plans have equal cost, it chooses section ranges. `NOCBP_FORCE_DMA_SECTIONS=1` forces section ranges, and `NOCBP_DISABLE_DMA_SECTIONS=1` disables section ranges.
 
-Observed 1-iteration shared-DMA load results after compact SPM layout:
+Observed 1-iteration shared-DMA load results after the full padded factor operand-stream layout:
 
 ```text
 line1000:
   chosen plan: section
-  footprint: 12 descriptors, 19986 words
-  section:   12 descriptors, 19986 words
-  DMA load: 30004 cycles
-  compute:  30944 cycles
+  footprint: 12 descriptors, 75930 words
+  section:   12 descriptors, 75930 words
+  DMA load: 113920 cycles
+  compute:  30940 cycles
 
 lattice1000:
   chosen plan: section
-  footprint: 12 descriptors, 32846 words
-  section:   12 descriptors, 32846 words
-  DMA load: 49294 cycles
-  compute:  47508 cycles
+  footprint: 12 descriptors, 140422 words
+  section:   12 descriptors, 140422 words
+  DMA load: 210658 cycles
+  compute:  47513 cycles
 ```
 
-Compared with the previous sparse fixed-stride layout, line1000 load changed from 2015 descriptors / 30000 words / 49031 cycles to 12 descriptors / 19986 words / 30004 cycles.  Lattice1000 load changed from 1999 descriptors / 52080 words / 82119 cycles to 12 descriptors / 32846 words / 49294 cycles.
+Compared with the old 8-word dim=1 shortcut, the descriptor count stays low but the transferred word count increases because every factor now reserves the full four-stream slot.  Recovering the old compact DMA word count would require either stream-base realignment support in the read path or a separate compact dim=1 factor layout.
