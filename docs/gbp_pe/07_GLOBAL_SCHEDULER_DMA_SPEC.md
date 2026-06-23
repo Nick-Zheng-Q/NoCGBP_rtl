@@ -478,10 +478,13 @@ With `NOCBP_USE_DMA_LOAD=1`, the C++ loader writes a host-side SPM image, packs 
 
 With `NOCBP_USE_DMA_DUMP=1`, the testbench issues SPM → DRAM descriptors after compute and verifies the DRAM BFM contents against the final SPM contents. The C++ path now checks both directions at the system top.
 
-The system test does not dump one large min-to-max SPM span. It builds descriptor ranges from the written SPM word footprint and merges only small gaps. This keeps sparse SPM images from turning into long zero-filled DMA transfers. Current observed examples:
+The system test does not dump one large min-to-max SPM span. It builds descriptor ranges from explicit loader sections for dataset loads.  For the current dim=1 synthetic datasets, the loader places variable state, factor state, variable adjacency, and factor adjacency in compact per-PE sections, so DMA load uses a small number of long descriptors instead of many small sparse descriptors. Current observed examples:
 
 - small local 10-node test: load 23 descriptors / 182 words / 296 cycles; dump 23 descriptors / 192 words / 599 cycles.
-- line1000 1D one iteration: load 2015 descriptors / 30000 words / 47015 cycles; dump 2015 descriptors / 30000 words / 92015 cycles.
+- line1000 1D one iteration: load 12 descriptors / 19986 words / 30004 cycles through the shared DMA path.
+- lattice1000 1D one iteration: load 12 descriptors / 32846 words / 49294 cycles through the shared DMA path.
+
+SPM -> DRAM dump remains available for functional checking, but the current synthetic-dataset flow does not need to dump results back before subgraph scheduling is implemented.
 
 ## 8. PE-local contiguous node range start (implemented V0)
 
@@ -605,19 +608,17 @@ NOCBP_SYNTHETIC_DATASET=/tmp/line1000_1d.yaml NOCBP_DATASET_ITERS=1 NOCBP_REMOTE
 make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
 ```
 
-Observed line1000 dim=1 result:
+Observed line1000 dim=1 result after compact per-PE sections:
 
-- DMA load: 2015 descriptors, 30000 words, 49031 cycles through the shared DMA path.
-- Compute: 999 factors + 999 variables, 30949 cycles, MAE 10.0 -> 5.0008.
-- DMA dump: 2015 descriptors, 30000 words, 94031 cycles, verified against SPM.
+- DMA load: 12 descriptors, 19986 words, 30004 cycles through the shared DMA path.
+- Compute: 999 factors + 999 variables, 30944 cycles, MAE 10.0 -> 5.0008.
 
-Observed lattice1000 dim=1 result:
+Observed lattice1000 dim=1 result after compact per-PE sections:
 
-- DMA load: 1999 descriptors, 52080 words, 82119 cycles through the shared DMA path.
-- Compute: 1921 factors + 991 variables, 47513 cycles, MAE 10.0 -> 5.0008.
-- DMA dump: 1999 descriptors, 52080 words, 160239 cycles, verified against SPM.
+- DMA load: 12 descriptors, 32846 words, 49294 cycles through the shared DMA path.
+- Compute: 1921 factors + 991 variables, 47508 cycles, MAE 10.0 -> 5.0008.
 
-The DMA path is functionally correct for these smoke tests, but it is slower than compute because each sparse range is issued as a separate descriptor and the current dump path verifies the full written SPM footprint.  Later work should reduce descriptor count by improving SPM image layout and by using larger contiguous DMA ranges where possible.
+The DMA load path is now close to the compute time for these one-iteration smoke tests.  SPM -> DRAM dump is still supported for checking, but the synthetic-dataset run path does not require it until subgraph scheduling needs result writeback.
 
 ## 12. DMA descriptor statistics and load range selection
 
@@ -632,26 +633,36 @@ DMA load plan ... chosen=footprint|section footprint_cost=... section_cost=...
 Two correct load plans are built in C++:
 
 1. **Written-word footprint ranges**: scan the SPM words actually written by the loader and merge only small gaps. This avoids transferring large zero-filled holes.
-2. **Section ranges**: use explicit loader-known sections for headers, variable state slots, factor state slots, variable adjacency slots, and factor adjacency slots. This greatly reduces descriptor count, but it may transfer more words when the current SPM layout has fixed-stride holes.
+2. **Section ranges**: use explicit loader-known sections for headers, variable state slots, factor state slots, variable adjacency slots, and factor adjacency slots.
 
-The test chooses the lower estimated-cost plan by default. `NOCBP_FORCE_DMA_SECTIONS=1` forces section ranges, and `NOCBP_DISABLE_DMA_SECTIONS=1` disables section ranges. The current safe SPM layout keeps the existing variable state and adjacency address conventions because moving adjacency bases changed lattice1000 results. Therefore the section plan is visible for analysis but is usually not chosen yet.
+The synthetic-dataset loader now uses a compact per-PE layout for dim=1:
 
-Observed 1-iteration shared-DMA load results after this change:
+- variable state stride: 4 words per local variable.
+- factor state stride: 8 words per local factor.
+- variable adjacency: prefix-sum packed two-word entries.
+- factor adjacency: packed two-word entries.
+- headers remain at the existing header section, while dataset payload sections start at `0x9000` in each PE SPM.
+
+For future dim=3 and dim=6 data, the loader has power-of-two state stride helpers so state base calculations can use shifts instead of general multiplication. The RTL header address calculations that used `node_id * 2` were changed to `node_id << 1`.
+
+The test chooses the lower estimated-cost plan by default.  If footprint and section plans have equal cost, it chooses section ranges. `NOCBP_FORCE_DMA_SECTIONS=1` forces section ranges, and `NOCBP_DISABLE_DMA_SECTIONS=1` disables section ranges.
+
+Observed 1-iteration shared-DMA load results after compact SPM layout:
 
 ```text
 line1000:
-  chosen plan: footprint
-  footprint: 2015 descriptors, 30000 words
-  section:     24 descriptors, 55930 words
-  DMA load: 49031 cycles
-  compute:  30949 cycles
+  chosen plan: section
+  footprint: 12 descriptors, 19986 words
+  section:   12 descriptors, 19986 words
+  DMA load: 30004 cycles
+  compute:  30944 cycles
 
 lattice1000:
-  chosen plan: footprint
-  footprint: 1999 descriptors, 52080 words
-  section:     24 descriptors, 75942 words
-  DMA load: 82119 cycles
-  compute:  47513 cycles
+  chosen plan: section
+  footprint: 12 descriptors, 32846 words
+  section:   12 descriptors, 32846 words
+  DMA load: 49294 cycles
+  compute:  47508 cycles
 ```
 
-This means descriptor count is not the only bottleneck for the current layout; transferring the fixed-stride holes costs more than the descriptor reduction saves. The next safe DMA improvement is to change the compute-visible SPM layout only after proving that the new adjacency/state address ranges preserve line1000 and lattice1000 results.
+Compared with the previous sparse fixed-stride layout, line1000 load changed from 2015 descriptors / 30000 words / 49031 cycles to 12 descriptors / 19986 words / 30004 cycles.  Lattice1000 load changed from 1999 descriptors / 52080 words / 82119 cycles to 12 descriptors / 32846 words / 49294 cycles.

@@ -1541,8 +1541,32 @@ struct DatasetFactorNode {
   float msg_lam;
 };
 
+static uint32_t words_for_dof(int dof) {
+  switch (dof) {
+    case 6: return 27;
+    case 3: return 9;
+    default: return 2;
+  }
+}
+
+static uint32_t variable_state_stride_words(int dof) {
+  switch (dof) {
+    case 6: return 64;
+    case 3: return 16;
+    default: return 4;
+  }
+}
+
+static uint32_t factor_state_stride_words(int dof) {
+  switch (dof) {
+    case 6: return 128;
+    case 3: return 64;
+    default: return 8;
+  }
+}
+
 static void write_factor_anchor_message_input(int pe, uint32_t base, float eta, float lam) {
-  for (int i = 0; i < 24; ++i) spm_write_word(pe, base + i, 0);
+  for (uint32_t i = 0; i < factor_state_stride_words(1); ++i) spm_write_word(pe, base + i, 0);
   // For dim=1, set L_io=0 so the Schur subtract term is zero.  The factor
   // compute path still runs the normal operand-window, cavity, LDLT, Schur,
   // damping, and writeback sequence, but the output message equals the static
@@ -2204,7 +2228,7 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
     bool use_sections = false;
     if (have_sections && !disable_dma_section_ranges()) {
       use_sections = force_dma_section_ranges() ||
-          (estimate_dma_range_cost(section_ranges) < estimate_dma_range_cost(footprint_ranges));
+          (estimate_dma_range_cost(section_ranges) <= estimate_dma_range_cost(footprint_ranges));
     }
     const auto& ranges = use_sections ? section_ranges : footprint_ranges;
     if (ranges.empty()) continue;
@@ -2421,43 +2445,51 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   array<uint32_t, kNumPEs> fac_state_base{};
   array<uint32_t, kNumPEs> var_adj_base{};
   array<uint32_t, kNumPEs> fac_adj_base{};
+  array<uint32_t, kNumPEs> var_state_cursor{};
+  array<uint32_t, kNumPEs> fac_state_cursor{};
   array<uint32_t, kNumPEs> var_adj_cursor{};
   array<uint32_t, kNumPEs> fac_adj_cursor{};
-  array<uint32_t, kNumPEs> fac_state_cursor{};
 
   for (int pe = 0; pe < kNumPEs; ++pe) {
-    var_state_base[pe] = kVarNodeBase << 4;
-    fac_state_base[pe] = 0x2000u;
-    uint32_t var_adj_words = uint32_t(var_local_count[pe]) * 16u;
-    var_adj_base[pe] = 0x4000u;
-    fac_adj_base[pe] = 0x6000u;
+    uint32_t cursor = 0x9000u;
+    var_state_base[pe] = cursor;
+    const uint32_t var_state_words = uint32_t(var_local_count[pe]) * variable_state_stride_words(1);
+    cursor += var_state_words;
+    fac_state_base[pe] = cursor;
+    const uint32_t fac_state_words = uint32_t(factor_local_count[pe]) * factor_state_stride_words(1);
+    cursor += fac_state_words;
+    var_adj_base[pe] = cursor;
+    uint32_t var_adj_words = 0;
+    for (const auto& v : vars) if (v.pe == pe) var_adj_words += uint32_t(v.degree) * 2u;
+    cursor += var_adj_words;
+    fac_adj_base[pe] = cursor;
+    const uint32_t fac_adj_words = uint32_t(factor_local_count[pe]) * 2u;
+    cursor += fac_adj_words;
 
+    var_state_cursor[pe] = var_state_base[pe];
     fac_state_cursor[pe] = fac_state_base[pe];
     var_adj_cursor[pe] = var_adj_base[pe];
     fac_adj_cursor[pe] = fac_adj_base[pe];
 
     add_spm_load_section(pe, "var_headers", kVarNodeBase * 2u, uint32_t(var_local_count[pe]) * 2u);
     add_spm_load_section(pe, "factor_headers", kFacNodeBase * 2u, uint32_t(factor_local_count[pe]) * 2u);
-    if (var_local_count[pe] != 0) {
-      const uint32_t first_var_state = kVarNodeBase << 4;
-      const uint32_t last_var_state_end = (kVarNodeBase + uint32_t(var_local_count[pe] - 1)) * 16u + 4u;
-      add_spm_load_section(pe, "var_state_slots", first_var_state, last_var_state_end - first_var_state);
-    }
-    add_spm_load_section(pe, "factor_state_slots", fac_state_base[pe], uint32_t(factor_local_count[pe]) * 16u);
-    add_spm_load_section(pe, "var_adjacency_slots", var_adj_base[pe], var_adj_words);
-    add_spm_load_section(pe, "factor_adjacency_slots", fac_adj_base[pe], uint32_t(factor_local_count[pe]) * 4u);
+    add_spm_load_section(pe, "var_state_d1", var_state_base[pe], var_state_words);
+    add_spm_load_section(pe, "factor_state_d1", fac_state_base[pe], fac_state_words);
+    add_spm_load_section(pe, "var_adjacency", var_adj_base[pe], var_adj_words);
+    add_spm_load_section(pe, "factor_adjacency", fac_adj_base[pe], fac_adj_words);
   }
 
   for (auto& v : vars) {
-    v.state_base = v.node_id << 4;
+    v.state_base = var_state_cursor[v.pe];
+    var_state_cursor[v.pe] += variable_state_stride_words(1);
     v.adj_base = var_adj_cursor[v.pe];
-    var_adj_cursor[v.pe] += 16u;
+    var_adj_cursor[v.pe] += uint32_t(v.degree) * 2u;
   }
   for (auto& f : factors) {
     f.state_base = fac_state_cursor[f.pe];
-    fac_state_cursor[f.pe] += 16u;
+    fac_state_cursor[f.pe] += factor_state_stride_words(1);
     f.adj_base = fac_adj_cursor[f.pe];
-    fac_adj_cursor[f.pe] += 4u;
+    fac_adj_cursor[f.pe] += 2u;
   }
 
   if (std::getenv("NOCBP_DATASET_LAYOUT_VERBOSE") != nullptr) {

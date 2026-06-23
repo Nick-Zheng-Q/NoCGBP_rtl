@@ -108,9 +108,9 @@ module metadata_scanner
   logic                 spm_rd_pending_r;
   logic [SPM_ADDR_W-1:0] spm_rd_addr_r;
 
-  // Header address: header_base + node_id * HEADER_WORDS
-  // For simplicity, header_base = 0 (META region starts at address 0)
-  wire [SPM_ADDR_W-1:0] header_addr_w = SPM_ADDR_W'(cmd_node_id_i) * HEADER_WORDS;
+  // Header address: header_base + (node_id << 1).
+  // For simplicity, header_base = 0 (META region starts at address 0).
+  wire [SPM_ADDR_W-1:0] header_addr_w = SPM_ADDR_W'(cmd_node_id_i) << 1;
 
   // AdjEntry address: adj_base + 2*adj_idx because each AdjEntry is one 64-bit beat.
   wire [SPM_ADDR_W-1:0] adj_addr_w = hdr_adj_base_r + (SPM_ADDR_W'(adj_idx_r) << 1);

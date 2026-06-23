@@ -84,7 +84,7 @@ module pull_server
   // Header address from the latched request.  The ingress request can be a
   // one-cycle handshake; after S_IDLE accepts it, S_LOOKUP must not depend on
   // the live request input bus.
-  wire [SPM_ADDR_W-1:0] header_addr_w = SPM_ADDR_W'(target_node_id_r) * SPM_ADDR_W'(2);
+  wire [SPM_ADDR_W-1:0] header_addr_w = SPM_ADDR_W'(target_node_id_r) << 1;
 
   // State data address: state_base + data_cnt
   wire [SPM_ADDR_W-1:0] state_addr_w = state_base_r + SPM_ADDR_W'(data_cnt_r);

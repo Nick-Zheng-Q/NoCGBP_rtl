@@ -409,7 +409,7 @@ module gbp_pe_control_subsystem
 
   wire [SPM_ADDR_W-1:0] lr_spm_rd_addr_w;
   assign lr_spm_rd_addr_w = (lr_state_r == S_RD_HDR)
-                              ? (SPM_ADDR_W'(lr_neighbor_id_r) * SPM_ADDR_W'(2))
+                              ? (SPM_ADDR_W'(lr_neighbor_id_r) << 1)
                               : lr_state_base_r + SPM_ADDR_W'(lr_state_cnt_r);
 
   // The SPM read port returns data after the request cycle.  The shared port
