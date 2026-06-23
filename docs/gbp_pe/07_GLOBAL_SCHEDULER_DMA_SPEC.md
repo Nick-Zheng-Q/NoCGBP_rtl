@@ -662,6 +662,12 @@ dim=6: 96 + 32 + 32 + 32 = 192 words
 
 The padding keeps every operand stream at the start of a 16-scalar operand beat.  This matches the current read-stream path, which is beat-addressed and does not realign odd or sub-beat descriptor bases.  For future dim=3 and dim=6 data, the loader has power-of-two state stride helpers so state base calculations can use shifts instead of general multiplication. The RTL header address calculations that used `node_id * 2` were changed to `node_id << 1`.
 
+The PE-local SPM allocation stride and the node-header `state_words` field are
+not the same quantity for factor nodes.  The allocation stride is the full
+operand slot size above.  The header `state_words` field is the compact
+factor-owned message payload length used by the NoC fetch response path; for
+dim=1 synthetic factors this is 2 words.
+
 The test chooses the lower estimated-cost plan by default.  If footprint and section plans have equal cost, it chooses section ranges. `NOCBP_FORCE_DMA_SECTIONS=1` forces section ranges, and `NOCBP_DISABLE_DMA_SECTIONS=1` disables section ranges.
 
 Observed 1-iteration shared-DMA load results after the full padded factor operand-stream layout:

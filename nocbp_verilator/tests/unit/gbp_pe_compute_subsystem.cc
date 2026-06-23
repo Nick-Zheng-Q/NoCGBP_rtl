@@ -387,6 +387,94 @@ static void write_scalar_factor_input(Vgbp_pe_compute_subsystem_top* d,
   spm_write_word(d, old_to_o_base + 1, f2u(0.0f));
 }
 
+static void write_scalar_factor_input_custom(Vgbp_pe_compute_subsystem_top* d,
+                                             uint32_t base,
+                                             float eta_i,
+                                             float L_ii,
+                                             float L_io,
+                                             float old_eta_i,
+                                             float old_L_i,
+                                             float cav_factor_eta,
+                                             float cav_factor_L,
+                                             float cav_belief_eta,
+                                             float cav_belief_L,
+                                             float old_to_o_eta,
+                                             float old_to_o_L) {
+  for (int i = 0; i < factor_state_words(1); i++) spm_write_word(d, base + uint32_t(i), 0);
+
+  spm_write_word(d, base + 0, f2u(eta_i));
+  spm_write_word(d, base + 1, f2u(L_ii));
+  spm_write_word(d, base + 2, f2u(L_io));
+  spm_write_word(d, base + 3, f2u(old_eta_i));
+  spm_write_word(d, base + 4, f2u(old_L_i));
+
+  const uint32_t cav_factor_base = base + uint32_t(factor_static_stride_words(1));
+  const uint32_t cav_belief_base = cav_factor_base + uint32_t(factor_msg_stride_words(1));
+  const uint32_t old_to_o_base   = cav_belief_base + uint32_t(factor_msg_stride_words(1));
+  spm_write_word(d, cav_factor_base + 0, f2u(cav_factor_eta));
+  spm_write_word(d, cav_factor_base + 1, f2u(cav_factor_L));
+  spm_write_word(d, cav_belief_base + 0, f2u(cav_belief_eta));
+  spm_write_word(d, cav_belief_base + 1, f2u(cav_belief_L));
+  spm_write_word(d, old_to_o_base + 0, f2u(old_to_o_eta));
+  spm_write_word(d, old_to_o_base + 1, f2u(old_to_o_L));
+}
+
+static int test_factor_dim1_nonzero_lio_golden(Vgbp_pe_compute_subsystem_top* d) {
+  std::printf("\n=== Compute Subsystem: factor dim=1 nonzero L_io golden ===\n");
+  reset_dut(d);
+
+  const uint32_t node_id = 0x93;
+  const uint32_t base = 0x1c00;
+
+  const float eta_i = 3.0f;
+  const float L_ii = 4.0f;
+  const float L_io = 1.5f;
+  const float old_eta_i = 0.0f;
+  const float old_L_i = 0.0f;
+  const float cav_factor_eta = 2.0f;
+  const float cav_factor_L = 5.0f;
+  const float cav_belief_eta = 1.0f;
+  const float cav_belief_L = 3.0f;
+  const float old_to_o_eta = 0.5f;
+  const float old_to_o_L = 1.0f;
+
+  write_scalar_factor_input_custom(d, base,
+                                   eta_i, L_ii, L_io, old_eta_i, old_L_i,
+                                   cav_factor_eta, cav_factor_L,
+                                   cav_belief_eta, cav_belief_L,
+                                   old_to_o_eta, old_to_o_L);
+
+  issue_command_ex(d, node_id, 1, 1, 1, uint32_t(factor_state_words(1)), base);
+  bool ok = wait_done(d, 10000);
+  check(ok, "factor_dim1_lio: done_valid_o asserted");
+  if (!ok) return 1;
+  check(d->done_node_id_o == node_id, "factor_dim1_lio: done_node_id");
+  check(d->done_is_factor_o == 1, "factor_dim1_lio: done_is_factor=1");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_fail_r,
+        "factor_dim1_lio: core fail=0");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_stream_error_r,
+        "factor_dim1_lio: stream_error=0");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_nan_guard_r,
+        "factor_dim1_lio: nan_guard=0");
+  for (int i = 0; i < 200; i++) tick(d);
+
+  const float cav_eta = cav_factor_eta + cav_belief_eta - old_to_o_eta;
+  const float cav_L = cav_factor_L + cav_belief_L - old_to_o_L;
+  const float solve_eta = cav_eta / cav_L;
+  const float solve_L = L_io / cav_L;
+  const float expected_eta = eta_i - L_io * solve_eta;
+  const float expected_L = L_ii - L_io * solve_L;
+  const float got_eta = u2f(spm_read_word(d, base + 0));
+  const float got_L = u2f(spm_read_word(d, base + 1));
+
+  std::printf("  got eta=%f L=%f expected eta=%f L=%f\n",
+              got_eta, got_L, expected_eta, expected_L);
+  check(std::fabs(got_eta - expected_eta) < 0.08f, "factor_dim1_lio: eta matches golden");
+  check(std::fabs(got_L - expected_L) < 0.08f, "factor_dim1_lio: L matches golden");
+
+  return error_count > 0 ? 1 : 0;
+}
+
 static void append_identity_message(std::vector<uint32_t>& out, int dim, float eta0) {
   for (int i = 0; i < dim; i++) out.push_back(f2u(i == 0 ? eta0 : 0.0f));
   for (int row = 0; row < dim; row++) {
@@ -698,6 +786,10 @@ int run_test(int argc, char** argv) {
 
   start_err = error_count;
   test_two_sequential_factor_dim1(dut);
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_factor_dim1_nonzero_lio_golden(dut);
   failures += (error_count > start_err);
 
   start_err = error_count;

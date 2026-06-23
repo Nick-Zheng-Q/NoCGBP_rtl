@@ -973,20 +973,20 @@ static void write_factor_input(int pe, uint32_t base) {
   //   cavity factor: base + 16
   //   cavity belief: base + 32
   //   old-to-other : base + 48
-  // L_io=0 keeps the Schur subtract term zero, so the output message equals
-  // static eta/Lambda at base+0/base+1.
+  // Use nonzero L_io so the system-level small tests cover the Schur update
+  // instead of only the static-message shortcut.
   spm_write_float(pe, base + 0, 3.0f);  // static eta_i
-  spm_write_float(pe, base + 1, 2.0f);  // static L_ii
-  spm_write_float(pe, base + 2, 0.0f);  // static L_io
+  spm_write_float(pe, base + 1, 4.0f);  // static L_ii
+  spm_write_float(pe, base + 2, 1.5f);  // static L_io
   spm_write_float(pe, base + 3, 0.0f);  // static old_eta
   spm_write_float(pe, base + 4, 0.0f);  // static old_L
 
-  spm_write_float(pe, base + 16, 0.0f); // cavity factor eta
-  spm_write_float(pe, base + 17, 1.0f); // cavity factor L
-  spm_write_float(pe, base + 32, 0.0f); // cavity belief eta
-  spm_write_float(pe, base + 33, 0.0f); // cavity belief L
-  spm_write_float(pe, base + 48, 0.0f); // old to variable eta
-  spm_write_float(pe, base + 49, 0.0f); // old to variable L
+  spm_write_float(pe, base + 16, 2.0f); // cavity factor eta
+  spm_write_float(pe, base + 17, 5.0f); // cavity factor L
+  spm_write_float(pe, base + 32, 1.0f); // cavity belief eta
+  spm_write_float(pe, base + 33, 3.0f); // cavity belief L
+  spm_write_float(pe, base + 48, 0.5f); // old to variable eta
+  spm_write_float(pe, base + 49, 1.0f); // old to variable L
 }
 
 static void init_spm(vector<PairNode>& pairs, int num_pairs) {
@@ -1014,7 +1014,7 @@ static void init_spm(vector<PairNode>& pairs, int num_pairs) {
     uint32_t adj_factor = 0x200 + uint32_t(i) * 4;
     uint32_t adj_var = adj_factor + 2;
 
-    spm_write_node_header(p.pe, p.factor_id, 1, 1, adj_factor, p.factor_input_base, 64);
+    spm_write_node_header(p.pe, p.factor_id, 1, 1, adj_factor, p.factor_input_base, 2);
     spm_write_adj_entry(p.pe, adj_factor, p.variable_id, x, y, 1);
     write_factor_input(p.pe, p.factor_input_base);
 
@@ -1042,7 +1042,7 @@ static RemoteCase init_remote_dependency_spm() {
   const uint32_t variable_adj_base = 0x280;
 
   // PE0 owns factor F64.  Its only neighbor is remote variable V12 on PE1.
-  spm_write_node_header(0, rc.factor_id, 1, 1, factor_adj_base, rc.factor_base, 64);
+  spm_write_node_header(0, rc.factor_id, 1, 1, factor_adj_base, rc.factor_base, 2);
   spm_write_adj_entry(0, factor_adj_base, rc.variable_id, 1, 0, 1);
   write_factor_input(0, rc.factor_base);
 
@@ -1417,12 +1417,23 @@ static int issue_nodes_by_pe(Vmesh_2x2_gbp_system_top* dut,
 }
 
 static int verify_factor_messages(vector<PairNode>& pairs) {
+  const float cav_eta = 2.0f + 1.0f - 0.5f;
+  const float cav_lam = 5.0f + 3.0f - 1.0f;
+  const float expected_factor_eta = 3.0f - 1.5f * (cav_eta / cav_lam);
+  const float expected_factor_lam = 4.0f - 1.5f * (1.5f / cav_lam);
   for (auto& p : pairs) {
     p.factor_eta = spm_read_float(p.pe, p.factor_out_base + 0);
     p.factor_lam = spm_read_float(p.pe, p.factor_out_base + 1);
     if (!std::isfinite(p.factor_eta) || !std::isfinite(p.factor_lam) ) {
       printf("FAIL: factor message invalid PE%d F%u eta=%f lambda=%f\n",
              p.pe, p.factor_id, p.factor_eta, p.factor_lam);
+      return 1;
+    }
+    if (!float_eq(p.factor_eta, expected_factor_eta) ||
+        !float_eq(p.factor_lam, expected_factor_lam)) {
+      printf("FAIL: factor message mismatch PE%d F%u eta=%f lambda=%f expected=(%f,%f)\n",
+             p.pe, p.factor_id, p.factor_eta, p.factor_lam,
+             expected_factor_eta, expected_factor_lam);
       return 1;
     }
     p.expected_eta = p.prior_eta + p.factor_eta;
@@ -2527,7 +2538,7 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   for (const auto& f : factors) {
     auto factor_xy = pe_xy(f.pe);
     auto var_xy = pe_xy(vars[f.target_var].pe);
-    spm_write_node_header(f.pe, f.node_id, 1, 1, f.adj_base, f.state_base, 8);
+    spm_write_node_header(f.pe, f.node_id, 1, 1, f.adj_base, f.state_base, 2);
     spm_write_adj_entry(f.pe, f.adj_base, vars[f.target_var].node_id, var_xy.first, var_xy.second, 1);
     write_factor_anchor_message_input(f.pe, f.state_base, f.msg_eta, f.msg_lam);
 

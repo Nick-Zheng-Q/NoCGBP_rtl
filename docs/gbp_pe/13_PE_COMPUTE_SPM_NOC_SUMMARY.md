@@ -729,8 +729,13 @@ factor node：
 ```text
 node_id     = 512 + local factor index
 state_base  = factor_input_base
-state_words = 64 for dim=1
+state_words = 2 for dim=1 fetch payload
 ```
+
+`state_base` points to the 64-word dim=1 factor operand slot in the current
+test layout.  The header `state_words` field is kept as the compact outgoing
+message length because the NoC fetch path uses it to return factor-owned
+message payloads to remote consumers.
 
 variable node：
 
