@@ -590,7 +590,7 @@ Observed dim=1 results with bitmap start:
 - line1000, 20 iterations: MAE 10.0 -> 0.4777, 618,963 cycles total, about 30,948 cycles/iteration.
 - lattice1000, 5 iterations: MAE 10.0 -> 1.6680, 237,553 cycles total, about 47,511 cycles/iteration.
 
-These runs still use the current one-neighbor factor message path.  Pairwise factor math for both endpoints and nonlinear factor linearization are separate future work.
+These synthetic runs still use the current one-neighbor factor message path.  A separate small system test now covers a scalar pairwise Gaussian factor as two directed factor-message commands with nonzero `L_io`, remote fetch by the consumer variables, and C++ golden checks for the Schur update.  Full pairwise dataset generation and nonlinear factor linearization are still separate future work.
 
 ## 11. Shared DMA plus bitmap compute smoke results
 

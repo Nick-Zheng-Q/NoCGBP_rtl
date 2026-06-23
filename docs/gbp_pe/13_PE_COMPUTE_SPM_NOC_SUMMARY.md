@@ -828,6 +828,15 @@ DMA descriptor 目前由 C++ testbench 下发。后续需要接到真正的 Glob
 1. **PE compute 已经能跑通 factor phase + variable phase。**
    dim=1 synthetic line1000/lattice1000 路径已经能多轮下降。
 
+   另外，small system regression 已经包含一个 scalar pairwise Gaussian 覆盖：
+
+   ```text
+   V128 <- F600
+   V129 <- F601
+   ```
+
+   这两个 directed factor-message command 使用非零 `L_io`，factor 输出通过 remote fetch 被 consumer variable 消费，并用 C++ golden 检查 Schur update 和 belief accumulation。
+
 2. **Factor message 当前写回 factor 自己的 STATE。**
    Variable 不应该直接拥有 factor 的 output payload；variable 通过 adjacency 读取 factor-owned message。
 

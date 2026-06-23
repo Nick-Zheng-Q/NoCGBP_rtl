@@ -953,6 +953,34 @@ struct RemoteCase {
   float expected_lam;
 };
 
+struct DirectedPairwiseMsg {
+  int factor_pe;
+  int variable_pe;
+  uint32_t factor_id;
+  uint32_t variable_id;
+  uint32_t factor_base;
+  uint32_t variable_base;
+  uint32_t factor_adj_base;
+  uint32_t variable_adj_base;
+  float prior_eta;
+  float prior_lam;
+  float eta_i;
+  float L_ii;
+  float L_io;
+  float old_eta_i;
+  float old_L_i;
+  float cav_factor_eta;
+  float cav_factor_L;
+  float cav_belief_eta;
+  float cav_belief_L;
+  float old_to_o_eta;
+  float old_to_o_L;
+  float msg_eta;
+  float msg_lam;
+  float expected_eta;
+  float expected_lam;
+};
+
 static void set_start_node(Vmesh_2x2_gbp_system_top* dut, int pe, uint32_t node_id) {
   switch (pe) {
     case 0: dut->sys_start_node_id_pe0_i = node_id; break;
@@ -987,6 +1015,35 @@ static void write_factor_input(int pe, uint32_t base) {
   spm_write_float(pe, base + 33, 3.0f); // cavity belief L
   spm_write_float(pe, base + 48, 0.5f); // old to variable eta
   spm_write_float(pe, base + 49, 1.0f); // old to variable L
+}
+
+static void write_factor_input_custom(int pe, uint32_t base,
+                                      float eta_i, float L_ii, float L_io,
+                                      float old_eta_i, float old_L_i,
+                                      float cav_factor_eta, float cav_factor_L,
+                                      float cav_belief_eta, float cav_belief_L,
+                                      float old_to_o_eta, float old_to_o_L) {
+  for (int i = 0; i < 64; ++i) spm_write_word(pe, base + uint32_t(i), 0);
+  spm_write_float(pe, base + 0, eta_i);
+  spm_write_float(pe, base + 1, L_ii);
+  spm_write_float(pe, base + 2, L_io);
+  spm_write_float(pe, base + 3, old_eta_i);
+  spm_write_float(pe, base + 4, old_L_i);
+  spm_write_float(pe, base + 16, cav_factor_eta);
+  spm_write_float(pe, base + 17, cav_factor_L);
+  spm_write_float(pe, base + 32, cav_belief_eta);
+  spm_write_float(pe, base + 33, cav_belief_L);
+  spm_write_float(pe, base + 48, old_to_o_eta);
+  spm_write_float(pe, base + 49, old_to_o_L);
+}
+
+static void compute_pairwise_golden(DirectedPairwiseMsg& m) {
+  const float cav_eta = m.cav_factor_eta + m.cav_belief_eta - m.old_to_o_eta;
+  const float cav_lam = m.cav_factor_L + m.cav_belief_L - m.old_to_o_L;
+  m.msg_eta = m.eta_i - m.L_io * (cav_eta / cav_lam);
+  m.msg_lam = m.L_ii - m.L_io * (m.L_io / cav_lam);
+  m.expected_eta = m.prior_eta + m.msg_eta;
+  m.expected_lam = m.prior_lam + m.msg_lam;
 }
 
 static void init_spm(vector<PairNode>& pairs, int num_pairs) {
@@ -1060,6 +1117,95 @@ static RemoteCase init_remote_dependency_spm() {
   spm_write_reverse_entry(1, rc.factor_id, rc.variable_id);
 
   return rc;
+}
+
+static vector<DirectedPairwiseMsg> init_pairwise_remote_spm() {
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    for (int b = 0; b < kNumBanks; ++b) {
+      fill(g_dpi_bank_mem[pe][b].begin(), g_dpi_bank_mem[pe][b].end(), 0u);
+      fill(g_loader_bank_mem[pe][b].begin(), g_loader_bank_mem[pe][b].end(), 0u);
+    }
+  }
+
+  vector<DirectedPairwiseMsg> msgs;
+  msgs.resize(2);
+
+  // One scalar pairwise Gaussian factor represented as two directed factor
+  // message commands.  Each directed command targets one variable and uses the
+  // other variable's cavity values in its factor operand slot.
+  msgs[0].factor_pe = 1;
+  msgs[0].variable_pe = 0;
+  msgs[0].factor_id = 600;
+  msgs[0].variable_id = 128;
+  msgs[0].factor_base = 0x3000;
+  msgs[0].variable_base = 0x2200;
+  msgs[0].factor_adj_base = 0x420;
+  msgs[0].variable_adj_base = 0x520;
+  msgs[0].prior_eta = 0.25f;
+  msgs[0].prior_lam = 1.0f;
+  msgs[0].eta_i = 1.2f;
+  msgs[0].L_ii = 2.5f;
+  msgs[0].L_io = 0.4f;
+  msgs[0].old_eta_i = 0.0f;
+  msgs[0].old_L_i = 0.0f;
+  msgs[0].cav_factor_eta = 0.6f;
+  msgs[0].cav_factor_L = 1.2f;
+  msgs[0].cav_belief_eta = 0.9f;
+  msgs[0].cav_belief_L = 2.1f;
+  msgs[0].old_to_o_eta = 0.1f;
+  msgs[0].old_to_o_L = 0.2f;
+
+  msgs[1].factor_pe = 0;
+  msgs[1].variable_pe = 1;
+  msgs[1].factor_id = 601;
+  msgs[1].variable_id = 129;
+  msgs[1].factor_base = 0x3100;
+  msgs[1].variable_base = 0x2300;
+  msgs[1].factor_adj_base = 0x440;
+  msgs[1].variable_adj_base = 0x540;
+  msgs[1].prior_eta = -0.5f;
+  msgs[1].prior_lam = 1.4f;
+  msgs[1].eta_i = -0.7f;
+  msgs[1].L_ii = 3.2f;
+  msgs[1].L_io = -0.3f;
+  msgs[1].old_eta_i = 0.0f;
+  msgs[1].old_L_i = 0.0f;
+  msgs[1].cav_factor_eta = -0.2f;
+  msgs[1].cav_factor_L = 1.7f;
+  msgs[1].cav_belief_eta = 0.4f;
+  msgs[1].cav_belief_L = 1.1f;
+  msgs[1].old_to_o_eta = 0.0f;
+  msgs[1].old_to_o_L = 0.1f;
+
+  for (auto& m : msgs) {
+    compute_pairwise_golden(m);
+    auto factor_xy = pe_xy(m.factor_pe);
+    auto variable_xy = pe_xy(m.variable_pe);
+
+    spm_write_node_header(m.factor_pe, m.factor_id, 1, 1,
+                          m.factor_adj_base, m.factor_base, 2);
+    spm_write_adj_entry(m.factor_pe, m.factor_adj_base,
+                        m.variable_id, variable_xy.first, variable_xy.second, 1);
+    write_factor_input_custom(m.factor_pe, m.factor_base,
+                              m.eta_i, m.L_ii, m.L_io,
+                              m.old_eta_i, m.old_L_i,
+                              m.cav_factor_eta, m.cav_factor_L,
+                              m.cav_belief_eta, m.cav_belief_L,
+                              m.old_to_o_eta, m.old_to_o_L);
+
+    spm_write_node_header(m.variable_pe, m.variable_id, 1, 1,
+                          m.variable_adj_base, m.variable_base, 4);
+    spm_write_adj_entry(m.variable_pe, m.variable_adj_base,
+                        m.factor_id, factor_xy.first, factor_xy.second, 1, 0);
+    spm_write_float(m.variable_pe, m.variable_base + 0, m.prior_eta);
+    spm_write_float(m.variable_pe, m.variable_base + 1, m.prior_lam);
+    spm_write_float(m.variable_pe, m.variable_base + 2, 0.0f);
+    spm_write_float(m.variable_pe, m.variable_base + 3, 0.0f);
+
+    spm_write_reverse_entry(m.variable_pe, m.factor_id, m.variable_id);
+  }
+
+  return msgs;
 }
 
 static int issue_start_wave(Vmesh_2x2_gbp_system_top* dut,
@@ -2802,6 +2948,61 @@ static int tc_2pe_remote_dependency(Vmesh_2x2_gbp_system_top* dut) {
   return 0;
 }
 
+static int tc_pairwise_remote_factor_system(Vmesh_2x2_gbp_system_top* dut) {
+  printf("\n=== TC: scalar pairwise factor messages with remote consumers ===\n");
+  clear_spm_write_footprint();
+  start_loader_image_if_needed();
+  vector<DirectedPairwiseMsg> msgs = init_pairwise_remote_spm();
+  if (finish_loader_image_if_needed(dut, "pairwise_remote") != 0) return 1;
+
+  array<int, kNumPEs> expected_done_by_pe{};
+  expected_done_by_pe.fill(0);
+  array<pair<int, uint32_t>, kNumPEs> start_by_pe{};
+  for (int pe = 0; pe < kNumPEs; ++pe) start_by_pe[pe] = {0, 0};
+  for (const auto& m : msgs) start_by_pe[m.factor_pe] = {1, m.factor_id};
+
+  printf("Phase 1: start %zu directed pairwise factor messages\n", msgs.size());
+  if (issue_start_wave(dut, start_by_pe, "pairwise factor", true, expected_done_by_pe) != 0) return 1;
+  if (wait_expected_done(dut, expected_done_by_pe, start_by_pe, true, "pairwise factor") != 0) return 1;
+
+  for (const auto& m : msgs) {
+    float eta = spm_read_float(m.factor_pe, m.factor_base + 0);
+    float lam = spm_read_float(m.factor_pe, m.factor_base + 1);
+    printf("  PE%d F%u -> PE%d V%u message eta=%.5f lambda=%.5f expected=(%.5f, %.5f)\n",
+           m.factor_pe, m.factor_id, m.variable_pe, m.variable_id,
+           eta, lam, m.msg_eta, m.msg_lam);
+    if (!float_eq(eta, m.msg_eta) || !float_eq(lam, m.msg_lam)) {
+      printf("FAIL: pairwise factor message mismatch F%u\n", m.factor_id);
+      return 1;
+    }
+  }
+
+  for (int i = 0; i < 40; ++i) tick(dut);
+
+  expected_done_by_pe.fill(0);
+  for (int pe = 0; pe < kNumPEs; ++pe) start_by_pe[pe] = {0, 0};
+  for (const auto& m : msgs) start_by_pe[m.variable_pe] = {1, m.variable_id};
+
+  printf("Phase 2: start %zu variables that fetch remote pairwise messages\n", msgs.size());
+  if (issue_start_wave(dut, start_by_pe, "pairwise variable", false, expected_done_by_pe) != 0) return 1;
+  if (wait_expected_done(dut, expected_done_by_pe, start_by_pe, false, "pairwise variable") != 0) return 1;
+
+  for (const auto& m : msgs) {
+    float eta = spm_read_float(m.variable_pe, m.variable_base + 0);
+    float lam = spm_read_float(m.variable_pe, m.variable_base + 1);
+    printf("  PE%d V%u belief eta=%.5f lambda=%.5f expected=(%.5f, %.5f)\n",
+           m.variable_pe, m.variable_id, eta, lam, m.expected_eta, m.expected_lam);
+    if (!float_eq(eta, m.expected_eta) || !float_eq(lam, m.expected_lam)) {
+      printf("FAIL: pairwise variable belief mismatch V%u\n", m.variable_id);
+      return 1;
+    }
+  }
+
+  printf("PASS: pairwise factor messages used nonzero L_io and were consumed through remote fetch\n");
+  if (dma_dump_to_dram_and_verify(dut, "pairwise_remote") != 0) return 1;
+  return 0;
+}
+
 int run_test(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -2829,6 +3030,18 @@ int run_test(int argc, char** argv) {
     rc = tc_synthetic_1d_dataset(dut, dataset_path);
   } else if (std::getenv("NOCBP_RUN_REMOTE_DEP") != nullptr) {
     rc = tc_2pe_remote_dependency(dut);
+    clear_dut_inputs(dut);
+    reset_dut(dut, 10);
+    for (int i = 0; i < 5; ++i) tick(dut);
+  } else if (std::getenv("NOCBP_RUN_PAIRWISE") != nullptr) {
+    rc = tc_pairwise_remote_factor_system(dut);
+    clear_dut_inputs(dut);
+    reset_dut(dut, 10);
+    for (int i = 0; i < 5; ++i) tick(dut);
+  }
+  if (rc == 0 && std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr &&
+      std::getenv("NOCBP_RUN_PAIRWISE") == nullptr) {
+    rc = tc_pairwise_remote_factor_system(dut);
     clear_dut_inputs(dut);
     reset_dut(dut, 10);
     for (int i = 0; i < 5; ++i) tick(dut);
