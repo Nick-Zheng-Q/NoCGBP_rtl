@@ -655,6 +655,17 @@ eta + packed Lambda + optional mu/residual
 
 response collector 收到 data 后写入本地 STAGING。
 
+当前 `response_collector` 在收到 DONE 之后再把组装好的 64-bit write
+beat 写入 STAGING。因此内部 write-beat FIFO 必须能容纳一次完整 compact
+fetch payload。NodeHeader 里的 `state_words` 字段当前是 6 bit，最大 63
+个 FP32 word，对应 `ceil(63/2)=32` 个 64-bit write beat。FIFO 深度按
+32 配置；这覆盖 dim=6 compact Gaussian message：
+
+```text
+E(6) = 6 + 6*7/2 = 27 FP32 words
+ceil(27/2) = 14 64-bit write beats
+```
+
 ---
 
 ### 3.5 Done / response done
@@ -779,6 +790,48 @@ factor   local id: 512 + local_idx
 ```
 
 `NOCBP_REMOTE_FACTORS=1` 时，factor 会按 `f % 4` 分布到 4 个 PE，从而覆盖 remote dependency 路径。
+
+### 5.3 dim=3 / dim=6 remote smoke
+
+system regression 还包含两个高维 remote fetch smoke：
+
+```text
+dim=3: PE0 factor -> PE1 variable, payload E(3)=9 words
+dim=6: PE0 factor -> PE1 variable, payload E(6)=27 words
+```
+
+这两个用例使用完整 factor operand stream 布局，但令 `L_io=0`，所以
+factor 输出 message 等于 factor-owned static target-side Gaussian：
+
+```text
+eta    = [1, 2, ..., dim]
+Lambda = I
+```
+
+variable 端 prior 为：
+
+```text
+eta    = 0
+Lambda = I
+mu_old = 0
+```
+
+remote fetch 到达后，variable belief 的期望结果是：
+
+```text
+eta    = [1, 2, ..., dim]
+Lambda = 2I
+mu     = 0.5 * [1, 2, ..., dim]
+```
+
+这些用例主要覆盖：
+
+```text
+1. dim=3/dim=6 compact payload 经 NoC FETCH_RESPONSE 返回；
+2. response_collector 能完整写入 9/27 word payload；
+3. variable 能从 STAGING 消费 remote message；
+4. dim=3/dim=6 variable solve/writeback 在 system-level 路径可用。
+```
 
 ---
 

@@ -666,7 +666,11 @@ The PE-local SPM allocation stride and the node-header `state_words` field are
 not the same quantity for factor nodes.  The allocation stride is the full
 operand slot size above.  The header `state_words` field is the compact
 factor-owned message payload length used by the NoC fetch response path; for
-dim=1 synthetic factors this is 2 words.
+dim=1 synthetic factors this is 2 words.  For higher-dimensional compact
+factor-owned messages the same field is `E(d)=d+d*(d+1)/2`, so dim=3 uses 9
+words and dim=6 uses 27 words.  The system regression includes dim=3 and dim=6
+remote fetch smoke cases to check that these larger payloads can be returned
+through FETCH_RESPONSE and consumed from STAGING.
 
 The test chooses the lower estimated-cost plan by default.  If footprint and section plans have equal cost, it chooses section ranges. `NOCBP_FORCE_DMA_SECTIONS=1` forces section ranges, and `NOCBP_DISABLE_DMA_SECTIONS=1` disables section ranges.
 

@@ -92,7 +92,11 @@ module response_collector
   logic [DATA_WIDTH-1:0]    beat_hold_r;
   logic [SPM_ADDR_W-1:0]    beat_addr_r;
 
-  localparam int BEAT_FIFO_DEPTH = 8;
+  // The response collector drains assembled 64-bit writes only after the DONE
+  // packet, so this FIFO must hold the largest compact fetch payload.  The
+  // node header state_words field is 6 bits, i.e. at most 63 FP32 words, which
+  // takes ceil(63/2)=32 64-bit SPM writes.
+  localparam int BEAT_FIFO_DEPTH = 32;
   localparam int BEAT_FIFO_PTR_W = $clog2(BEAT_FIFO_DEPTH);
   logic [BEAT_FIFO_PTR_W-1:0] beat_fifo_wr_ptr_r;
   logic [BEAT_FIFO_PTR_W-1:0] beat_fifo_rd_ptr_r;
