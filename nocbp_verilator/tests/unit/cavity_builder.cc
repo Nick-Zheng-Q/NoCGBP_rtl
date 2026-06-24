@@ -158,6 +158,67 @@ static int test_3x3(Vcavity_builder_top* d) {
   return error_count;
 }
 
+static int test_6x6_two_beat_identity(Vcavity_builder_top* d) {
+  std::printf("\n--- 6x6 two-beat identity ---\n");
+  reset(d);
+
+  d->dim_o_i = 2; // DIM_6 -> d_o=6, e_o=27
+  d->cav_ready_i = 1;
+  d->start_valid_i = 1;
+  tick(d);
+  d->start_valid_i = 0;
+
+  uint32_t msg[27] = {0};
+  for (int i = 0; i < 6; ++i) msg[i] = f2u(0.0f);
+  int idx = 6;
+  for (int r = 0; r < 6; ++r) {
+    for (int c = r; c < 6; ++c) {
+      msg[idx++] = f2u((r == c) ? 1.0f : 0.0f);
+    }
+  }
+
+  auto send_msg = [&](int kind) {
+    uint32_t beat0[16] = {0};
+    uint32_t beat1[16] = {0};
+    for (int i = 0; i < 16; ++i) beat0[i] = msg[i];
+    for (int i = 16; i < 27; ++i) beat1[i - 16] = msg[i];
+    send_beat(d, kind, beat0, 0);
+    send_beat(d, kind, beat1, 1);
+  };
+
+  send_msg(1);
+  send_msg(2);
+  uint32_t zero0[16] = {0};
+  uint32_t zero1[16] = {0};
+  send_beat(d, 3, zero0, 0);
+  send_beat(d, 3, zero1, 1);
+
+  int cycles = 0;
+  while (!d->cav_valid_o && cycles < 2000) {
+    tick(d);
+    cycles++;
+  }
+
+  check(d->cav_valid_o == 1, "6x6: valid_o");
+  check(d->stream_error_o == 0, "6x6: no stream error");
+  for (int i = 0; i < 6; ++i) {
+    char msgbuf[80];
+    std::snprintf(msgbuf, sizeof(msgbuf), "6x6: eta%d=0", i);
+    check(std::fabs(u2f(d->cav_eta_flat_o[i]) - 0.0f) < 0.01f, msgbuf);
+  }
+  idx = 0;
+  for (int r = 0; r < 6; ++r) {
+    for (int c = r; c < 6; ++c) {
+      const float expected = (r == c) ? 2.0f : 0.0f;
+      char msgbuf[80];
+      std::snprintf(msgbuf, sizeof(msgbuf), "6x6: L[%d,%d]", r, c);
+      check(std::fabs(u2f(d->cav_L_flat_o[idx]) - expected) < 0.01f, msgbuf);
+      ++idx;
+    }
+  }
+  return error_count;
+}
+
 // ============================================================
 int run_test(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
@@ -170,6 +231,7 @@ int run_test(int argc, char** argv) {
   int start_errors = error_count;
   test_scalar(dut);
   test_3x3(dut);
+  test_6x6_two_beat_identity(dut);
 
   std::printf("\n========================================\n");
   std::printf("Test Summary: %d tests, %d errors\n", test_count, error_count - start_errors);

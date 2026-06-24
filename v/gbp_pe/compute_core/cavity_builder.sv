@@ -207,6 +207,7 @@ module cavity_builder
               global_idx_r <= '0;
               beat_base_r  <= '0;
             end else if (beat_base_r + LANES >= scalars_in_beat) begin
+              global_idx_r <= global_idx_r + LANES;
               beat_base_r <= '0;
               state_r <= ST_BELIEF_LATCH;
             end else begin
@@ -249,6 +250,7 @@ module cavity_builder
               global_idx_r <= '0;
               beat_base_r  <= '0;
             end else if (beat_base_r + LANES >= scalars_in_beat) begin
+              global_idx_r <= global_idx_r + LANES;
               beat_base_r <= '0;
               state_r <= ST_OLD_LATCH;
             end else begin

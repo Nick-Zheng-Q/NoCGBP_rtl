@@ -288,6 +288,30 @@ void test_ldlt_solve_core_6x6_identity(Vldlt_solve_core_top* d) {
   }
 }
 
+void test_ldlt_solve_core_6x6_nrhs7_diag(Vldlt_solve_core_top* d) {
+  std::printf("\n=== ldlt_solve_core 6x6 nrhs=7 diagonal RHS ===\n");
+  std::vector<ldlt::fp32_t> A(21, f2u(0.0f));
+  for (int row = 0; row < 6; row++) {
+    int idx = row * 6 - row * (row - 1) / 2;
+    A[idx] = f2u(2.0f);
+  }
+
+  std::vector<std::vector<float>> B(6, std::vector<float>(7, 0.0f));
+  for (int r = 0; r < 6; ++r) B[r][r] = 0.5f;
+
+  auto X = run_ldlt_case(d, "ldlt 6x6 nrhs7 diag", 2, 7, A, B, 6);
+  if (!X.empty()) {
+    for (int r = 0; r < 6; ++r) {
+      for (int c = 0; c < 7; ++c) {
+        const float expected = (r == c) ? 0.25f : 0.0f;
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "ldlt 6x6 nrhs7 diag X[%d,%d]", r, c);
+        check(std::fabs(X[r][c] - expected) < 0.04f, msg);
+      }
+    }
+  }
+}
+
 // ============================================================
 int run_test(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
@@ -302,6 +326,7 @@ int run_test(int argc, char** argv) {
   test_ldlt_solve_core_3x3(dut);
   test_ldlt_solve_core_3x3_nrhs4(dut);
   test_ldlt_solve_core_6x6_identity(dut);
+  test_ldlt_solve_core_6x6_nrhs7_diag(dut);
 
   std::printf("\n========================================\n");
   std::printf("Test Summary: %d tests, %d errors\n", test_count, error_count);

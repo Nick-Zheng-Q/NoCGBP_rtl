@@ -793,19 +793,20 @@ factor   local id: 512 + local_idx
 
 ### 5.3 dim=3 / dim=6 remote smoke
 
-system regression 还包含两个高维 remote fetch smoke：
+system regression 还包含四个高维 remote fetch smoke：
 
 ```text
 dim=3: PE0 factor -> PE1 variable, payload E(3)=9 words
 dim=6: PE0 factor -> PE1 variable, payload E(6)=27 words
+每个 dim 各跑一组 L_io=0 和一组 nonzero diagonal L_io
 ```
 
-这两个用例使用完整 factor operand stream 布局，但令 `L_io=0`，所以
-factor 输出 message 等于 factor-owned static target-side Gaussian：
+这些用例使用完整 factor operand stream 布局。`L_io=0` 版本用于覆盖
+payload 搬运；nonzero `L_io` 版本用于覆盖高维 Schur 路径：
 
 ```text
 eta    = [1, 2, ..., dim]
-Lambda = I
+Lambda = I - L_io * inv(2I) * L_io^T
 ```
 
 variable 端 prior 为：
@@ -820,8 +821,8 @@ remote fetch 到达后，variable belief 的期望结果是：
 
 ```text
 eta    = [1, 2, ..., dim]
-Lambda = 2I
-mu     = 0.5 * [1, 2, ..., dim]
+Lambda = I + factor_message_Lambda
+mu     = inv(Lambda) * eta
 ```
 
 这些用例主要覆盖：
@@ -830,7 +831,7 @@ mu     = 0.5 * [1, 2, ..., dim]
 1. dim=3/dim=6 compact payload 经 NoC FETCH_RESPONSE 返回；
 2. response_collector 能完整写入 9/27 word payload；
 3. variable 能从 STAGING 消费 remote message；
-4. dim=3/dim=6 variable solve/writeback 在 system-level 路径可用。
+4. dim=3/dim=6 factor Schur、variable solve/writeback 在 system-level 路径可用。
 ```
 
 ---

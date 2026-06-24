@@ -983,6 +983,9 @@ struct DirectedPairwiseMsg {
 
 struct DimRemoteCase {
   int dim;
+  bool nonzero_lio;
+  float lio_diag;
+  float expected_msg_diag_lam;
   int factor_pe;
   int variable_pe;
   uint32_t factor_id;
@@ -994,7 +997,8 @@ struct DimRemoteCase {
 };
 
 static uint32_t words_for_dof(int dof);
-static void write_factor_anchor_message_input_dof(int pe, uint32_t base, int dof);
+static void write_factor_anchor_message_input_dof(int pe, uint32_t base, int dof,
+                                                  float lio_diag = 0.0f);
 static void write_variable_prior_identity(int pe, uint32_t base, int dof);
 
 static void set_start_node(Vmesh_2x2_gbp_system_top* dut, int pe, uint32_t node_id) {
@@ -1224,7 +1228,7 @@ static vector<DirectedPairwiseMsg> init_pairwise_remote_spm() {
   return msgs;
 }
 
-static DimRemoteCase init_dim_remote_spm(int dim) {
+static DimRemoteCase init_dim_remote_spm(int dim, bool nonzero_lio = false) {
   for (int pe = 0; pe < kNumPEs; ++pe) {
     for (int b = 0; b < kNumBanks; ++b) {
       fill(g_dpi_bank_mem[pe][b].begin(), g_dpi_bank_mem[pe][b].end(), 0u);
@@ -1234,14 +1238,19 @@ static DimRemoteCase init_dim_remote_spm(int dim) {
 
   DimRemoteCase c{};
   c.dim = dim;
+  c.nonzero_lio = nonzero_lio;
+  c.lio_diag = nonzero_lio ? 0.5f : 0.0f;
+  // Cavity Lambda is 2I in this test, so diag Schur subtract is
+  // L_io * inv(2I) * L_io^T = lio_diag^2 / 2.
+  c.expected_msg_diag_lam = 1.0f - 0.5f * c.lio_diag * c.lio_diag;
   c.factor_pe = 0;
   c.variable_pe = 1;
-  c.factor_id = uint32_t(dim == 6 ? 620 : 603);
-  c.variable_id = uint32_t(dim == 6 ? 136 : 133);
-  c.factor_base = uint32_t(dim == 6 ? 0x5000 : 0x4800);
-  c.variable_base = uint32_t(dim == 6 ? 0x6000 : 0x5800);
-  c.factor_adj_base = uint32_t(dim == 6 ? 0x680 : 0x640);
-  c.variable_adj_base = uint32_t(dim == 6 ? 0x780 : 0x740);
+  c.factor_id = uint32_t(dim == 6 ? (nonzero_lio ? 621 : 620) : (nonzero_lio ? 604 : 603));
+  c.variable_id = uint32_t(dim == 6 ? (nonzero_lio ? 137 : 136) : (nonzero_lio ? 134 : 133));
+  c.factor_base = uint32_t(dim == 6 ? (nonzero_lio ? 0x5400 : 0x5000) : (nonzero_lio ? 0x4c00 : 0x4800));
+  c.variable_base = uint32_t(dim == 6 ? (nonzero_lio ? 0x6400 : 0x6000) : (nonzero_lio ? 0x5c00 : 0x5800));
+  c.factor_adj_base = uint32_t(dim == 6 ? (nonzero_lio ? 0x6a0 : 0x680) : (nonzero_lio ? 0x660 : 0x640));
+  c.variable_adj_base = uint32_t(dim == 6 ? (nonzero_lio ? 0x7a0 : 0x780) : (nonzero_lio ? 0x760 : 0x740));
 
   auto factor_xy = pe_xy(c.factor_pe);
   auto variable_xy = pe_xy(c.variable_pe);
@@ -1249,7 +1258,7 @@ static DimRemoteCase init_dim_remote_spm(int dim) {
                         c.factor_adj_base, c.factor_base, words_for_dof(dim));
   spm_write_adj_entry(c.factor_pe, c.factor_adj_base,
                       c.variable_id, variable_xy.first, variable_xy.second, uint32_t(dim));
-  write_factor_anchor_message_input_dof(c.factor_pe, c.factor_base, dim);
+  write_factor_anchor_message_input_dof(c.factor_pe, c.factor_base, dim, c.lio_diag);
 
   spm_write_node_header(c.variable_pe, c.variable_id, uint32_t(dim), 1,
                         c.variable_adj_base, c.variable_base,
@@ -1817,17 +1826,22 @@ static void write_identity_message_words(int pe, uint32_t base, int dof,
   }
 }
 
-static void write_factor_anchor_message_input_dof(int pe, uint32_t base, int dof) {
+static void write_factor_anchor_message_input_dof(int pe, uint32_t base, int dof,
+                                                  float lio_diag) {
   const uint32_t total_words = factor_state_stride_words(dof);
   for (uint32_t i = 0; i < total_words; ++i) spm_write_word(pe, base + i, 0);
 
-  // Full factor operand layout.  Set L_io=0 so the Schur subtract term is zero
-  // and the factor-owned output message equals the static target-side message.
+  // Full factor operand layout.  lio_diag=0 keeps the old payload-only smoke
+  // behavior.  lio_diag!=0 covers the Schur path for dim=3/dim=6 with a
+  // diagonal cross block.
   write_identity_message_words(pe, base, dof, 1.0f, 1.0f);
 
   const uint32_t lio_base = base + words_for_dof(dof);
   const uint32_t lio_words = uint32_t(dof) * uint32_t(dof);
   for (uint32_t i = 0; i < lio_words; ++i) spm_write_float(pe, lio_base + i, 0.0f);
+  for (int r = 0; r < dof; ++r) {
+    spm_write_float(pe, lio_base + uint32_t(r * dof + r), lio_diag);
+  }
 
   const uint32_t old_msg_base = lio_base + lio_words;
   for (uint32_t i = 0; i < words_for_dof(dof); ++i) spm_write_float(pe, old_msg_base + i, 0.0f);
@@ -3124,12 +3138,17 @@ static int tc_pairwise_remote_factor_system(Vmesh_2x2_gbp_system_top* dut) {
   return 0;
 }
 
-static int tc_dim_remote_factor_system(Vmesh_2x2_gbp_system_top* dut, int dim) {
-  printf("\n=== TC: dim=%d remote factor->variable system smoke ===\n", dim);
+static int tc_dim_remote_factor_system(Vmesh_2x2_gbp_system_top* dut, int dim,
+                                       bool nonzero_lio = false) {
+  printf("\n=== TC: dim=%d remote factor->variable system smoke%s ===\n",
+         dim, nonzero_lio ? " with nonzero L_io" : "");
   clear_spm_write_footprint();
   start_loader_image_if_needed();
-  DimRemoteCase c = init_dim_remote_spm(dim);
-  if (finish_loader_image_if_needed(dut, dim == 6 ? "dim6_remote" : "dim3_remote") != 0) return 1;
+  DimRemoteCase c = init_dim_remote_spm(dim, nonzero_lio);
+  const char* dump_name = dim == 6
+      ? (nonzero_lio ? "dim6_remote_lio" : "dim6_remote")
+      : (nonzero_lio ? "dim3_remote_lio" : "dim3_remote");
+  if (finish_loader_image_if_needed(dut, dump_name) != 0) return 1;
 
   array<int, kNumPEs> expected_done_by_pe{};
   expected_done_by_pe.fill(0);
@@ -3141,6 +3160,7 @@ static int tc_dim_remote_factor_system(Vmesh_2x2_gbp_system_top* dut, int dim) {
   if (wait_expected_done(dut, expected_done_by_pe, start_by_pe, true, "dim factor") != 0) return 1;
 
   const uint32_t msg_words = words_for_dof(dim);
+  bool factor_ok = true;
   for (uint32_t i = 0; i < msg_words; ++i) {
     float got = spm_read_float(c.factor_pe, c.factor_base + i);
     float expected = 0.0f;
@@ -3151,15 +3171,23 @@ static int tc_dim_remote_factor_system(Vmesh_2x2_gbp_system_top* dut, int dim) {
       uint32_t n = 0;
       for (int r = 0; r < dim; ++r) {
         for (int col = r; col < dim; ++col) {
-          if (n == pidx) expected = (r == col) ? 1.0f : 0.0f;
+          if (n == pidx) expected = (r == col) ? c.expected_msg_diag_lam : 0.0f;
           ++n;
         }
       }
     }
     if (!std::isfinite(got) || !float_eq(got, expected)) {
       printf("FAIL: dim%d factor message[%u]=%f expected=%f\n", dim, i, got, expected);
-      return 1;
+      factor_ok = false;
     }
+  }
+  if (!factor_ok) {
+    printf("  factor output dump:");
+    for (uint32_t i = 0; i < msg_words; ++i) {
+      printf(" %g", spm_read_float(c.factor_pe, c.factor_base + i));
+    }
+    printf("\n");
+    return 1;
   }
 
   for (int i = 0; i < 40; ++i) tick(dut);
@@ -3170,7 +3198,9 @@ static int tc_dim_remote_factor_system(Vmesh_2x2_gbp_system_top* dut, int dim) {
   if (issue_start_wave(dut, start_by_pe, "dim variable", false, expected_done_by_pe) != 0) return 1;
   if (wait_expected_done(dut, expected_done_by_pe, start_by_pe, false, "dim variable") != 0) return 1;
 
-  // Expected belief after accumulation: eta=[1..dim], Lambda=2*I.
+  // Expected belief after accumulation: eta=[1..dim],
+  // Lambda=(1+expected_msg_diag_lam)*I.
+  const float expected_belief_diag = 1.0f + c.expected_msg_diag_lam;
   for (int i = 0; i < dim; ++i) {
     float eta = spm_read_float(c.variable_pe, c.variable_base + uint32_t(i));
     if (!std::isfinite(eta) || !float_eq(eta, float(i + 1))) {
@@ -3182,7 +3212,7 @@ static int tc_dim_remote_factor_system(Vmesh_2x2_gbp_system_top* dut, int dim) {
   for (int r = 0; r < dim; ++r) {
     for (int col = r; col < dim; ++col) {
       float L = spm_read_float(c.variable_pe, c.variable_base + idx);
-      float expected = (r == col) ? 2.0f : 0.0f;
+      float expected = (r == col) ? expected_belief_diag : 0.0f;
       if (!std::isfinite(L) || !float_eq(L, expected)) {
         printf("FAIL: dim%d variable L[%d,%d]=%f expected=%f\n", dim, r, col, L, expected);
         return 1;
@@ -3192,16 +3222,16 @@ static int tc_dim_remote_factor_system(Vmesh_2x2_gbp_system_top* dut, int dim) {
   }
   for (int i = 0; i < dim; ++i) {
     float mu = spm_read_float(c.variable_pe, c.variable_base + msg_words + uint32_t(i));
-    float expected = 0.5f * float(i + 1);
+    float expected = float(i + 1) / expected_belief_diag;
     if (!std::isfinite(mu) || !float_eq(mu, expected)) {
       printf("FAIL: dim%d variable mu[%d]=%f expected=%f\n", dim, i, mu, expected);
       return 1;
     }
   }
 
-  printf("PASS: dim=%d remote factor message payload of %u words was fetched and accumulated\n",
-         dim, msg_words);
-  if (dma_dump_to_dram_and_verify(dut, dim == 6 ? "dim6_remote" : "dim3_remote") != 0) return 1;
+  printf("PASS: dim=%d remote factor message payload of %u words was fetched and accumulated%s\n",
+         dim, msg_words, nonzero_lio ? " with nonzero L_io" : "");
+  if (dma_dump_to_dram_and_verify(dut, dump_name) != 0) return 1;
   return 0;
 }
 
@@ -3243,17 +3273,35 @@ int run_test(int argc, char** argv) {
   } else if (std::getenv("NOCBP_RUN_DIM_SMOKE") != nullptr) {
     const char* dim_env = std::getenv("NOCBP_RUN_DIM_SMOKE");
     if (std::string(dim_env) == "6") {
-      rc = tc_dim_remote_factor_system(dut, 6);
-      clear_dut_inputs(dut);
-      reset_dut(dut, 10);
-      for (int i = 0; i < 5; ++i) tick(dut);
-    } else {
-      rc = tc_dim_remote_factor_system(dut, 3);
+      rc = tc_dim_remote_factor_system(dut, 6, false);
       clear_dut_inputs(dut);
       reset_dut(dut, 10);
       for (int i = 0; i < 5; ++i) tick(dut);
       if (rc == 0) {
-        rc = tc_dim_remote_factor_system(dut, 6);
+        rc = tc_dim_remote_factor_system(dut, 6, true);
+        clear_dut_inputs(dut);
+        reset_dut(dut, 10);
+        for (int i = 0; i < 5; ++i) tick(dut);
+      }
+    } else {
+      rc = tc_dim_remote_factor_system(dut, 3, false);
+      clear_dut_inputs(dut);
+      reset_dut(dut, 10);
+      for (int i = 0; i < 5; ++i) tick(dut);
+      if (rc == 0) {
+        rc = tc_dim_remote_factor_system(dut, 3, true);
+        clear_dut_inputs(dut);
+        reset_dut(dut, 10);
+        for (int i = 0; i < 5; ++i) tick(dut);
+      }
+      if (rc == 0) {
+        rc = tc_dim_remote_factor_system(dut, 6, false);
+        clear_dut_inputs(dut);
+        reset_dut(dut, 10);
+        for (int i = 0; i < 5; ++i) tick(dut);
+      }
+      if (rc == 0) {
+        rc = tc_dim_remote_factor_system(dut, 6, true);
         clear_dut_inputs(dut);
         reset_dut(dut, 10);
         for (int i = 0; i < 5; ++i) tick(dut);
@@ -3270,14 +3318,28 @@ int run_test(int argc, char** argv) {
   }
   if (rc == 0 && std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr &&
       std::getenv("NOCBP_RUN_DIM_SMOKE") == nullptr) {
-    rc = tc_dim_remote_factor_system(dut, 3);
+    rc = tc_dim_remote_factor_system(dut, 3, false);
     clear_dut_inputs(dut);
     reset_dut(dut, 10);
     for (int i = 0; i < 5; ++i) tick(dut);
   }
   if (rc == 0 && std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr &&
       std::getenv("NOCBP_RUN_DIM_SMOKE") == nullptr) {
-    rc = tc_dim_remote_factor_system(dut, 6);
+    rc = tc_dim_remote_factor_system(dut, 3, true);
+    clear_dut_inputs(dut);
+    reset_dut(dut, 10);
+    for (int i = 0; i < 5; ++i) tick(dut);
+  }
+  if (rc == 0 && std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr &&
+      std::getenv("NOCBP_RUN_DIM_SMOKE") == nullptr) {
+    rc = tc_dim_remote_factor_system(dut, 6, false);
+    clear_dut_inputs(dut);
+    reset_dut(dut, 10);
+    for (int i = 0; i < 5; ++i) tick(dut);
+  }
+  if (rc == 0 && std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr &&
+      std::getenv("NOCBP_RUN_DIM_SMOKE") == nullptr) {
+    rc = tc_dim_remote_factor_system(dut, 6, true);
     clear_dut_inputs(dut);
     reset_dut(dut, 10);
     for (int i = 0; i < 5; ++i) tick(dut);
