@@ -221,7 +221,7 @@ compute_pipeline_busy_util avg = 99.67%
 
 这里的 `cycles/node` 是 4 个 PE 并行执行后均摊出来的 system throughput 指标，不等同于单个 node 从 accept 到 done 的 latency。
 
-#### line1000 / lattice1000 dim=1, remote-factor layout, 50 iterations
+#### line1000 / lattice1000 dim=1, remote-factor layout, 50 and 100 iterations
 
 命令口径：
 
@@ -239,49 +239,49 @@ NOCBP_REMOTE_FACTORS=1 \
 make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
 ```
 
-50 轮都能通过，MAE 稳定下降，但 50 轮还没有到 `MAE < 0.1`：
+50 轮和 100 轮都能通过，MAE 稳定下降；100 轮已经非常接近 `MAE < 0.1`，但还差约 `6e-4`：
 
-| dataset | V | F | initial MAE | iter10 | iter20 | iter30 | iter40 | iter50 |
-|---------|---:|---:|------------:|-------:|-------:|-------:|-------:|-------:|
-| line1000 | 1000 | 999 | 9.99999998 | 0.91054180 | 0.47771058 | 0.32412564 | 0.24545967 | 0.19764285 |
-| lattice1000 | 992 | 1921 | 9.99999997 | 0.91055638 | 0.47772651 | 0.32414037 | 0.24547506 | 0.19765812 |
+| dataset | V | F | initial MAE | iter10 | iter20 | iter50 | iter100 |
+|---------|---:|---:|------------:|-------:|-------:|-------:|--------:|
+| line1000 | 1000 | 999 | 9.99999998 | 0.91054180 | 0.47771058 | 0.19764285 | 0.10058991 |
+| lattice1000 | 992 | 1921 | 9.99999997 | 0.91055638 | 0.47772651 | 0.19765812 | 0.10060556 |
 
-line1000 50 轮性能：
+line1000 100 轮性能：
 
 ```text
-total_cycles         = 1547000
+total_cycles         = 3094000
 cycles/iteration     = 30940.00
-completed_cmds       = 99900
+completed_cmds       = 199800
 throughput           = 0.064577 cmd/cycle
 
-factor nodes         = 49950
-factor cycles        = 816775
+factor nodes         = 99900
+factor cycles        = 1633550
 factor cycles/node   = 16.35
 factor avg latency   = 134.16
 
-variable nodes       = 49950
-variable cycles      = 728225
+variable nodes       = 99900
+variable cycles      = 1456450
 variable cycles/node = 14.58
 variable avg latency = 122.99
 
 compute busy util avg = 99.60%
 ```
 
-lattice1000 50 轮性能：
+lattice1000 100 轮性能：
 
 ```text
-total_cycles         = 2375602
-cycles/iteration     = 47512.04
-completed_cmds       = 145600
+total_cycles         = 4751202
+cycles/iteration     = 47512.02
+completed_cmds       = 291200
 throughput           = 0.061290 cmd/cycle
 
-factor nodes         = 96050
-factor cycles        = 1591153
+factor nodes         = 192100
+factor cycles        = 3182303
 factor cycles/node   = 16.57
 factor avg latency   = 134.10
 
-variable nodes       = 49550
-variable cycles      = 782449
+variable nodes       = 99100
+variable cycles      = 1564899
 variable cycles/node = 15.79
 variable avg latency = 132.38
 
@@ -956,7 +956,7 @@ DMA descriptor 目前由 C++ testbench 下发。后续需要接到真正的 Glob
 ## 7. 当前结论
 
 1. **PE compute 已经能跑通 factor phase + variable phase。**
-   dim=1 synthetic line1000/lattice1000 路径已经能跑 50 轮并稳定下降到约 `MAE=0.198`，但 50 轮还没有到 `MAE < 0.1`。
+   dim=1 synthetic line1000/lattice1000 路径已经能跑 100 轮并稳定下降到约 `MAE=0.1006`，非常接近但还没有低于 `MAE < 0.1`。
 
    另外，small system regression 已经包含一个 scalar pairwise Gaussian 覆盖：
 
