@@ -590,7 +590,7 @@ Observed dim=1 results with bitmap start:
 - line1000, 20 iterations: MAE 10.0 -> 0.4777, 618,963 cycles total, about 30,948 cycles/iteration.
 - lattice1000, 5 iterations: MAE 10.0 -> 1.6680, 237,553 cycles total, about 47,511 cycles/iteration.
 
-These synthetic runs still use the current one-neighbor factor message path.  A separate small system test now covers a scalar pairwise Gaussian factor as two directed factor-message commands with nonzero `L_io`, remote fetch by the consumer variables, and C++ golden checks for the Schur update.  Full pairwise dataset generation and nonlinear factor linearization are still separate future work.
+The old convergence numbers above used the previous one-neighbor synthetic construction.  The current pairwise dataset path is enabled with `NOCBP_SYNTHETIC_PAIRWISE_DIRECTED=1`: each input edge is expanded into two directed factor-message commands with nonzero `L_io`, the factor reads the eliminated variable belief through adjacency entry 0, and the consumer variable fetches the factor-owned message through NoC when remote.  line1000 fits the current 4-PE factor-node capacity as 1998 directed factor-message nodes.  lattice1000 would expand to 3842 directed factor-message nodes and does not fit the current 2048 total factor-node slots.
 
 ## 11. Shared DMA plus bitmap compute smoke results
 

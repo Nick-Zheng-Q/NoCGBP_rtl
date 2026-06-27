@@ -184,44 +184,56 @@ variable latency:
 
 ---
 
-#### line1000 dim=1, remote-factor layout, 1 iteration
+#### line1000 dim=1, directed pairwise layout, 1 iteration
 
 命令：
 
 ```sh
-NOCBP_USE_DMA_LOAD=1 NOCBP_USE_DMA_DUMP=1 \
-NOCBP_USE_GS_DMA=1 NOCBP_USE_PE_RANGE=1 \
+NOCBP_USE_DMA_LOAD=1 NOCBP_USE_GS_DMA=1 \
 NOCBP_SYNTHETIC_DATASET=/tmp/line1000_1d.yaml \
+NOCBP_SYNTHETIC_PAIRWISE_DIRECTED=1 \
 NOCBP_DATASET_ITERS=1 \
-NOCBP_REMOTE_FACTORS=1 \
 make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
 ```
 
 当前结果：
 
 ```text
-completed_cmds = 1998
-compute cycles = 30922
-throughput     = 0.064614 cmd/cycle
+completed_cmds = 2998
+compute cycles = 48504
+throughput     = 0.061809 cmd/cycle
 
 factor phase:
-  nodes       = 999
-  range waves = 1
-  cycles      = 16325
-  cycles/node = 16.34
+  directed factor-message nodes = 1998
+  bitmap waves                  = 32
+  cycles                        = 32597
+  cycles/node                   = 16.31
 
 variable phase:
-  nodes       = 999
-  range waves = 1
-  cycles      = 14557
-  cycles/node = 14.57
+  variable nodes = 1000
+  bitmap waves   = 16
+  cycles         = 15867
+  cycles/node    = 15.87
 
-compute_pipeline_busy_util avg = 99.67%
+compute_pipeline_busy_util avg = 99.62%
+remote_fetch tx_req/rx_req     = 1998 / 1998
 ```
 
-这里的 `cycles/node` 是 4 个 PE 并行执行后均摊出来的 system throughput 指标，不等同于单个 node 从 accept 到 done 的 latency。
+这里每个 pairwise edge 被展开成两条 directed factor-message command：
 
-#### line1000 / lattice1000 dim=1, remote-factor layout, 50 and 100 iterations
+```text
+edge(src,dst) -> factor message f->dst, eliminating src
+edge(src,dst) -> factor message f->src, eliminating dst
+```
+
+所以 line1000 的 `F=999` 会产生 `1998` 条 factor-message command。每条 directed factor node 只拥有一条输出 message，因此 consumer adjacency 的 `msg_slot` 必须为 0。之前把 target variable 的邻接序号写进 `msg_slot` 会导致同一个 variable 有多条 remote message 时读错 factor state offset。
+
+这个测试验证 pairwise Schur 公式和 remote fetch；它不是收敛测试。只有 pairwise relative displacement factors 而没有 absolute anchor 时，整体平移不可观，因此初始 displacement 为 +10 的 line1000 一轮后 MAE 仍约为 10。
+
+#### Historical note: old one-neighbor synthetic convergence runs
+
+
+> 注意：下面 50/100 轮数据来自旧的 one-neighbor synthetic construction，不是 `vars:[src,dst]` pairwise graph。旧 construction 把每个 factor 当成只指向一个 target variable 的 anchor-like message，因此能看到 MAE 下降；它不能作为 pairwise line/lattice 正确性的证据。新的 pairwise-directed dataset path 需要 `NOCBP_SYNTHETIC_PAIRWISE_DIRECTED=1`，line1000 可以放进当前 4 PE node_id 容量，lattice1000 展开成双向 directed message 后超过当前 2048 个 factor-node 容量。
 
 命令口径：
 
@@ -572,7 +584,7 @@ state_base
   [Jacobian]
 ```
 
-当前 1D synthetic path 是一条 factor 只给一个 target variable 产生一条 message，所以 message 位于 `state_base + 0`。
+当前 directed-pairwise synthetic path 是一条 directed factor-message command 只给一个 target variable 产生一条 message，所以 message 位于该 directed factor node 的 `state_base + 0`。consumer adjacency 也必须使用 `msg_slot=0`；不同 target variable 的邻接序号不能写进这里。
 
 后续支持真正 binary factor / BA factor 时，需要把：
 
@@ -844,7 +856,7 @@ state_words = 4 for dim=1
 
 ---
 
-### 5.2 line1000 / lattice1000 dim=1 synthetic dataset
+### 5.2 line1000 dim=1 directed-pairwise synthetic dataset
 
 loader 做的事情：
 
@@ -865,7 +877,7 @@ variable local id: 128 + local_idx
 factor   local id: 512 + local_idx
 ```
 
-`NOCBP_REMOTE_FACTORS=1` 时，factor 会按 `f % 4` 分布到 4 个 PE，从而覆盖 remote dependency 路径。
+`NOCBP_SYNTHETIC_PAIRWISE_DIRECTED=1` 时，每条 input edge 展开成两个 directed factor-message nodes。directed factor 放在被消元 variable 所在 PE 上，使 factor CAV_BELIEF 从 adjacency entry 0 读取该 variable 的当前 belief；target variable 通过 adjacency remote fetch 读取 factor-owned message。
 
 ### 5.3 dim=3 / dim=6 remote smoke
 

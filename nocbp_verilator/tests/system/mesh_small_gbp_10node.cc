@@ -1764,9 +1764,13 @@ struct DatasetFactorNode {
   int pe;
   uint32_t node_id;
   uint32_t target_var;
+  uint32_t other_var;
   uint32_t state_base;
   uint32_t adj_base;
   int msg_slot;
+  bool target_is_edge_dst;
+  float measurement;
+  float weight;
   float msg_eta;
   float msg_lam;
 };
@@ -1884,6 +1888,45 @@ static void write_factor_anchor_message_input(int pe, uint32_t base, float eta, 
   spm_write_float(pe, base + 33, 0.0f); // cavity belief L
   spm_write_float(pe, base + 48, 0.0f); // old-to-other eta
   spm_write_float(pe, base + 49, 0.0f); // old-to-other L
+}
+
+static void write_factor_pairwise_message_input(int pe, uint32_t base,
+                                                float measurement, float weight,
+                                                bool target_is_edge_dst) {
+  for (uint32_t i = 0; i < factor_state_stride_words(1); ++i) spm_write_word(pe, base + i, 0);
+
+  // Pairwise scalar factor for edge (src,dst):
+  //   r = x_dst - x_src - measurement
+  //   Lambda = weight * [[1, -1], [-1, 1]]
+  //   eta_dst =  weight * measurement
+  //   eta_src = -weight * measurement
+  // This directed node computes one f->target message and eliminates the
+  // other variable.  The other variable's current belief is read from
+  // adjacency entry 0 by gbp_pe_compute_subsystem.
+  const float eta_target = target_is_edge_dst ? (weight * measurement) : (-weight * measurement);
+  const float eta_other  = target_is_edge_dst ? (-weight * measurement) : (weight * measurement);
+
+  spm_write_float(pe, base + 0, eta_target); // static eta_i
+  spm_write_float(pe, base + 1, weight);     // static L_ii
+  spm_write_float(pe, base + 2, -weight);    // static L_io
+  spm_write_float(pe, base + 3, 0.0f);       // old f->target eta, damping disabled
+  spm_write_float(pe, base + 4, 0.0f);       // old f->target Lambda, damping disabled
+
+  spm_write_float(pe, base + 16, eta_other); // factor eta_o
+  spm_write_float(pe, base + 17, weight);    // factor L_oo
+  spm_write_float(pe, base + 48, 0.0f);      // old f->other eta, not yet fetched
+  spm_write_float(pe, base + 49, 0.0f);      // old f->other Lambda, not yet fetched
+}
+
+static pair<float, float> pairwise_message_golden(float measurement, float weight,
+                                                  bool target_is_edge_dst,
+                                                  float other_eta, float other_lam) {
+  const float eta_target = target_is_edge_dst ? (weight * measurement) : (-weight * measurement);
+  const float eta_other  = target_is_edge_dst ? (-weight * measurement) : (weight * measurement);
+  const float A = weight + other_lam;
+  const float b = eta_other + other_eta;
+  const float Lio = -weight;
+  return {eta_target - Lio * (b / A), weight - Lio * (Lio / A)};
 }
 
 static double dataset_mae_from_mu(const vector<DatasetVariableNode>& vars) {
@@ -2687,12 +2730,22 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   clear_spm_load_sections();
   start_loader_image_if_needed();
 
+  const bool pairwise_directed = std::getenv("NOCBP_SYNTHETIC_PAIRWISE_DIRECTED") != nullptr;
+  if (!pairwise_directed) {
+    printf("FAIL: synthetic dataset requires NOCBP_SYNTHETIC_PAIRWISE_DIRECTED=1. "
+           "The old single-target anchor-like construction is disabled because it "
+           "does not implement the vars:[src,dst] pairwise graph.\n");
+    return 1;
+  }
+
   vector<int> degree(ds.n_vars, 0);
-  for (const auto& e : ds.edges) degree[e.dst]++;
+  for (const auto& e : ds.edges) {
+    degree[e.src]++;
+    degree[e.dst]++;
+  }
 
   vector<DatasetVariableNode> vars;
   vars.reserve(ds.n_vars);
-  vector<int> next_slot(ds.n_vars, 0);
   array<int, kNumPEs> var_local_count{};
   var_local_count.fill(0);
   for (int v = 0; v < ds.n_vars; ++v) {
@@ -2714,28 +2767,33 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   }
 
   vector<DatasetFactorNode> factors;
-  factors.reserve(ds.n_factors);
+  factors.reserve(size_t(ds.n_factors) * 2u);
   array<int, kNumPEs> factor_local_count{};
   factor_local_count.fill(0);
-  for (int f = 0; f < ds.n_factors; ++f) {
-    const int dst = ds.edges[f].dst;
-    DatasetVariableNode& v = vars[dst];
+  auto add_directed_factor = [&](int edge_idx, int target, int other, bool target_is_edge_dst) {
     DatasetFactorNode n{};
-    // Scheme B: the loader maps global graph ids to PE-local node_id values
-    // before writing SPM descriptors.  Set NOCBP_DATASET_REMOTE_FACTORS=1 to
-    // distribute factors across PEs and exercise remote fetches.
-    n.pe = (std::getenv("NOCBP_DATASET_REMOTE_FACTORS") != nullptr) ? (f % kNumPEs) : v.pe;
+    // Put the directed factor on the other variable's PE so adjacency entry 0
+    // can read the eliminated variable belief through the local path.  The
+    // target variable may be remote and will fetch the factor-owned message.
+    n.pe = vars[other].pe;
     const int local_idx = factor_local_count[n.pe]++;
     n.node_id = uint32_t(512 + local_idx);
-    n.target_var = uint32_t(dst);
+    n.target_var = uint32_t(target);
+    n.other_var = uint32_t(other);
     n.msg_slot = 0;
-    next_slot[dst]++;
+    n.target_is_edge_dst = target_is_edge_dst;
     n.state_base = 0;
     n.adj_base = 0;
-    const float per_var_precision = 1.0f / float(std::max(1, degree[dst]));
-    n.msg_lam = per_var_precision;
-    n.msg_eta = ds.vars[dst].ground_truth * per_var_precision;
+    n.measurement = ds.vars[ds.edges[edge_idx].dst].ground_truth
+                  - ds.vars[ds.edges[edge_idx].src].ground_truth;
+    n.weight = 1.0f;
+    n.msg_eta = 0.0f;
+    n.msg_lam = 0.0f;
     factors.push_back(n);
+  };
+  for (int f = 0; f < ds.n_factors; ++f) {
+    add_directed_factor(f, ds.edges[f].dst, ds.edges[f].src, true);
+    add_directed_factor(f, ds.edges[f].src, ds.edges[f].dst, false);
   }
 
   for (int pe = 0; pe < kNumPEs; ++pe) {
@@ -2768,7 +2826,7 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
     for (const auto& v : vars) if (v.pe == pe) var_adj_words += uint32_t(v.degree) * 2u;
     cursor += var_adj_words;
     fac_adj_base[pe] = cursor;
-    const uint32_t fac_adj_words = uint32_t(factor_local_count[pe]) * 2u;
+    const uint32_t fac_adj_words = uint32_t(factor_local_count[pe]) * 4u;
     cursor += fac_adj_words;
 
     var_state_cursor[pe] = var_state_base[pe];
@@ -2794,7 +2852,7 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
     f.state_base = fac_state_cursor[f.pe];
     fac_state_cursor[f.pe] += factor_state_stride_words(1);
     f.adj_base = fac_adj_cursor[f.pe];
-    fac_adj_cursor[f.pe] += 2u;
+    fac_adj_cursor[f.pe] += 4u;
   }
 
   if (std::getenv("NOCBP_DATASET_LAYOUT_VERBOSE") != nullptr) {
@@ -2818,13 +2876,17 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
 
   for (const auto& f : factors) {
     auto factor_xy = pe_xy(f.pe);
-    auto var_xy = pe_xy(vars[f.target_var].pe);
-    spm_write_node_header(f.pe, f.node_id, 1, 1, f.adj_base, f.state_base, 2);
-    spm_write_adj_entry(f.pe, f.adj_base, vars[f.target_var].node_id, var_xy.first, var_xy.second, 1);
-    write_factor_anchor_message_input(f.pe, f.state_base, f.msg_eta, f.msg_lam);
+    auto other_xy = pe_xy(vars[f.other_var].pe);
+    spm_write_node_header(f.pe, f.node_id, 1, 2, f.adj_base, f.state_base, 2);
+    spm_write_adj_entry(f.pe, f.adj_base, vars[f.other_var].node_id, other_xy.first, other_xy.second, 1);
+    spm_write_adj_entry(f.pe, f.adj_base + 2u, vars[f.other_var].node_id, other_xy.first, other_xy.second, 1);
+    write_factor_pairwise_message_input(f.pe, f.state_base, f.measurement, f.weight,
+                                        f.target_is_edge_dst);
 
     uint32_t a = adj_write_ptr[f.target_var];
-    spm_write_adj_entry(vars[f.target_var].pe, a, f.node_id, factor_xy.first, factor_xy.second, 1, f.msg_slot);
+    // Each directed factor node owns exactly one output message at its state_base,
+    // so the consumer adjacency must use message slot 0.
+    spm_write_adj_entry(vars[f.target_var].pe, a, f.node_id, factor_xy.first, factor_xy.second, 1, 0);
     adj_write_ptr[f.target_var] += 2;
   }
 
@@ -2877,23 +2939,39 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
     uint64_t iter_start_cycle = g_cycle;
     PhasePerf factor_perf{};
     PhasePerf variable_perf{};
+    vector<float> iter_start_eta(ds.n_vars, 0.0f);
+    vector<float> iter_start_lam(ds.n_vars, 0.0f);
+    vector<float> iter_expected_eta(ds.n_vars, 0.0f);
+    vector<float> iter_expected_lam(ds.n_vars, 0.0f);
+    for (int v_idx = 0; v_idx < ds.n_vars; ++v_idx) {
+      iter_start_eta[v_idx] = spm_read_float(vars[v_idx].pe, vars[v_idx].state_base + 0);
+      iter_start_lam[v_idx] = spm_read_float(vars[v_idx].pe, vars[v_idx].state_base + 1);
+      iter_expected_eta[v_idx] = iter_start_eta[v_idx];
+      iter_expected_lam[v_idx] = iter_start_lam[v_idx];
+    }
+
     printf("Iteration %d/%d: start %zu dataset factor nodes\n", iter + 1, iterations, factors.size());
     if (issue_node_list_by_pe(dut, factor_starts, "dataset factor", true, &factor_perf) != 0) return 1;
 
     for (auto& f : factors) {
       f.msg_eta = spm_read_float(f.pe, f.state_base + 0);
       f.msg_lam = spm_read_float(f.pe, f.state_base + 1);
-      const float expected_msg_eta = vars[f.target_var].ground_truth / float(std::max(1, vars[f.target_var].degree));
-      const float expected_msg_lam = 1.0f / float(std::max(1, vars[f.target_var].degree));
-      if (!float_eq(f.msg_eta, expected_msg_eta) || !float_eq(f.msg_lam, expected_msg_lam)) {
-        printf("  PE%d F%u target_global=%u message eta=%.5f lambda=%.5f expected=(%.5f, %.5f)\n",
-               f.pe, f.node_id, f.target_var, f.msg_eta, f.msg_lam,
+      const auto expected_msg = pairwise_message_golden(f.measurement, f.weight, f.target_is_edge_dst,
+                                                        iter_start_eta[f.other_var],
+                                                        iter_start_lam[f.other_var]);
+      const float expected_msg_eta = expected_msg.first;
+      const float expected_msg_lam = expected_msg.second;
+      if (!float_eq(f.msg_eta, expected_msg_eta, 2e-4f) || !float_eq(f.msg_lam, expected_msg_lam, 2e-4f)) {
+        printf("  PE%d F%u target_global=%u other_global=%u message eta=%.5f lambda=%.5f expected=(%.5f, %.5f)\n",
+               f.pe, f.node_id, f.target_var, f.other_var, f.msg_eta, f.msg_lam,
                expected_msg_eta, expected_msg_lam);
-        printf("FAIL: dataset factor message mismatch at iteration %d\n", iter + 1);
+        printf("FAIL: dataset pairwise factor message mismatch at iteration %d\n", iter + 1);
         return 1;
       }
-      vars[f.target_var].expected_eta += f.msg_eta;
-      vars[f.target_var].expected_lam += f.msg_lam;
+      iter_expected_eta[f.target_var] += f.msg_eta;
+      iter_expected_lam[f.target_var] += f.msg_lam;
+      vars[f.target_var].expected_eta = iter_expected_eta[f.target_var];
+      vars[f.target_var].expected_lam = iter_expected_lam[f.target_var];
     }
     const uint64_t gap_start_cycle = g_cycle;
     for (int i = 0; i < 40; ++i) tick(dut);
@@ -2951,7 +3029,7 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   }
 
   printf("PASS: synthetic_1d dataset ran %d iteration(s), consumed %lld factor messages, best MAE %.8f total_cycles=%llu\n",
-         completed_iters, static_cast<long long>(completed_iters) * static_cast<long long>(ds.n_factors), best_mae,
+         completed_iters, static_cast<long long>(completed_iters) * static_cast<long long>(factors.size()), best_mae,
          static_cast<unsigned long long>(g_cycle - iter0_cycle));
   if (completed_iters > 0) {
     const uint64_t total_cycles = g_cycle - iter0_cycle;
@@ -2972,9 +3050,6 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
     print_phase_perf("variable_total", total_variable);
     print_system_perf_summary(g_perf);
     print_spm_write_footprint();
-  }
-  if (completed_iters > 1) {
-    printf("NOTE: this uses the current one-neighbor factor message path. Pairwise factor math for both endpoints is still separate work.\n");
   }
   if (dma_dump_to_dram_and_verify(dut, "synthetic_1d") != 0) return 1;
   return 0;

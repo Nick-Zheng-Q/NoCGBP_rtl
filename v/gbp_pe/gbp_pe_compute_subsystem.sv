@@ -167,9 +167,15 @@ module gbp_pe_compute_subsystem
 
       cu_cmd.operand_desc[2].valid = 1'b1;
       cu_cmd.operand_desc[2].kind = OST_CAV_BELIEF_O;
-      cu_cmd.operand_desc[2].base_addr = {
-        {32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + cu_cmd_static_stride_i + cu_cmd_stream_stride_i)
-      };
+      // For pairwise factor-message nodes, adjacency entry 0 points to the
+      // eliminated/other variable.  Use that variable's current compact belief
+      // as the cavity belief stream when the node has the two-entry pairwise
+      // adjacency shape.  Older one-neighbor smoke tests keep using the
+      // hand-written cavity belief stream in the factor state region.
+      cu_cmd.operand_desc[2].base_addr = (cmd_adj_count_i >= ADJ_COUNT_W'(2))
+        ? {{32 - SPM_ADDR_W{1'b0}}, cmd_msg_bases_i[0]}
+        : {{32 - SPM_ADDR_W{1'b0}},
+           SPM_ADDR_W'(cmd_state_base_i + cu_cmd_static_stride_i + cu_cmd_stream_stride_i)};
       cu_cmd.operand_desc[2].nbeats = cu_cmd_nbeats_per_stream;
 
       cu_cmd.operand_desc[3].valid = 1'b1;
