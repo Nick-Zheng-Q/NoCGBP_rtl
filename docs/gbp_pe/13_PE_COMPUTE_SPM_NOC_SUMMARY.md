@@ -241,7 +241,14 @@ edge(src,dst) -> factor message f->src, eliminating dst
 
 所以 line1000 的 `F=999` 会产生 `1998` 条 factor-message command。每条 directed factor node 只拥有一条输出 message，因此 consumer adjacency 的 `msg_slot` 必须为 0。之前把 target variable 的邻接序号写进 `msg_slot` 会导致同一个 variable 有多条 remote message 时读错 factor state offset。
 
-这个测试验证 pairwise Schur 公式和 remote fetch；它不是收敛测试。只有 pairwise relative displacement factors 而没有 absolute anchor 时，整体平移不可观，因此初始 displacement 为 +10 的 line1000 一轮后 MAE 仍约为 10。
+这个测试验证 pairwise Schur 公式和 remote fetch。现在 C++ loader 会读取 synthetic dataset 里的 `anchors` 字段，并把 anchor contribution 写成 variable 的固定 prior：
+
+```text
+prior_eta += precision * measurement
+prior_lam += precision
+```
+
+未被 anchor 约束的 variable 固定 prior 为 0。`mu_old/current estimate` 仍然初始化为 dataset 的 `initial` 值，所以初始 MAE 仍然反映 `initial - ground_truth`。如果某个 variable 在前几轮还没有收到可观测信息，RTL solve 可能产生 non-finite `mu`；C++ convergence 统计在这种情况下继续使用 initial value 计算 MAE，避免把尚未传播到 anchor 信息的 node 记成 NaN。
 
 
 #### Current directed pairwise capacity validation after 11-bit node ids
@@ -253,17 +260,22 @@ line1000:    V=1000 F=999  directed factor nodes=1998  PASS
 lattice1000: V=992  F=1921 directed factor nodes=3842  PASS
 ```
 
-Observed SPM written footprint for lattice1000 one iteration:
+Observed SPM written footprint for lattice1000 one iteration after avoiding the runtime staging area:
 
 ```text
-PE0 total_words=86582
-PE1 total_words=86642
-PE2 total_words=86614
-PE3 total_words=81372
-total_written_words=341210
+total_written_words=182676  // line1000
 ```
 
-This is well below the 1 MiB/PE SPM capacity. The current limiting count is no longer 10-bit node id space; the next layout work is reducing holes and making DMA section loads fewer and more regular.
+This is well below the 1 MiB/PE SPM capacity. The current limiting count is no longer 10-bit node id space. The synthetic SPM layout must not overlap:
+
+```text
+STAGING_BASE_WORD   = 0x08000
+STAGING_ENTRY_WORDS = 64
+STAGING_ENTRIES     = 64
+staging range       = 0x08000 .. 0x08fff
+```
+
+Dataset sections may be compacted around that range, but state/adjacency sections must not use it because remote fetch responses write there during runtime.
 
 #### Historical note: old one-neighbor synthetic convergence runs
 
@@ -984,16 +996,28 @@ NOCBP_USE_DMA_DUMP=1:
   PE SPM -> DMA -> C++ DRAM BFM -> verify
 ```
 
-line1000 dim=1 一轮观察到：
+line1000 dim=1 directed-pairwise 一轮观察到：
 
 ```text
 DMA load:
   descriptors = 12
-  words       = 75930
-  cycles      = 113920
+  words       = 209824
+  cycles      = 314761
 
 compute:
-  cycles      = 30940
+  cycles      = 45746
+```
+
+lattice1000 dim=1 directed-pairwise 一轮观察到：
+
+```text
+DMA load:
+  descriptors = 16
+  words       = 371824
+  cycles      = 557769
+
+compute:
+  cycles      = 80382
 ```
 
 DMA descriptor 目前由 C++ testbench 下发。后续需要接到真正的 Global Scheduler。
@@ -1003,7 +1027,18 @@ DMA descriptor 目前由 C++ testbench 下发。后续需要接到真正的 Glob
 ## 7. 当前结论
 
 1. **PE compute 已经能跑通 factor phase + variable phase。**
-   dim=1 synthetic line1000/lattice1000 路径已经能跑 100 轮并稳定下降到约 `MAE=0.1006`，非常接近但还没有低于 `MAE < 0.1`。
+   dim=1 directed-pairwise synthetic line1000/lattice1000 路径已经能跑一轮并用 C++ golden 检查 factor message 和 variable belief。加入 dataset anchor 后，一轮 MAE 已经开始下降：
+
+   ```text
+   line1000:    initial MAE 9.99999998 -> iter1 MAE 9.99748186
+   lattice1000: initial MAE 9.99999997 -> iter1 MAE 9.99488130
+   ```
+
+   line100 20 轮也已经验证 MAE 持续下降：
+
+   ```text
+   line100: initial MAE 9.99999981 -> iter20 MAE 8.77762770
+   ```
 
    另外，small system regression 已经包含一个 scalar pairwise Gaussian 覆盖：
 

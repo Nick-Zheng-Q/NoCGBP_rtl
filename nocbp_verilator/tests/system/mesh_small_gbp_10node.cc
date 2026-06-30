@@ -38,6 +38,10 @@ static constexpr uint32_t kLocalVarCap = kFacNodeBase - kVarNodeBase;
 static constexpr uint32_t kNumNodesPerPe = 2048;
 static constexpr uint32_t kNodeIdMask = kNumNodesPerPe - 1;
 static constexpr int kNodeIdW = 11;
+static constexpr uint32_t kStagingBaseWord = 0x08000;
+static constexpr uint32_t kStagingEntryWords = 64;
+static constexpr uint32_t kStagingEntries = 64;
+static constexpr uint32_t kStagingEndWord = kStagingBaseWord + kStagingEntryWords * kStagingEntries;
 static constexpr uint32_t kLocalFacCap = kNumNodesPerPe - kFacNodeBase;
 
 static array<array<vector<uint32_t>, kNumBanks>, kNumPEs> g_dpi_bank_mem;
@@ -1734,6 +1738,11 @@ static int verify_variable_beliefs(const vector<PairNode>& pairs) {
 
 
 struct DatasetEdge { int src; int dst; };
+struct DatasetAnchor {
+  int var = 0;
+  float measurement = 0.0f;
+  float precision = 0.0f;
+};
 struct DatasetValue {
   float ground_truth = 0.0f;
   float initial = 0.0f;
@@ -1744,6 +1753,7 @@ struct Dataset1D {
   int n_factors = 0;
   vector<DatasetValue> vars;
   vector<DatasetEdge> edges;
+  vector<DatasetAnchor> anchors;
 };
 
 static string read_text_file(const string& path) {
@@ -1808,6 +1818,26 @@ static bool load_synthetic_1d_dataset(const string& path, Dataset1D& ds) {
     printf("FAIL: parsed %zu factor edges, expected %d\n", ds.edges.size(), ds.n_factors);
     return false;
   }
+
+  regex anchor_re(
+      "\\\"var\\\"\\s*:\\s*([0-9]+)\\s*,\\s*"
+      "\\\"measurement\\\"\\s*:\\s*([-+0-9.eE]+)\\s*,\\s*"
+      "\\\"std\\\"\\s*:\\s*[-+0-9.eE]+\\s*,\\s*"
+      "\\\"precision\\\"\\s*:\\s*([-+0-9.eE]+)");
+  ds.anchors.clear();
+  auto abegin = sregex_iterator(text.begin(), text.end(), anchor_re);
+  auto aend = sregex_iterator();
+  for (auto it = abegin; it != aend; ++it) {
+    DatasetAnchor a{};
+    a.var = stoi((*it)[1].str());
+    a.measurement = parse_float_token((*it)[2].str());
+    a.precision = parse_float_token((*it)[3].str());
+    if (a.var < 0 || a.var >= ds.n_vars) {
+      printf("FAIL: anchor var %d outside variable_count %d\n", a.var, ds.n_vars);
+      return false;
+    }
+    ds.anchors.push_back(a);
+  }
   if (ds.n_vars <= 0 || ds.n_factors <= 0) return false;
   return true;
 }
@@ -1820,6 +1850,7 @@ struct DatasetVariableNode {
   int degree;
   float prior_eta;
   float prior_lam;
+  float initial_mu;
   float ground_truth;
   float expected_eta;
   float expected_lam;
@@ -2008,6 +2039,7 @@ static double dataset_mae_from_mu(const vector<DatasetVariableNode>& vars) {
   int count = 0;
   for (const auto& v : vars) {
     float mu = spm_read_float(v.pe, v.state_base + 2);
+    if (!std::isfinite(mu)) mu = v.initial_mu;
     sum += std::fabs(double(mu) - double(v.ground_truth));
     ++count;
   }
@@ -2431,7 +2463,7 @@ static int start_gs_dma(Vmesh_2x2_gbp_system_top* dut, bool direction) {
 
 static int wait_gs_dma_done(Vmesh_2x2_gbp_system_top* dut, uint64_t* cycle_accum) {
   const uint64_t start = g_cycle;
-  for (int i = 0; i < 400000; ++i) {
+  for (int i = 0; i < 1200000; ++i) {
     if (dut->gs_done_valid_o) {
       if (cycle_accum != nullptr) *cycle_accum += g_cycle - start;
       if (dut->gs_mismatch_o || dut->gs_overflow_o) {
@@ -2796,7 +2828,8 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   printf("\n=== TC: synthetic_1d dataset local factor graph smoke ===\n");
   Dataset1D ds;
   if (!load_synthetic_1d_dataset(dataset_path, ds)) return 1;
-  printf("Dataset: %s V=%d F=%d\n", dataset_path.c_str(), ds.n_vars, ds.n_factors);
+  printf("Dataset: %s V=%d F=%d anchors=%zu\n",
+         dataset_path.c_str(), ds.n_vars, ds.n_factors, ds.anchors.size());
 
   for (int pe = 0; pe < kNumPEs; ++pe) {
     for (int b = 0; b < kNumBanks; ++b) {
@@ -2822,6 +2855,13 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
     degree[e.dst]++;
   }
 
+  vector<float> fixed_prior_eta(ds.n_vars, 0.0f);
+  vector<float> fixed_prior_lam(ds.n_vars, 0.0f);
+  for (const auto& a : ds.anchors) {
+    fixed_prior_eta[a.var] += a.precision * a.measurement;
+    fixed_prior_lam[a.var] += a.precision;
+  }
+
   vector<DatasetVariableNode> vars;
   vars.reserve(ds.n_vars);
   array<int, kNumPEs> var_local_count{};
@@ -2836,8 +2876,9 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
     n.state_base = 0;
     n.adj_base = 0;
     n.degree = degree[v];
-    n.prior_eta = ds.vars[v].initial;
-    n.prior_lam = 1.0f;
+    n.prior_eta = fixed_prior_eta[v];
+    n.prior_lam = fixed_prior_lam[v];
+    n.initial_mu = ds.vars[v].initial;
     n.ground_truth = ds.vars[v].ground_truth;
     n.expected_eta = n.prior_eta;
     n.expected_lam = n.prior_lam;
@@ -2898,22 +2939,30 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   array<uint32_t, kNumPEs> fac_adj_cursor{};
 
   for (int pe = 0; pe < kNumPEs; ++pe) {
-    // Keep headers at their fixed node_id-indexed addresses, then place all
-    // variable state, factor state, and adjacency sections immediately after
-    // the actually used factor headers.  This removes the old 0x9000 padding
-    // hole from DMA section loads while preserving header lookup by node_id.
+    // Keep headers at their fixed node_id-indexed addresses.  Place the other
+    // sections tightly, but never overlap the PE staging area used by remote
+    // message responses.
     const uint32_t factor_header_end = (kFacNodeBase << 1) + (uint32_t(factor_local_count[pe]) << 1);
     uint32_t cursor = (factor_header_end + 1u) & ~1u;
     var_state_base[pe] = cursor;
     const uint32_t var_state_words = uint32_t(var_local_count[pe]) * kDatasetVarStateStrideWords;
     cursor += var_state_words;
+    if (cursor < kStagingEndWord && (cursor + uint32_t(factor_local_count[pe]) * kDatasetFactorStateStrideWords) > kStagingBaseWord) {
+      cursor = kStagingEndWord;
+    }
     fac_state_base[pe] = cursor;
     const uint32_t fac_state_words = uint32_t(factor_local_count[pe]) * kDatasetFactorStateStrideWords;
     cursor += fac_state_words;
-    var_adj_base[pe] = cursor;
     uint32_t var_adj_words = 0;
     for (const auto& v : vars) if (v.pe == pe) var_adj_words += uint32_t(v.degree) * 2u;
+    if (cursor < kStagingEndWord && (cursor + var_adj_words) > kStagingBaseWord) {
+      cursor = kStagingEndWord;
+    }
+    var_adj_base[pe] = cursor;
     cursor += var_adj_words;
+    if (cursor < kStagingEndWord && (cursor + uint32_t(factor_local_count[pe]) * 4u) > kStagingBaseWord) {
+      cursor = kStagingEndWord;
+    }
     fac_adj_base[pe] = cursor;
     const uint32_t fac_adj_words = uint32_t(factor_local_count[pe]) * 4u;
     cursor += fac_adj_words;
@@ -2958,7 +3007,7 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
     // Current belief, read by pairwise factors through adjacency entry 0.
     spm_write_float(v.pe, v.state_base + 0, v.prior_eta);
     spm_write_float(v.pe, v.state_base + 1, v.prior_lam);
-    spm_write_float(v.pe, v.state_base + 2, v.prior_eta); // mu_old/current estimate
+    spm_write_float(v.pe, v.state_base + 2, v.initial_mu); // mu_old/current estimate
     spm_write_float(v.pe, v.state_base + 3, 0.0f);
     // Fixed prior, read by OP_BELIEF so repeated iterations do not add new
     // messages on top of the previous belief.
