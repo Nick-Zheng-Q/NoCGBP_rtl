@@ -1040,6 +1040,42 @@ Notes:
 - For compute-only profiling, omit `NOCBP_USE_DMA_LOAD`; for load+compute end-to-end profiling, include it.
 - The current speed target should compare against `compute cycles/iter`, not DMA cycles, unless the experiment is about load path performance.
 
+### 6.2 DMA section utilization
+
+The system test can print per-section nonzero-word statistics with:
+
+```sh
+NOCBP_DMA_SECTION_VERBOSE=1
+```
+
+For line1000 stride64, the section load has only about 10% nonzero words:
+
+```text
+PE0:
+  var_headers        words=500   nonzero=500   nonzero_pct=100.00%
+  factor_headers     words=1000  nonzero=1000  nonzero_pct=100.00%
+  var_state_d1       words=8000  nonzero=327   nonzero_pct=4.09%
+  factor_state_d1    words=40000 nonzero=2500  nonzero_pct=6.25%
+  var_adjacency      words=998   nonzero=499   nonzero_pct=50.00%
+  factor_adjacency   words=2000  nonzero=500   nonzero_pct=25.00%
+  total              words=52498 nonzero=5326  nonzero_pct=10.15%
+```
+
+The same pattern holds for the other PEs.  The dominant DMA traffic is not headers or adjacency; it is zero/padding in fixed-stride state sections:
+
+```text
+variable state stride = 32 words, mostly zeros for dim=1
+factor state stride   = 80 words, mostly zeros for dim=1
+```
+
+This means the next DMA optimization should not simply switch back to sparse footprint descriptors, because that creates hundreds of tiny descriptors.  The useful choices are:
+
+1. Add a clear/fill operation for SPM ranges, then DMA only nonzero state fields.
+2. Change the dim=1 synthetic state layout so hot fields are stored more densely.
+3. Keep section DMA as the simple baseline and focus first on compute cycles.
+
+Without a clear/fill operation or a denser state layout, skipping zero words would rely on SPM already being zero and would not be a safe hardware load protocol.
+
 ---
 
 ## 7. 当前结论

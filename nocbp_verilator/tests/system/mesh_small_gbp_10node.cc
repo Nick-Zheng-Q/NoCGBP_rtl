@@ -2629,6 +2629,32 @@ static uint64_t estimate_dma_range_cost(const vector<DmaWordRange>& ranges) {
   return uint64_t(sum_dma_range_words(ranges)) + uint64_t(ranges.size()) * 10ull;
 }
 
+static uint32_t count_loader_nonzero_words(int pe, uint32_t start_word, uint32_t length_words) {
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < length_words; ++i) {
+    if (loader_read_word_direct(pe, start_word + i) != 0) ++n;
+  }
+  return n;
+}
+
+static void print_dma_section_detail(int pe) {
+  if (pe < 0 || pe >= kNumPEs) return;
+  uint32_t total_words = 0;
+  uint32_t total_nonzero = 0;
+  printf("  DMA section detail PE%d sections=%zu\n", pe, g_spm_load_sections[pe].size());
+  for (const auto& s : g_spm_load_sections[pe]) {
+    const uint32_t nonzero = count_loader_nonzero_words(pe, s.start_word, s.length_words);
+    total_words += s.length_words;
+    total_nonzero += nonzero;
+    const double nonzero_pct = s.length_words ? 100.0 * double(nonzero) / double(s.length_words) : 0.0;
+    printf("    %-18s start=0x%05x words=%u nonzero=%u nonzero_pct=%.2f%%\n",
+           s.name.c_str(), s.start_word, s.length_words, nonzero, nonzero_pct);
+  }
+  const double total_nonzero_pct = total_words ? 100.0 * double(total_nonzero) / double(total_words) : 0.0;
+  printf("    total              words=%u nonzero=%u nonzero_pct=%.2f%%\n",
+         total_words, total_nonzero, total_nonzero_pct);
+}
+
 static vector<DmaWordRange> collect_dma_section_ranges(int pe) {
   vector<DmaWordRange> ranges;
   if (pe < 0 || pe >= kNumPEs) return ranges;
@@ -2693,6 +2719,9 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
     if (have_sections) {
       print_dma_range_stats("footprint", pe, footprint_ranges);
       print_dma_range_stats("section", pe, section_ranges);
+      if (std::getenv("NOCBP_DMA_SECTION_VERBOSE") != nullptr) {
+        print_dma_section_detail(pe);
+      }
       printf("  DMA load plan %s PE%d chosen=%s footprint_cost=%llu section_cost=%llu\n",
              label, pe, use_sections ? "section" : "footprint",
              static_cast<unsigned long long>(estimate_dma_range_cost(footprint_ranges)),
