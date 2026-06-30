@@ -1022,6 +1022,24 @@ compute:
 
 DMA descriptor 目前由 C++ testbench 下发。后续需要接到真正的 Global Scheduler。
 
+### 6.1 Current directed-pairwise baseline table
+
+The table below is the current practical baseline for speed work.  It uses the real directed pairwise path, factor-owned messages, remote fetch, and C++ golden checks.
+
+| dataset | anchors | iters | initial MAE | final/best MAE | compute cycles/iter | factor cycles/iter | variable cycles/iter | DMA desc | DMA words | DMA cycles |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| line1000 | 1 | 1 | 9.99999998 | 9.99748186 | 45746 | 33108 | 12598 | 12 | 209824 | 314761 |
+| lattice1000 | 1 | 1 | 9.99999997 | 9.99488130 | 80382 | 63822 | 16520 | 16 | 371824 | 557769 |
+| line1000 | 17 stride64 | 5 | 9.99999998 | 8.28152058 | 46132 | 33039 | 13053 | 12 | 209824 | 314761 |
+| lattice1000 | 17 stride64 | 3 | 9.99999997 | 8.82220116 | 80653 | 63801 | 16812 | 16 | 371824 | 557769 |
+
+Notes:
+
+- DMA numbers are for section load through the current C++ GS DMA path.
+- The stride64 rows use the same graph and message path; only the dataset has more fixed priors.
+- For compute-only profiling, omit `NOCBP_USE_DMA_LOAD`; for load+compute end-to-end profiling, include it.
+- The current speed target should compare against `compute cycles/iter`, not DMA cycles, unless the experiment is about load path performance.
+
 ---
 
 ## 7. 当前结论
