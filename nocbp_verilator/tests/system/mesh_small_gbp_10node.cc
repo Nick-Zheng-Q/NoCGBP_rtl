@@ -2539,6 +2539,14 @@ static array<vector<SpmLoadSection>, kNumPEs> g_spm_load_sections;
 
 static bool force_dma_section_ranges() { return std::getenv("NOCBP_FORCE_DMA_SECTIONS") != nullptr; }
 static bool disable_dma_section_ranges() { return std::getenv("NOCBP_DISABLE_DMA_SECTIONS") != nullptr; }
+static bool dma_nonzero_after_clear_mode() { return std::getenv("NOCBP_DMA_NONZERO_AFTER_CLEAR") != nullptr; }
+static uint32_t dma_nonzero_max_gap_words() {
+  if (const char* env = std::getenv("NOCBP_DMA_NONZERO_MAX_GAP")) {
+    int v = std::atoi(env);
+    if (v >= 0) return uint32_t(v);
+  }
+  return 8;
+}
 
 static void clear_spm_load_sections() {
   for (auto& v : g_spm_load_sections) v.clear();
@@ -2629,6 +2637,8 @@ static uint64_t estimate_dma_range_cost(const vector<DmaWordRange>& ranges) {
   return uint64_t(sum_dma_range_words(ranges)) + uint64_t(ranges.size()) * 10ull;
 }
 
+static vector<DmaWordRange> collect_dma_nonzero_ranges(int pe, uint32_t max_gap_words);
+
 static uint32_t count_loader_nonzero_words(int pe, uint32_t start_word, uint32_t length_words) {
   uint32_t n = 0;
   for (uint32_t i = 0; i < length_words; ++i) {
@@ -2653,6 +2663,17 @@ static void print_dma_section_detail(int pe) {
   const double total_nonzero_pct = total_words ? 100.0 * double(total_nonzero) / double(total_words) : 0.0;
   printf("    total              words=%u nonzero=%u nonzero_pct=%.2f%%\n",
          total_words, total_nonzero, total_nonzero_pct);
+}
+
+static void print_dma_nonzero_gap_sweep(int pe) {
+  static const uint32_t gaps[] = {0, 2, 4, 8, 16, 32, 48, 64};
+  printf("  DMA nonzero-after-clear gap sweep PE%d\n", pe);
+  for (uint32_t gap : gaps) {
+    const auto ranges = collect_dma_nonzero_ranges(pe, gap);
+    printf("    gap=%u descriptors=%zu words=%u cost=%llu\n",
+           gap, ranges.size(), sum_dma_range_words(ranges),
+           static_cast<unsigned long long>(estimate_dma_range_cost(ranges)));
+  }
 }
 
 static vector<DmaWordRange> collect_dma_section_ranges(int pe) {
@@ -2692,6 +2713,36 @@ static vector<DmaWordRange> collect_dma_word_ranges(int pe, uint32_t max_gap_wor
   return normalize_dma_ranges(ranges);
 }
 
+static vector<DmaWordRange> collect_dma_nonzero_ranges(int pe, uint32_t max_gap_words = 8) {
+  vector<uint32_t> words;
+  for (int b = 0; b < kNumBanks; ++b) {
+    for (uint32_t idx = 0; idx < g_loader_bank_mem[pe][b].size(); ++idx) {
+      if (g_loader_bank_mem[pe][b][idx] != 0) words.push_back(word_addr_from_bank_index(b, idx));
+    }
+  }
+  if (words.empty()) return {};
+  sort(words.begin(), words.end());
+  words.erase(unique(words.begin(), words.end()), words.end());
+
+  vector<DmaWordRange> ranges;
+  uint32_t start = words[0] & ~1u;
+  uint32_t end = words[0] | 1u;
+  for (size_t i = 1; i < words.size(); ++i) {
+    const uint32_t w_start = words[i] & ~1u;
+    const uint32_t w_end = words[i] | 1u;
+    if (w_start <= end + 1u + max_gap_words) {
+      end = std::max(end, w_end);
+    } else {
+      ranges.push_back(DmaWordRange{start, end - start + 1u});
+      start = w_start;
+      end = w_end;
+    }
+  }
+  ranges.push_back(DmaWordRange{start, end - start + 1u});
+
+  return normalize_dma_ranges(ranges);
+}
+
 static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char* label) {
   g_dma_dram.assign(1, 0);
   g_dma_read_pending = false;
@@ -2700,13 +2751,22 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
   uint32_t total_desc = 0;
   uint32_t total_words = 0;
   const bool gs_dma = use_gs_dma_path();
+  const bool nonzero_after_clear = dma_nonzero_after_clear_mode();
   if (gs_dma) clear_gs_dma_table(dut);
   for (int pe = 0; pe < kNumPEs; ++pe) {
     const auto footprint_ranges = collect_dma_word_ranges(pe);
+    const auto nonzero_ranges = nonzero_after_clear
+        ? collect_dma_nonzero_ranges(pe, dma_nonzero_max_gap_words())
+        : vector<DmaWordRange>{};
     const bool have_sections = !g_spm_load_sections[pe].empty();
     const auto section_ranges = have_sections ? collect_dma_section_ranges(pe) : vector<DmaWordRange>{};
     bool use_sections = false;
-    if (have_sections && !disable_dma_section_ranges()) {
+    bool use_nonzero = false;
+    if (nonzero_after_clear) {
+      // Experiment mode only: assumes the target SPM range was cleared before
+      // DMA load, so zero words do not need to be transferred.
+      use_nonzero = true;
+    } else if (have_sections && !disable_dma_section_ranges()) {
       // Prefer loader-provided sections over the sparse written-word footprint.
       // The section plan is the hardware-facing DMA ABI: a few contiguous
       // metadata/state/adjacency regions per PE.  It may transfer some padding
@@ -2714,17 +2774,22 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
       // real DRAM image is laid out.
       use_sections = true;
     }
-    const auto& ranges = use_sections ? section_ranges : footprint_ranges;
+    const auto& ranges = use_nonzero ? nonzero_ranges : (use_sections ? section_ranges : footprint_ranges);
     if (ranges.empty()) continue;
     if (have_sections) {
       print_dma_range_stats("footprint", pe, footprint_ranges);
+      if (nonzero_after_clear) print_dma_range_stats("nonzero", pe, nonzero_ranges);
       print_dma_range_stats("section", pe, section_ranges);
       if (std::getenv("NOCBP_DMA_SECTION_VERBOSE") != nullptr) {
         print_dma_section_detail(pe);
       }
-      printf("  DMA load plan %s PE%d chosen=%s footprint_cost=%llu section_cost=%llu\n",
-             label, pe, use_sections ? "section" : "footprint",
+      if (std::getenv("NOCBP_DMA_NONZERO_SWEEP") != nullptr) {
+        print_dma_nonzero_gap_sweep(pe);
+      }
+      printf("  DMA load plan %s PE%d chosen=%s footprint_cost=%llu nonzero_cost=%llu section_cost=%llu\n",
+             label, pe, use_nonzero ? "nonzero_after_clear" : (use_sections ? "section" : "footprint"),
              static_cast<unsigned long long>(estimate_dma_range_cost(footprint_ranges)),
+             static_cast<unsigned long long>(estimate_dma_range_cost(nonzero_ranges)),
              static_cast<unsigned long long>(estimate_dma_range_cost(section_ranges)));
     } else {
       print_dma_range_stats("footprint", pe, ranges);
@@ -2752,7 +2817,7 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
     }
     printf("  DMA load %s PE%d descriptors=%zu words=%u%s\n",
            label, pe, ranges.size(), sum_dma_range_words(ranges),
-           use_sections ? " section_ranges" : " footprint_ranges");
+           use_nonzero ? " nonzero_after_clear_ranges" : (use_sections ? " section_ranges" : " footprint_ranges"));
   }
   if (gs_dma && total_desc != 0) {
     if (start_gs_dma(dut, false) != 0) return 1;

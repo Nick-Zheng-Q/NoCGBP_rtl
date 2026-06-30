@@ -1076,6 +1076,40 @@ This means the next DMA optimization should not simply switch back to sparse foo
 
 Without a clear/fill operation or a denser state layout, skipping zero words would rely on SPM already being zero and would not be a safe hardware load protocol.
 
+The C++ testbench has an experiment mode to estimate this tradeoff:
+
+```sh
+NOCBP_DMA_NONZERO_AFTER_CLEAR=1
+NOCBP_DMA_NONZERO_MAX_GAP=<words>
+```
+
+This mode assumes the target SPM has already been cleared to zero, then DMA only transfers nonzero loader words while merging gaps up to `NOCBP_DMA_NONZERO_MAX_GAP`.  This is not the default hardware-facing load protocol; it is a measurement of what an SPM clear/fill path could make possible.
+
+Observed results:
+
+```text
+line1000 stride64:
+  default section DMA:
+    desc=12   words=209824 cycles=314761
+  nonzero-after-clear, gap=16:
+    desc=2990 words=56476  cycles=90695
+
+lattice1000 stride64:
+  default section DMA:
+    desc=16   words=371824 cycles=557769
+  nonzero-after-clear, gap=32:
+    desc=3854 words=133516 cycles=207983
+```
+
+The tradeoff is clear:
+
+```text
+words/cycles drop by about 2.8x~3.5x,
+but descriptor count grows from O(10) to O(3000~4000).
+```
+
+So this path is only attractive if the DMA descriptor table and descriptor issue path are designed for thousands of descriptors, or if the loader can produce a smaller number of dense sections after changing the dim=1 state layout.
+
 ---
 
 ## 7. 当前结论
