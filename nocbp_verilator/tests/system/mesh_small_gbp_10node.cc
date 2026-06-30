@@ -2592,8 +2592,8 @@ static void print_dma_range_stats(const char* label, int pe, const vector<DmaWor
 }
 
 static uint64_t estimate_dma_range_cost(const vector<DmaWordRange>& ranges) {
-  // Current DMA simulations show both transferred words and descriptor count matter.
-  // Use a small descriptor penalty only to choose between two correct load plans.
+  // Diagnostic only.  Runtime load selection now prefers section descriptors
+  // whenever the loader provides them.
   return uint64_t(sum_dma_range_words(ranges)) + uint64_t(ranges.size()) * 10ull;
 }
 
@@ -2649,8 +2649,12 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
     const auto section_ranges = have_sections ? collect_dma_section_ranges(pe) : vector<DmaWordRange>{};
     bool use_sections = false;
     if (have_sections && !disable_dma_section_ranges()) {
-      use_sections = force_dma_section_ranges() ||
-          (estimate_dma_range_cost(section_ranges) <= estimate_dma_range_cost(footprint_ranges));
+      // Prefer loader-provided sections over the sparse written-word footprint.
+      // The section plan is the hardware-facing DMA ABI: a few contiguous
+      // metadata/state/adjacency regions per PE.  It may transfer some padding
+      // words, but it avoids hundreds of tiny descriptors and matches how a
+      // real DRAM image is laid out.
+      use_sections = true;
     }
     const auto& ranges = use_sections ? section_ranges : footprint_ranges;
     if (ranges.empty()) continue;
