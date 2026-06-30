@@ -74,6 +74,8 @@ def build_dataset(
     spacing: float,
     anchor_std: float,
     pairwise_std: float,
+    anchor_mode: str,
+    anchor_stride: int,
     line_nodes: int | None = None,
     rows: int | None = None,
     cols: int | None = None,
@@ -126,13 +128,29 @@ def build_dataset(
         )
 
     anchor_precision = 1.0 / (anchor_std * anchor_std)
+    if anchor_mode == "first":
+        anchor_vars = [0]
+    elif anchor_mode == "endpoints":
+        anchor_vars = [0, n_vars - 1] if n_vars > 1 else [0]
+    elif anchor_mode == "all":
+        anchor_vars = list(range(n_vars))
+    elif anchor_mode == "stride":
+        if anchor_stride <= 0:
+            raise ValueError("anchor_stride must be positive for anchor_mode=stride")
+        anchor_vars = list(range(0, n_vars, anchor_stride))
+        if (n_vars - 1) not in anchor_vars:
+            anchor_vars.append(n_vars - 1)
+    else:
+        raise ValueError(f"unsupported anchor_mode: {anchor_mode}")
+
     anchors = [
         {
-            "var": 0,
-            "measurement": gt[0],
+            "var": v,
+            "measurement": gt[v],
             "std": anchor_std,
             "precision": anchor_precision,
         }
+        for v in sorted(set(anchor_vars))
     ]
 
     dataset = {
@@ -152,6 +170,8 @@ def build_dataset(
             "convergence_mae_threshold": convergence_mae,
             "mae_definition": "mean(abs(initial - ground_truth)) over 1D variables",
             "anchor_std": anchor_std,
+            "anchor_mode": anchor_mode,
+            "anchor_stride": anchor_stride,
             "pairwise_std": pairwise_std,
         },
         "variables": variables,
@@ -196,6 +216,8 @@ def main() -> int:
     ap.add_argument("--convergence-mae", type=float, default=1e-5)
     ap.add_argument("--spacing", type=float, default=1.0)
     ap.add_argument("--anchor-std", type=float, default=1e-3)
+    ap.add_argument("--anchor-mode", choices=("first", "endpoints", "stride", "all"), default="first")
+    ap.add_argument("--anchor-stride", type=int, default=64)
     ap.add_argument("--pairwise-std", type=float, default=1.0)
     ap.add_argument("--output", required=True, type=Path)
     args = ap.parse_args()
@@ -221,6 +243,8 @@ def main() -> int:
         spacing=args.spacing,
         anchor_std=args.anchor_std,
         pairwise_std=args.pairwise_std,
+        anchor_mode=args.anchor_mode,
+        anchor_stride=args.anchor_stride,
     )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -231,6 +255,7 @@ def main() -> int:
     print(
         f"wrote {args.output} workload={dataset['workload']} "
         f"V={graph['variable_count']} F={graph['factor_count']} "
+        f"anchors={len(dataset['anchors'])} "
         f"initial_MAE={gen['initial_displacement_mae_actual']:.12g} "
         f"target={gen['initial_displacement_mae_target']:.12g} "
         f"threshold={gen['convergence_mae_threshold']:.12g}"

@@ -86,6 +86,13 @@ def validate(path: Path, tol: float) -> dict:
         raise ValueError(f"graph is disconnected from anchor; first missing nodes: {missing[:8]}")
 
     recon_f = [float(x) for x in recon]
+    for anchor in anchors:
+        av = int(anchor["var"])
+        ameas = float(anchor["measurement"])
+        if abs(recon_f[av] - ameas) > tol:
+            raise ValueError(
+                f"anchor measurement mismatch at var {av}: reconstructed {recon_f[av]} vs anchor {ameas}"
+            )
     recon_mae = mean_abs([a - b for a, b in zip(recon_f, gt)])
     threshold = float(gen["convergence_mae_threshold"])
     if recon_mae > threshold + tol:

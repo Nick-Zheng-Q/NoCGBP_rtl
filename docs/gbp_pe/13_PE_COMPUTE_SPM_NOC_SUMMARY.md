@@ -1034,11 +1034,36 @@ DMA descriptor 目前由 C++ testbench 下发。后续需要接到真正的 Glob
    lattice1000: initial MAE 9.99999997 -> iter1 MAE 9.99488130
    ```
 
-   line100 20 轮也已经验证 MAE 持续下降：
+line100 20 轮也已经验证 MAE 持续下降：
 
-   ```text
-   line100: initial MAE 9.99999981 -> iter20 MAE 8.77762770
-   ```
+```text
+line100: initial MAE 9.99999981 -> iter20 MAE 8.77762770
+```
+
+`generate_synthetic_1d_dataset.py` 默认仍然只生成第 0 个 variable 的 anchor。为了缩短 1000-node 回归时间，工具也支持生成多个 anchor：
+
+```sh
+python3 nocbp_verilator/tests/tools/generate_synthetic_1d_dataset.py \
+  --preset line1000 \
+  --anchor-mode stride \
+  --anchor-stride 64 \
+  --output /tmp/nocgbp_line1000_stride64.json
+```
+
+`--anchor-mode stride --anchor-stride 64` 的 line1000 5 轮观察到：
+
+```text
+anchors=17
+initial MAE = 9.99999998
+iter1 MAE   = 9.59344753
+iter2 MAE   = 9.29787439
+iter3 MAE   = 8.91129075
+iter4 MAE   = 8.53633292
+iter5 MAE   = 8.28152058
+cycles/iteration ≈ 46132
+```
+
+这不是改变 RTL 计算语义，只是让 synthetic dataset 里有更多固定 prior，便于在较少迭代内观察大图收敛趋势。单 anchor 的 line1000 仍然可用，但需要更多轮才能把 anchor 信息传播到整条链。
 
    另外，small system regression 已经包含一个 scalar pairwise Gaussian 覆盖：
 
