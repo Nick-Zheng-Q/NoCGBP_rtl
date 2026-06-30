@@ -439,7 +439,7 @@ parameter int BEAT_BYTES        = 8;          // 64-bit beat. Bank interleave gr
 parameter int NOC_DATA_W        = 32;         // NoC store data width
 parameter int SCOREBOARD_DEPTH  = 64;         // max outstanding fetches per PE
 parameter int FETCH_SERVER_MAX_PER_CYCLE = 1; // max fetch requests served per cycle (sequential FSM: LOOKUP→SEND_DATA→SEND_DONE)
-parameter int NUM_NODES_PER_PE  = 1024;       // max nodes assigned to one PE
+parameter int NUM_NODES_PER_PE  = 2048;       // max local node slots assigned to one PE
 parameter int MAX_ADJ_COUNT     = 8;          // max adjacency entries per node
 ```
 
@@ -447,7 +447,7 @@ Derived:
 
 ```systemverilog
 localparam int NUM_PE          = NUM_PE_X * NUM_PE_Y;
-localparam int NODE_ID_W       = $clog2(NUM_NODES_PER_PE); // 10 for 1024 nodes
+localparam int NODE_ID_W       = $clog2(NUM_NODES_PER_PE); // 11 for 2048 local slots
 localparam int X_CORD_W        = $clog2(NUM_PE_X);   // NoC x coordinate width
 localparam int Y_CORD_W        = $clog2(NUM_PE_Y);   // NoC y coordinate width
 localparam int BANK_ID_W       = $clog2(NUM_BANKS);
@@ -465,6 +465,17 @@ localparam int ROW_ADDR_W      = $clog2(SPM_BYTES_PER_PE / NUM_BANKS / BEAT_BYTE
 - `ROW_ADDR_W = $clog2(1MB / 8 / 8) = 14`
 - Bank mapping: `bank_id = word_addr[3:1]` (3 bits), `row_addr = word_addr[17:4]` (14 bits)
 - Total: `1 (ignored) + 3 (bank) + 14 (row) = 18 = SPM_WORD_ADDR_W` ✅
+
+Current RTL node-id capacity check:
+
+```text
+NUM_NODES_PER_PE = 2048
+NODE_ID_W        = 11
+VAR_NODE_BASE    = 128   -> variable local slots 128..511  (384 slots)
+FAC_NODE_BASE    = 512   -> factor local slots   512..2047 (1536 slots)
+```
+
+These are PE-local node slots after the loader maps global graph ids into each PE's SPM image. NoC packets also carry PE coordinates, so the carried node id is interpreted in the destination/source PE's local slot space.
 
 ### 3.2 Graph Format / Metadata ABI Parameters
 

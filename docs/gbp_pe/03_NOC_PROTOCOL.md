@@ -133,7 +133,10 @@ op      = e_remote_store
 dst_x   = consumer PE x_cord
 dst_y   = consumer PE y_cord
 addr    = GBP_BASE_ADDR + MBX_RESP_DONE
-payload = {txn_id[TXN_ID_W-1:0], node_id[NODE_ID_W-1:0], consumer_node_id[NODE_ID_W-1:0]}
+payload[NODE_ID_W-1:0]           = node_id
+payload[2*NODE_ID_W-1:NODE_ID_W] = consumer_node_id
+payload[data_width_p-1 -: TXN_ID_W] = txn_id
+payload middle padding bits are zero when data_width_p > TXN_ID_W + 2*NODE_ID_W
 ```
 
 Consumer uses `txn_id` as the STAGING entry id. `node_id + consumer_node_id` are carried for debug/validation.
@@ -160,7 +163,7 @@ Total stores = 1 (metadata) + state_words (data) + 1 (done)
 5. For i = 0 to state_words-1:
      Read word[i] from STATE region.
      Send data store: addr=MBX_RESP_DATA, payload=word[i].
-6. Send done store: addr=MBX_RESP_DONE, payload={txn_id, node_id, consumer_node_id}.
+6. Send done store: addr=MBX_RESP_DONE, payload fields `{txn_id, consumer_node_id, node_id}` with zero padding between `txn_id` and the two node IDs.
 ```
 
 Pull Server does not understand eta/lambda. Does not compute. Only does state readback.
@@ -291,7 +294,7 @@ Store 3: addr = GBP_BASE_ADDR + MBX_RESP_DATA, payload = word[1]
 Store N+1: addr = GBP_BASE_ADDR + MBX_RESP_DATA, payload = word[N-1]
 
 // Final store: done signal (carries txn_id for consumer matching)
-Store N+2: addr = GBP_BASE_ADDR + MBX_RESP_DONE, payload = {txn_id, node_id, consumer_node_id}
+Store N+2: addr = GBP_BASE_ADDR + MBX_RESP_DONE, payload fields `{txn_id, consumer_node_id, node_id}` with parameterized node-id widths
 ```
 
 The consumer PE uses repeated writes to `MBX_RESP_DATA` to stream data words. `MBX_RESP_META` carries `txn_id` so Response Collector can choose the STAGING base before data arrives. `MBX_RESP_DONE` carries the same `txn_id` for completion.

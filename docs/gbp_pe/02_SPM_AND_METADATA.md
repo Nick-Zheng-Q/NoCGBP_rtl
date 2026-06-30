@@ -1,5 +1,20 @@
 # SPM and Metadata Design
 
+## Current RTL node-id convention
+
+Current RTL uses an 11-bit PE-local `node_id` inside a loaded subgraph image:
+
+```text
+NUM_NODES_PER_PE = 2048
+NODE_ID_W        = 11
+VAR_NODE_BASE    = 128   -> variable local slots 128..511
+FAC_NODE_BASE    = 512   -> factor local slots   512..2047
+```
+
+The host / graph loader owns the mapping from global graph ids to these PE-local slots. SPM `S1NodeHeader.node_id`, FwdEdge `neighbor_id`, NoC fetch request `target_node_id`, and NoC response `consumer_node_id` use this PE-local slot id plus PE coordinates, not a standalone global id. When data is loaded from DRAM, the DMA/load descriptor must therefore load the mapped local ids that the destination PE will use.
+
+Older text below may say "global id" when describing the abstract graph. In the current RTL ABI, read that as "the node id in this PE's loaded subgraph image" unless the text explicitly refers to host-side preprocessing.
+
 ## 1. SPM Logical Layout
 
 SPM is physically banked memory (8 banks). Logically it has three regions:
@@ -95,7 +110,7 @@ typedef struct packed {
 
 | Field | Meaning |
 |-------|---------|
-| `node_id` | Global node ID (factor_id or variable_id) |
+| `node_id` | PE-local node slot id after host/loader mapping |
 | `dof` | Mathematical dimension |
 | `adj_count` | Number of adjacent nodes (degree) |
 | `adj_base` | Start word address of this node's edge list in FwdEdgeArray |
@@ -121,7 +136,7 @@ typedef struct packed {
 
 | Field | Meaning |
 |-------|---------|
-| `neighbor_id` | Global ID of adjacent node |
+| `neighbor_id` | Adjacent node slot id in the neighbor owner PE local id space |
 | `neighbor_x` | NoC x coordinate of the PE that owns this neighbor |
 | `neighbor_y` | NoC y coordinate of the PE that owns this neighbor |
 | `edge_slot` | Runtime edge index (used by scoreboard_prefetcher, message table) |

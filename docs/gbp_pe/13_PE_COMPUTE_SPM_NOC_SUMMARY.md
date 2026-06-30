@@ -9,6 +9,19 @@
 
 ---
 
+### 0.1 Current node-id capacity
+
+Current RTL uses 11-bit PE-local node slots:
+
+```text
+NUM_NODES_PER_PE = 2048
+NODE_ID_W        = 11
+VAR_NODE_BASE    = 128   -> variable slots 128..511  = 384 slots/PE
+FAC_NODE_BASE    = 512   -> factor slots   512..2047 = 1536 slots/PE
+```
+
+The host/loader maps dataset global variable/factor ids into these PE-local slots before writing SPM. RTL metadata and NoC packets carry PE-local node ids plus PE coordinates; they do not carry an unbounded software global id. This is why lattice1000 directed pairwise now fits: each PE gets fewer than 1536 directed factor-message slots.
+
 ## 1. PE 计算核心
 
 ### 1.1 计算核心的位置
@@ -230,10 +243,32 @@ edge(src,dst) -> factor message f->src, eliminating dst
 
 这个测试验证 pairwise Schur 公式和 remote fetch；它不是收敛测试。只有 pairwise relative displacement factors 而没有 absolute anchor 时，整体平移不可观，因此初始 displacement 为 +10 的 line1000 一轮后 MAE 仍约为 10。
 
+
+#### Current directed pairwise capacity validation after 11-bit node ids
+
+After increasing `NUM_NODES_PER_PE` to 2048 and fixing the NoC response-done payload width, these one-iteration directed pairwise dataset runs pass:
+
+```text
+line1000:    V=1000 F=999  directed factor nodes=1998  PASS
+lattice1000: V=992  F=1921 directed factor nodes=3842  PASS
+```
+
+Observed SPM written footprint for lattice1000 one iteration:
+
+```text
+PE0 total_words=86582
+PE1 total_words=86642
+PE2 total_words=86614
+PE3 total_words=81372
+total_written_words=341210
+```
+
+This is well below the 1 MiB/PE SPM capacity. The current limiting count is no longer 10-bit node id space; the next layout work is reducing holes and making DMA section loads fewer and more regular.
+
 #### Historical note: old one-neighbor synthetic convergence runs
 
 
-> 注意：下面 50/100 轮数据来自旧的 one-neighbor synthetic construction，不是 `vars:[src,dst]` pairwise graph。旧 construction 把每个 factor 当成只指向一个 target variable 的 anchor-like message，因此能看到 MAE 下降；它不能作为 pairwise line/lattice 正确性的证据。新的 pairwise-directed dataset path 需要 `NOCBP_SYNTHETIC_PAIRWISE_DIRECTED=1`，line1000 可以放进当前 4 PE node_id 容量，lattice1000 展开成双向 directed message 后超过当前 2048 个 factor-node 容量。
+> 注意：下面 50/100 轮数据来自旧的 one-neighbor synthetic construction，不是 `vars:[src,dst]` pairwise graph。旧 construction 把每个 factor 当成只指向一个 target variable 的 anchor-like message，因此能看到 MAE 下降；它不能作为 pairwise line/lattice 正确性的证据。新的 pairwise-directed dataset path 需要 `NOCBP_SYNTHETIC_PAIRWISE_DIRECTED=1`。在 `NUM_NODES_PER_PE=2048` / `NODE_ID_W=11` 后，line1000 和 lattice1000 的 directed factor-message nodes 都可以放进当前 4 PE local slot 容量。
 
 命令口径：
 
