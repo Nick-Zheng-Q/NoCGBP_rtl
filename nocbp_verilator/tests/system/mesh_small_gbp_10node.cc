@@ -2898,7 +2898,12 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   array<uint32_t, kNumPEs> fac_adj_cursor{};
 
   for (int pe = 0; pe < kNumPEs; ++pe) {
-    uint32_t cursor = 0x9000u;
+    // Keep headers at their fixed node_id-indexed addresses, then place all
+    // variable state, factor state, and adjacency sections immediately after
+    // the actually used factor headers.  This removes the old 0x9000 padding
+    // hole from DMA section loads while preserving header lookup by node_id.
+    const uint32_t factor_header_end = (kFacNodeBase << 1) + (uint32_t(factor_local_count[pe]) << 1);
+    uint32_t cursor = (factor_header_end + 1u) & ~1u;
     var_state_base[pe] = cursor;
     const uint32_t var_state_words = uint32_t(var_local_count[pe]) * kDatasetVarStateStrideWords;
     cursor += var_state_words;
@@ -2919,7 +2924,7 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
     fac_adj_cursor[pe] = fac_adj_base[pe];
 
     add_spm_load_section(pe, "var_headers", kVarNodeBase * 2u, uint32_t(var_local_count[pe]) * 2u);
-    add_spm_load_section(pe, "factor_headers", kFacNodeBase * 2u, uint32_t(factor_local_count[pe]) * 2u);
+    add_spm_load_section(pe, "factor_headers", kFacNodeBase * 2u, (uint32_t(factor_local_count[pe]) << 1));
     add_spm_load_section(pe, "var_state_d1", var_state_base[pe], var_state_words);
     add_spm_load_section(pe, "factor_state_d1", fac_state_base[pe], fac_state_words);
     add_spm_load_section(pe, "var_adjacency", var_adj_base[pe], var_adj_words);
