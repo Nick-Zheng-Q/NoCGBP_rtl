@@ -1063,6 +1063,27 @@ iter5 MAE   = 8.28152058
 cycles/iteration ≈ 46132
 ```
 
+同样配置下的 lattice1000 3 轮观察到：
+
+```text
+anchors=17
+initial MAE = 9.99999997
+iter1 MAE   = 9.54859522
+iter2 MAE   = 9.18252454
+iter3 MAE   = 8.82220116
+cycles/iteration ≈ 80653
+
+factor_total:
+  nodes=11526
+  cycles=191403
+  cycles/node=16.61
+
+variable_total:
+  nodes=2976
+  cycles=50435
+  cycles/node=16.95
+```
+
 这不是改变 RTL 计算语义，只是让 synthetic dataset 里有更多固定 prior，便于在较少迭代内观察大图收敛趋势。单 anchor 的 line1000 仍然可用，但需要更多轮才能把 anchor 信息传播到整条链。
 
    另外，small system regression 已经包含一个 scalar pairwise Gaussian 覆盖：
