@@ -141,6 +141,7 @@ module gbp_pe_control_subsystem
   logic                 phase_switch_pulse;
   logic [NUM_NODES-1:0] visited_mask;
   logic                 phase_no_schedulable;
+  logic                 phase_had_pending_r;
 
   phase_controller u_phase_controller (
     .clk_i(clk)
@@ -333,7 +334,17 @@ module gbp_pe_control_subsystem
       end
     end
   end
-  assign phase_no_schedulable = no_schedulable_nodes && !phase_active_context && scheduler_has_any_pending;
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      phase_had_pending_r <= 1'b0;
+    end else if (phase_switch_pulse) begin
+      phase_had_pending_r <= 1'b0;
+    end else if (scheduler_has_any_pending) begin
+      phase_had_pending_r <= 1'b1;
+    end
+  end
+
+  assign phase_no_schedulable = no_schedulable_nodes && !phase_active_context && phase_had_pending_r;
 
   metadata_scanner u_metadata_scanner (
     .clk_i(clk)
@@ -481,13 +492,11 @@ module gbp_pe_control_subsystem
   end
 
   // adjacency backpressure: scanner stalls when we are reading local state.
-  // For remote variable-update edges, also wait until the fetch subsystem
-  // accepts the edge so the scanner cannot advance past an unfetched remote
-  // dependency.  Factor-side remote edges are not sent to fetch in this path.
+  // For every remote edge, also wait until the fetch subsystem accepts the
+  // edge so the scanner cannot advance past an unfetched remote dependency.
   assign ms_adj_ready = (lr_state_r == S_PASS)
                      && (ms_adj_is_local
                          || !scan_ctx_valid_r
-                         || ctx_is_factor_r[scan_ctx_idx_r]
                          || adj_ready_i);
 
   function automatic logic [SPM_ADDR_W-1:0] compact_words_for_dof(input logic [DOF_W-1:0] dof);
@@ -498,11 +507,9 @@ module gbp_pe_control_subsystem
     endcase
   endfunction
 
-  // Adjacency output to fetch subsystem: remote variable-update operands pass
-  // through.  Factor-side remote variable belief fetch will be enabled with
-  // the later factor cavity change.
-  assign adj_valid_o       = ms_adj_valid && !ms_adj_is_local && scan_ctx_valid_r
-                           && !ctx_is_factor_r[scan_ctx_idx_r];
+  // Adjacency output to fetch subsystem: every remote adjacency must be
+  // registered so compute sees a staging address after the response arrives.
+  assign adj_valid_o       = ms_adj_valid && !ms_adj_is_local && scan_ctx_valid_r;
   assign adj_neighbor_id_o = ms_adj_neighbor_id;
   assign adj_neighbor_x_o  = ms_adj_neighbor_x;
   assign adj_neighbor_y_o  = ms_adj_neighbor_y;
@@ -535,8 +542,7 @@ module gbp_pe_control_subsystem
              && ctx_scan_done_r[i]
              && (ctx_local_base_count_r[i] == ctx_local_count_r[i])
              && !ctx_in_compute_r[i]
-             && (ctx_is_factor_r[i]
-                 || !ctx_has_remote_r[i]
+             && (!ctx_has_remote_r[i]
                  || ((ctx_remote_base_count_r[i] == ctx_remote_count_r[i])
                      && node_ready_i[ctx_node_id_r[i]]));
       if (!cmd_pick_found && ready_w) begin
@@ -596,7 +602,7 @@ module gbp_pe_control_subsystem
         ctx_neighbor_dofs_r[scan_ctx_idx_r][ms_adj_edge_idx] <= ms_adj_neighbor_dof;
         ctx_is_local_r[scan_ctx_idx_r][ms_adj_edge_idx] <= ms_adj_is_local;
         ctx_adj_seen_count_r[scan_ctx_idx_r] <= ADJ_COUNT_W'(ms_adj_edge_idx + 1);
-        if (!ms_adj_is_local && !ctx_is_factor_r[scan_ctx_idx_r]) begin
+        if (!ms_adj_is_local) begin
           ctx_has_remote_r[scan_ctx_idx_r] <= 1'b1;
           ctx_remote_count_r[scan_ctx_idx_r] <= ctx_remote_count_r[scan_ctx_idx_r] + 1'b1;
         end

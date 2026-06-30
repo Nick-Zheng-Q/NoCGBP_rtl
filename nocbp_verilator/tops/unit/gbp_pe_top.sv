@@ -11,19 +11,19 @@ module gbp_pe_top (
   // Whitebox command ports
   , input  logic sys_start_valid_i
   , output logic sys_start_ready_o
-  , input  logic [9:0] sys_start_node_id_i
+  , input  logic [gbp_pkg::NODE_ID_W-1:0] sys_start_node_id_i
   , input  logic sys_start_is_factor_i
   , output logic sys_done_valid_o
-  , output logic [9:0] sys_done_node_id_o
+  , output logic [gbp_pkg::NODE_ID_W-1:0] sys_done_node_id_o
   , output logic sys_done_is_factor_o
   , input  logic wb_cmd_valid_i
-  , input  logic [9:0] wb_cmd_node_id_i
+  , input  logic [gbp_pkg::NODE_ID_W-1:0] wb_cmd_node_id_i
   , input  logic wb_cmd_is_factor_i
   , input  logic [3:0] wb_cmd_dof_i
   , input  logic [3:0] wb_cmd_adj_count_i
   , input  logic [7:0][2:0] wb_cmd_neighbor_dofs_i
   , input  logic [7:0][17:0] wb_cmd_msg_bases_i
-  , input  logic [5:0] wb_cmd_state_words_i
+  , input  logic [gbp_pkg::STATE_WORDS_W-1:0] wb_cmd_state_words_i
   , input  logic [7:0] wb_cmd_adj_is_local_i
   , input  logic wb_force_done_valid_i
   , output logic wb_cmd_ready_o
@@ -31,7 +31,7 @@ module gbp_pe_top (
   , output logic tx_notif_valid_o
   , output logic reset_valid_o
   , output logic rx_notif_valid_o
-  , output logic [9:0] rx_notif_source_node_id_o
+  , output logic [gbp_pkg::NODE_ID_W-1:0] rx_notif_source_node_id_o
   , output logic rx_notif_is_factor_o
   , output logic rx_fetch_req_valid_o
   , output logic rx_fetch_resp_valid_o
@@ -45,14 +45,14 @@ module gbp_pe_top (
   , input logic wb_inject_fetch_resp_last_i
   , input logic wb_inject_fetch_resp_done_valid_i
   , input logic [5:0] wb_inject_fetch_resp_txn_id_i
-  , input logic [9:0] wb_inject_fetch_resp_node_id_i
-  , input logic [9:0] wb_inject_fetch_resp_consumer_node_id_i
+  , input logic [gbp_pkg::NODE_ID_W-1:0] wb_inject_fetch_resp_node_id_i
+  , input logic [gbp_pkg::NODE_ID_W-1:0] wb_inject_fetch_resp_consumer_node_id_i
 
   // Whitebox local reader override
   , input logic wb_lr_valid_i
   , input logic [17:0] wb_lr_state_base_i
   , input logic [8:0] wb_lr_state_words_i
-  , input logic [9:0] wb_lr_neighbor_id_i
+  , input logic [gbp_pkg::NODE_ID_W-1:0] wb_lr_neighbor_id_i
 );
 
   import bsg_manycore_pkg::*;

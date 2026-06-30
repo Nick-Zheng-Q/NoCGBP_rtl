@@ -18,8 +18,8 @@ package gbp_pkg;
   parameter int unsigned BANK_ID_W  = $clog2(NUM_BANKS); // 3
 
   // -- Graph / node parameters --
-  parameter int unsigned NUM_NODES_PER_PE = 1024;
-  parameter int unsigned NODE_ID_W        = $clog2(NUM_NODES_PER_PE); // 10
+  parameter int unsigned NUM_NODES_PER_PE = 2048;
+  parameter int unsigned NODE_ID_W        = $clog2(NUM_NODES_PER_PE); // 11
   parameter int unsigned VAR_NODE_BASE    = 128;
   parameter int unsigned FAC_NODE_BASE    = 512;
   parameter int unsigned LOCAL_VAR_CAP    = FAC_NODE_BASE - VAR_NODE_BASE;

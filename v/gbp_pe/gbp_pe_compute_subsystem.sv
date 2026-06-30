@@ -78,6 +78,7 @@ module gbp_pe_compute_subsystem
   logic [15:0] cu_cmd_static_words_i;
   logic [15:0] cu_cmd_nbeats_per_stream;
   logic [15:0] cu_cmd_static_nbeats;
+  logic [15:0] cu_cmd_prior_nbeats;
   logic [15:0] cu_cmd_stream_stride_i;
   logic [15:0] cu_cmd_static_stride_i;
 
@@ -145,24 +146,29 @@ module gbp_pe_compute_subsystem
     endcase
     cu_cmd_nbeats_per_stream = (cu_cmd_e_i + 16'd15) >> 4;
     cu_cmd_static_nbeats     = (cu_cmd_static_words_i + 16'd15) >> 4;
+    cu_cmd_prior_nbeats      = (cu_cmd_e_i + 16'(cu_cmd_d_i) + 16'd15) >> 4;
     cu_cmd_stream_stride_i   = cu_cmd_nbeats_per_stream << 4;
     cu_cmd_static_stride_i   = cu_cmd_static_nbeats << 4;
 
     if (cmd_is_factor_i) begin
       // Factor (OP_MSG_F2V): the static stream is
       //   eta_i/L_ii, L_io_dense, old_msg_to_i
-      // with length 2*E(d) + d*d.  The three cavity streams each have E(d)
-      // scalars and are stored immediately after the static stream.
+      // with length 2*E(d) + d*d.  Legacy one-neighbor tests keep this stream
+      // at state_base.  Directed pairwise nodes keep the output message at
+      // state_base and put immutable factor operands at state_base + 16 words.
       cu_cmd.operand_desc[0].valid = 1'b1;
       cu_cmd.operand_desc[0].kind = OST_MSG_STATIC;
-      cu_cmd.operand_desc[0].base_addr = {{32 - SPM_ADDR_W{1'b0}}, cmd_state_base_i};
+      cu_cmd.operand_desc[0].base_addr = (cmd_state_words_i <= STATE_WORDS_W'(2))
+        ? {{32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + SPM_ADDR_W'(16))}
+        : {{32 - SPM_ADDR_W{1'b0}}, cmd_state_base_i};
       cu_cmd.operand_desc[0].nbeats = cu_cmd_static_nbeats;
 
       cu_cmd.operand_desc[1].valid = 1'b1;
       cu_cmd.operand_desc[1].kind = OST_CAV_FACTOR_O;
-      cu_cmd.operand_desc[1].base_addr = {
-        {32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + cu_cmd_static_stride_i)
-      };
+      cu_cmd.operand_desc[1].base_addr = (cmd_state_words_i <= STATE_WORDS_W'(2))
+        ? {{32 - SPM_ADDR_W{1'b0}},
+           SPM_ADDR_W'(cmd_state_base_i + SPM_ADDR_W'(16) + cu_cmd_static_stride_i)}
+        : {{32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + cu_cmd_static_stride_i)};
       cu_cmd.operand_desc[1].nbeats = cu_cmd_nbeats_per_stream;
 
       cu_cmd.operand_desc[2].valid = 1'b1;
@@ -172,7 +178,7 @@ module gbp_pe_compute_subsystem
       // as the cavity belief stream when the node has the two-entry pairwise
       // adjacency shape.  Older one-neighbor smoke tests keep using the
       // hand-written cavity belief stream in the factor state region.
-      cu_cmd.operand_desc[2].base_addr = (cmd_adj_count_i >= ADJ_COUNT_W'(2))
+      cu_cmd.operand_desc[2].base_addr = (cmd_state_words_i <= STATE_WORDS_W'(2))
         ? {{32 - SPM_ADDR_W{1'b0}}, cmd_msg_bases_i[0]}
         : {{32 - SPM_ADDR_W{1'b0}},
            SPM_ADDR_W'(cmd_state_base_i + cu_cmd_static_stride_i + cu_cmd_stream_stride_i)};
@@ -180,9 +186,11 @@ module gbp_pe_compute_subsystem
 
       cu_cmd.operand_desc[3].valid = 1'b1;
       cu_cmd.operand_desc[3].kind = OST_CAV_OLD_TO_O;
-      cu_cmd.operand_desc[3].base_addr = {
-        {32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + cu_cmd_static_stride_i + (cu_cmd_stream_stride_i << 1))
-      };
+      cu_cmd.operand_desc[3].base_addr = (cmd_state_words_i <= STATE_WORDS_W'(2))
+        ? {{32 - SPM_ADDR_W{1'b0}},
+           SPM_ADDR_W'(cmd_state_base_i + SPM_ADDR_W'(16) + cu_cmd_static_stride_i + (cu_cmd_stream_stride_i << 1))}
+        : {{32 - SPM_ADDR_W{1'b0}},
+           SPM_ADDR_W'(cmd_state_base_i + cu_cmd_static_stride_i + (cu_cmd_stream_stride_i << 1))};
       cu_cmd.operand_desc[3].nbeats = cu_cmd_nbeats_per_stream;
 
       for (int i = 4; i < 9; i++) begin
@@ -195,8 +203,11 @@ module gbp_pe_compute_subsystem
       // Belief (OP_BELIEF): prior stream + message stream (if degree >= 1)
       cu_cmd.operand_desc[0].valid     = 1'b1;
       cu_cmd.operand_desc[0].kind      = OST_BELIEF_PRIOR;
-      cu_cmd.operand_desc[0].base_addr = {{32 - SPM_ADDR_W{1'b0}}, cmd_state_base_i};
-      cu_cmd.operand_desc[0].nbeats    = (16'(cmd_state_words_i) + 16'd15) / 16'd16;
+      cu_cmd.operand_desc[0].base_addr =
+        (cmd_state_words_i > STATE_WORDS_W'(cu_cmd_stream_stride_i + 16'd6))
+          ? {{32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + cu_cmd_stream_stride_i)}
+          : {{32 - SPM_ADDR_W{1'b0}}, cmd_state_base_i};
+      cu_cmd.operand_desc[0].nbeats    = cu_cmd_prior_nbeats;
 
       for (int i = 1; i < 9; i++) begin
         cu_cmd.operand_desc[i].valid     = (cmd_adj_count_i >= ADJ_COUNT_W'(i));

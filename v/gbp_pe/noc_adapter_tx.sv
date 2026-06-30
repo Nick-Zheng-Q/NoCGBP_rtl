@@ -85,6 +85,7 @@ module noc_adapter_tx
   localparam int unsigned MBX_RESP_DATA     = 'h14;
   localparam int unsigned MBX_RESP_DONE     = 'h18;
   localparam int unsigned FETCH_REQ_PAD_W = data_width_p - 1 - TXN_ID_W - 2*NODE_ID_W;
+  localparam int unsigned RESP_DONE_PAD_W = data_width_p - TXN_ID_W - 2*NODE_ID_W;
 
   // ── Response TX FSM ──
   typedef enum logic [1:0] {
@@ -197,12 +198,12 @@ module noc_adapter_tx
           packet_cast.y_cord = resp_target_y_r;
           packet_cast.addr = addr_width_p'(GBP_BASE_ADDR + MBX_RESP_DONE);
           packet_cast.op_v2 = e_remote_sw;
-          // Payload layout: {txn_id, unused[5:0], consumer_node_id, node_id}
-          // Matches noc_adapter_rx extraction:
-          //   txn_id    = data[31:26]
-          //   consumer  = data[19:10]
-          //   node_id   = data[9:0]
-          packet_cast.payload = {resp_txn_id_r, 6'b0, resp_consumer_id_r, resp_node_id_r};
+          // Payload layout:
+          //   [NODE_ID_W-1:0]                  node_id
+          //   [2*NODE_ID_W-1:NODE_ID_W]        consumer_node_id
+          //   [data_width_p-1 -: TXN_ID_W]     txn_id
+          packet_cast.payload = {{resp_txn_id_r}, {RESP_DONE_PAD_W{1'b0}},
+                                 resp_consumer_id_r, resp_node_id_r};
         end
         default: ;
       endcase

@@ -15,11 +15,11 @@ static void tick(Vgbp_pe_control_subsystem_top* dut) {
 }
 
 static void set_all_nodes_ready(Vgbp_pe_control_subsystem_top* dut) {
-  for (int i = 0; i < 32; ++i) dut->node_ready_i[i] = 0xFFFFFFFFu;
+  for (int i = 0; i < 64; ++i) dut->node_ready_i[i] = 0xFFFFFFFFu;
 }
 
 static void set_no_nodes_ready(Vgbp_pe_control_subsystem_top* dut) {
-  for (int i = 0; i < 32; ++i) dut->node_ready_i[i] = 0;
+  for (int i = 0; i < 64; ++i) dut->node_ready_i[i] = 0;
 }
 
 static void set_node_ready(Vgbp_pe_control_subsystem_top* dut, int node_id) {
@@ -64,7 +64,7 @@ static void reset_dut(Vgbp_pe_control_subsystem_top* dut) {
   dut->comp_cmd_ready_i = 1;
   dut->adj_ready_i = 1;
   dut->local_ready_i = 1;
-  set_all_nodes_ready(dut);
+  set_no_nodes_ready(dut);
   for (int i = 0; i < 5; ++i) tick(dut);
   dut->rst_n = 1;
   // Note: post-reset ticks kept at 0 to avoid spurious scheduler advances.
@@ -76,8 +76,13 @@ static int test_cmd_production(Vgbp_pe_control_subsystem_top* dut) {
   printf("  Test 1: Command Production...");
   reset_dut(dut);
   int pass = 1;
+  set_node_ready(dut, 0);
+  if (!issue_start(dut, 0, 1)) {
+    fprintf(stderr, "\n    FAIL: start was not accepted");
+    pass = 0;
+  }
 
-  // Wait for first command (node_scheduler auto-selects node 0)
+  // Wait for first command
   int cycles = 0;
   while (!dut->comp_cmd_valid_o && cycles < 500) {
     tick(dut);
@@ -112,15 +117,18 @@ static int test_backpressure(Vgbp_pe_control_subsystem_top* dut) {
   printf("  Test 2: Backpressure...");
   reset_dut(dut);
   int pass = 1;
-
+  set_node_ready(dut, 0);
   dut->comp_cmd_ready_i = 0; // stall compute
+  if (!issue_start(dut, 0, 1)) {
+    fprintf(stderr, "\n    FAIL: start was not accepted");
+    pass = 0;
+  }
 
   // Run a few cycles, pipeline should still advance to metadata scan
   for (int i = 0; i < 20; ++i) tick(dut);
 
-  // Release backpressure
+  // Release backpressure.  Check comp_cmd_valid before the first ready cycle can consume it.
   dut->comp_cmd_ready_i = 1;
-  tick(dut);
 
   // comp_cmd_valid should now be seen
   int cycles = 0;
@@ -143,11 +151,17 @@ static int test_phase_switch(Vgbp_pe_control_subsystem_top* dut) {
   reset_dut(dut);
   int pass = 1;
 
-  // Auto-send wb_done for each node until phase switch
+  // Schedule one explicit node, then wait until the current phase drains.
+  set_node_ready(dut, 0);
+  if (!issue_start(dut, 0, 1)) {
+    fprintf(stderr, "\n    FAIL: start was not accepted");
+    pass = 0;
+  }
   int cycles = 0;
   int wb_count = 0;
   while (!dut->phase_switch_pulse_o && cycles < 10000) {
     if (dut->comp_cmd_valid_o) {
+      set_no_nodes_ready(dut);
       tick(dut); // accept cmd
       dut->wb_done_i = 1;
       tick(dut);
@@ -258,9 +272,13 @@ static int test_local_state_reader(Vgbp_pe_control_subsystem_top* dut) {
   reset_dut(dut);
   int pass = 1;
 
-  // Make only node 0 ready so the scan is deterministic
+  // Use an explicit node 0 start so the scan is deterministic.
   set_no_nodes_ready(dut);
   set_node_ready(dut, 0);
+  if (!issue_start(dut, 0, 1)) {
+    fprintf(stderr, "\n    FAIL: start was not accepted");
+    pass = 0;
+  }
 
   int local_cycles = 0;
   int saw_data8 = 0;
@@ -318,30 +336,17 @@ static int test_empty_queue_idle(Vgbp_pe_control_subsystem_top* dut) {
   reset_dut(dut);
   int pass = 1;
 
-  // No nodes ready -> scheduler will visit all nodes in discovery mode
+  // No pending work: scheduler reports no schedulable node, but the phase
+  // controller should not toggle just because the PE is idle.
   set_no_nodes_ready(dut);
-
-  int cycles = 0;
-  while (!dut->phase_switch_pulse_o && cycles < 3000) {
-    tick(dut);
-    cycles++;
-  }
-  if (cycles >= 3000) {
-    fprintf(stderr, "\n    FAIL: phase_switch_pulse never asserted (cycles=%d)", cycles);
+  for (int cycles = 0; cycles < 50; ++cycles) tick(dut);
+  if (!dut->no_schedulable_nodes_o) {
+    fprintf(stderr, "\n    FAIL: no_schedulable_nodes=0 while idle");
     pass = 0;
   }
-
-  if (pass) {
-    if (!dut->no_schedulable_nodes_o) {
-      fprintf(stderr, "\n    FAIL: no_schedulable_nodes=0 when phase_switch_pulse fired");
-      pass = 0;
-    }
-    tick(dut);
-    // Phase should have toggled from 1 (factor) to 0 (variable)
-    if (dut->phase_factor_first_o != 0) {
-      fprintf(stderr, "\n    FAIL: phase_factor_first=%d, expected 0", dut->phase_factor_first_o);
-      pass = 0;
-    }
+  if (dut->phase_switch_pulse_o) {
+    fprintf(stderr, "\n    FAIL: phase_switch_pulse asserted with no pending work");
+    pass = 0;
   }
 
   printf("%s\n", pass ? "PASS" : "FAIL");
@@ -356,10 +361,13 @@ static int test_visited_mask_clear(Vgbp_pe_control_subsystem_top* dut) {
   reset_dut(dut);
   int pass = 1;
 
-  // Use one ready node.  Leaving the whole legacy node_ready bitmap high seeds
-  // many pending entries before the first command appears.
+  // Use one explicit node.
   set_no_nodes_ready(dut);
   set_node_ready(dut, 0);
+  if (!issue_start(dut, 0, 1)) {
+    fprintf(stderr, "\n    FAIL: start was not accepted");
+    pass = 0;
+  }
 
   // Wait for the first command and accept it.
   int cycles = 0;
@@ -373,6 +381,7 @@ static int test_visited_mask_clear(Vgbp_pe_control_subsystem_top* dut) {
   }
 
   // Accept command and pulse wb_done so the scheduler can advance.
+  set_no_nodes_ready(dut);
   tick(dut);
   dut->wb_done_i = 1;
   tick(dut);
@@ -426,9 +435,13 @@ static int test_factor_variable_priority(Vgbp_pe_control_subsystem_top* dut) {
   reset_dut(dut);
   int pass = 1;
 
-  // Start: factor phase (phase_factor_first=1)
+  // Start with an explicit factor command.
   set_no_nodes_ready(dut);
   set_node_ready(dut, 0);
+  if (!issue_start(dut, 0, 1)) {
+    fprintf(stderr, "\n    FAIL: factor start was not accepted");
+    pass = 0;
+  }
 
   // Wait for first command and verify it is factor
   int cycles = 0;
@@ -445,45 +458,20 @@ static int test_factor_variable_priority(Vgbp_pe_control_subsystem_top* dut) {
     pass = 0;
   }
 
-  // Accept command and pulse wb_done for a few nodes to trigger phase switch quickly
-  tick(dut);
+  // Accept command and pulse wb_done.
   set_no_nodes_ready(dut);
-  for (int i = 0; i < 5; ++i) {
-    dut->wb_done_i = 1;
-    tick(dut);
-    dut->wb_done_i = 0;
-    tick(dut);
-  }
-
-  // Wait for phase switch
-  cycles = 0;
-  while (!dut->phase_switch_pulse_o && cycles < 1500) {
-    if (dut->comp_cmd_valid_o) {
-      tick(dut);
-      dut->wb_done_i = 1;
-      tick(dut);
-      dut->wb_done_i = 0;
-    } else {
-      tick(dut);
-    }
-    cycles++;
-  }
-  if (cycles >= 1500) {
-    fprintf(stderr, "\n    FAIL: phase_switch_pulse never asserted");
-    pass = 0;
-  }
-
-  // After switch, phase_factor_first should be 0 (variable phase)
   tick(dut);
-  if (dut->phase_factor_first_o != 0) {
-    fprintf(stderr, "\n    FAIL: phase_factor_first=%d after switch, expected 0", dut->phase_factor_first_o);
-    pass = 0;
-  }
+  dut->wb_done_i = 1;
+  tick(dut);
+  dut->wb_done_i = 0;
 
-  // Make a node ready and wait for next command; it should be variable
+  // Issue an explicit variable command and wait for it.
   set_no_nodes_ready(dut);
-  for (int i = 0; i < 20 && dut->phase_factor_first_o; ++i) tick(dut);
   set_node_ready(dut, 1);
+  if (!issue_start(dut, 1, 0)) {
+    fprintf(stderr, "\n    FAIL: variable start was not accepted");
+    pass = 0;
+  }
   dut->comp_cmd_ready_i = 1;
   cycles = 0;
   while (!dut->comp_cmd_valid_o && cycles < 500) {
@@ -518,6 +506,7 @@ static int test_two_explicit_starts_same_pe(Vgbp_pe_control_subsystem_top* dut) 
   dut->adj_ready_i = 1;
   dut->local_ready_i = 1;
 
+  set_node_ready(dut, 64);
   if (!issue_start(dut, 64, 1)) {
     fprintf(stderr, "\n    FAIL: first start was not accepted");
     pass = 0;
@@ -541,6 +530,7 @@ static int test_two_explicit_starts_same_pe(Vgbp_pe_control_subsystem_top* dut) 
     dut->wb_done_i = 0;
   }
 
+  set_node_ready(dut, 80);
   if (pass && !issue_start(dut, 80, 1)) {
     fprintf(stderr, "\n    FAIL: second start was not accepted");
     pass = 0;

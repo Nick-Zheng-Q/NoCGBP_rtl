@@ -15,11 +15,11 @@ module reverse_index_lookup
     parameter int REV_MAX_PROBE   = gbp_pkg::REV_MAX_PROBE,
 
     // SPM base addresses for Reverse CSR regions (word addresses)
-    // NodeHeader occupies 0x0000~0x07FF (1024 nodes * 2 words)
-    // Reverse CSR placed after header region to avoid overlap.
-    parameter int REV_KEY_BASE    = 32'h0000_0800,  // 2K words
-    parameter int REV_HEADER_BASE = 32'h0000_1000,  // 3K words
-    parameter int REV_ENTRY_BASE  = 32'h0000_1800   // 4K words
+    // NodeHeader occupies 0x0000~0x0FFF (2048 nodes * 2 words)
+    // Reverse CSR placed after low-address smoke-test state/adjacency regions.
+    parameter int REV_KEY_BASE    = 32'h0000_7000,
+    parameter int REV_HEADER_BASE = 32'h0000_7800,
+    parameter int REV_ENTRY_BASE  = 32'h0000_8000
 ) (
     input  logic clk_i,
     input  logic rst_n_i,

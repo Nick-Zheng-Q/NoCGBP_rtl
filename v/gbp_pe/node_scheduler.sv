@@ -90,7 +90,13 @@ module node_scheduler #(
     rr_var_found = 1'b0;
     for (int i = 0; i < LOCAL_VAR_CAP; i++) begin
       logic [VAR_IDX_W-1:0] idx;
-      idx = var_rr_r + VAR_IDX_W'(i);
+      int unsigned sum;
+      sum = int'(var_rr_r) + i;
+      if (sum >= LOCAL_VAR_CAP) begin
+        idx = VAR_IDX_W'(sum - LOCAL_VAR_CAP);
+      end else begin
+        idx = VAR_IDX_W'(sum);
+      end
       if (!rr_var_found && var_valid_r[idx] && var_current_pending_r[idx]
           && !(accept_w && !sched_is_factor_o
                && (sched_node_id_o == (NODE_ID_W'(VAR_NODE_BASE) + NODE_ID_W'(idx))))) begin
@@ -105,7 +111,13 @@ module node_scheduler #(
     rr_fac_found = 1'b0;
     for (int i = 0; i < LOCAL_FAC_CAP; i++) begin
       logic [FAC_IDX_W-1:0] idx;
-      idx = fac_rr_r + FAC_IDX_W'(i);
+      int unsigned sum;
+      sum = int'(fac_rr_r) + i;
+      if (sum >= LOCAL_FAC_CAP) begin
+        idx = FAC_IDX_W'(sum - LOCAL_FAC_CAP);
+      end else begin
+        idx = FAC_IDX_W'(sum);
+      end
       if (!rr_fac_found && fac_valid_r[idx] && fac_current_pending_r[idx]
           && !(accept_w && sched_is_factor_o
                && (sched_node_id_o == (NODE_ID_W'(FAC_NODE_BASE) + NODE_ID_W'(idx))))) begin
@@ -177,6 +189,16 @@ module node_scheduler #(
         end
       end
 
+      if (accept_w) begin
+        if (legacy_pending_r[sched_node_id_o]) begin
+          legacy_pending_r[sched_node_id_o] <= 1'b0;
+        end else if (sched_node_id_o >= NODE_ID_W'(FAC_NODE_BASE)) begin
+          fac_current_pending_r[FAC_IDX_W'(sched_node_id_o - NODE_ID_W'(FAC_NODE_BASE))] <= 1'b0;
+        end else if (sched_node_id_o >= NODE_ID_W'(VAR_NODE_BASE)) begin
+          var_current_pending_r[VAR_IDX_W'(sched_node_id_o - NODE_ID_W'(VAR_NODE_BASE))] <= 1'b0;
+        end
+      end
+
       if (bitmap_wr_valid_i) begin
         for (int b = 0; b < 64; b++) begin
           int unsigned bit_idx;
@@ -237,25 +259,17 @@ module node_scheduler #(
         end
       end
 
-      if (accept_w) begin
-        if (legacy_pending_r[sched_node_id_o]) begin
-          legacy_pending_r[sched_node_id_o] <= 1'b0;
-        end else if (sched_node_id_o >= NODE_ID_W'(FAC_NODE_BASE)) begin
-          fac_current_pending_r[FAC_IDX_W'(sched_node_id_o - NODE_ID_W'(FAC_NODE_BASE))] <= 1'b0;
-        end else if (sched_node_id_o >= NODE_ID_W'(VAR_NODE_BASE)) begin
-          var_current_pending_r[VAR_IDX_W'(sched_node_id_o - NODE_ID_W'(VAR_NODE_BASE))] <= 1'b0;
-        end
-      end
-
       if (!sched_valid_o || sched_ready_i) begin
         sched_valid_o <= selected_found_w;
         sched_node_id_o <= selected_node_w;
         sched_is_factor_o <= selected_is_factor_w;
         if (selected_found_w) begin
           if (!rr_legacy_found && phase_factor_first_i) begin
-            fac_rr_r <= rr_fac_selected + 1'b1;
+            fac_rr_r <= (rr_fac_selected == FAC_IDX_W'(LOCAL_FAC_CAP - 1))
+              ? '0 : (rr_fac_selected + 1'b1);
           end else if (!rr_legacy_found) begin
-            var_rr_r <= rr_var_selected + 1'b1;
+            var_rr_r <= (rr_var_selected == VAR_IDX_W'(LOCAL_VAR_CAP - 1))
+              ? '0 : (rr_var_selected + 1'b1);
           end
         end
       end

@@ -105,7 +105,9 @@ module gbp_pe_control_subsystem_top (
     endcase
   end
 
-  gbp_pe_control_subsystem u_dut (
+  gbp_pe_control_subsystem #(
+    .EXPLICIT_START_ONLY(1'b1)
+  ) u_dut (
     .clk(clk)
     ,.rst_n(rst_n)
     ,.node_ready_i(node_ready_i)

@@ -27,6 +27,15 @@ static uint32_t f2u(float f) {
   c.f = f;
   return c.u;
 }
+
+static constexpr uint32_t kNumNodesPerPe = 2048;
+static constexpr uint32_t kNodeIdMask = kNumNodesPerPe - 1;
+static constexpr int kNodeIdW = 11;
+static constexpr int kDofW = 4;
+static constexpr int kAdjCountW = 4;
+static constexpr int kSpmAddrW = 18;
+static constexpr int kStateWordsW = 9;
+
 static float u2f(uint32_t u) {
   union {
     float f;
@@ -123,12 +132,12 @@ static void spm_write_node_header(Vgbp_pe_top *dut, uint32_t node_id, uint32_t d
                                   uint32_t adj_count, uint32_t adj_base,
                                   uint32_t state_base, uint32_t state_words) {
   uint64_t header = 0;
-  header |= uint64_t(node_id & 0x3FF);
-  header |= uint64_t(dof & 0xF) << 10;
-  header |= uint64_t(adj_count & 0xF) << 14;
-  header |= uint64_t(adj_base & 0x3FFFF) << 18;
-  header |= uint64_t(state_base & 0x3FFFF) << 36;
-  header |= uint64_t(state_words & 0x3F) << 54;
+  header |= uint64_t(node_id & kNodeIdMask);
+  header |= uint64_t(dof & 0xF) << kNodeIdW;
+  header |= uint64_t(adj_count & 0xF) << (kNodeIdW + kDofW);
+  header |= uint64_t(adj_base & 0x3FFFF) << (kNodeIdW + kDofW + kAdjCountW);
+  header |= uint64_t(state_base & 0x3FFFF) << (kNodeIdW + kDofW + kAdjCountW + kSpmAddrW);
+  header |= uint64_t(state_words & ((1u << kStateWordsW) - 1u)) << (kNodeIdW + kDofW + kAdjCountW + 2 * kSpmAddrW);
   spm_write_beat(dut, node_id * 2, header);
 }
 
@@ -136,11 +145,11 @@ static void spm_write_adj_entry(Vgbp_pe_top *dut, uint32_t adj_addr, uint32_t ne
                                 uint32_t neighbor_x, uint32_t neighbor_y,
                                 uint32_t neighbor_dof, uint32_t msg_slot = 0) {
   uint64_t entry = 0;
-  entry |= uint64_t(neighbor_id & 0x3FF);
-  entry |= uint64_t(neighbor_x & 0x3F) << 10;
-  entry |= uint64_t(neighbor_y & 0x1F) << 16;
-  entry |= uint64_t(neighbor_dof & 0xF) << 21;
-  entry |= uint64_t(msg_slot & 0xF) << 25;
+  entry |= uint64_t(neighbor_id & kNodeIdMask);
+  entry |= uint64_t(neighbor_x & 0x3F) << kNodeIdW;
+  entry |= uint64_t(neighbor_y & 0x1F) << (kNodeIdW + 6);
+  entry |= uint64_t(neighbor_dof & 0xF) << (kNodeIdW + 6 + 5);
+  entry |= uint64_t(msg_slot & 0xF) << (kNodeIdW + 6 + 5 + 4);
   spm_write_beat(dut, adj_addr, entry);
 }
 
@@ -425,7 +434,7 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
 
   dut->wb_cmd_adj_is_local_i = 0xFF; // all local -> no remote notifications
   dut->wb_cmd_valid_i = 1;
-  dut->wb_cmd_node_id_i = node_id & 0x3FF;
+  dut->wb_cmd_node_id_i = node_id & kNodeIdMask;
   dut->wb_cmd_is_factor_i = 0; // belief
   dut->wb_cmd_dof_i = dof & 0xF;
   dut->wb_cmd_adj_count_i = 1;
@@ -858,7 +867,7 @@ static int run_system_variable_command(Vgbp_pe_top *dut, uint32_t node_id,
     return fail(tc_name, "sys_start_ready_o not high before command");
   }
 
-  dut->sys_start_node_id_i = node_id & 0x3FF;
+  dut->sys_start_node_id_i = node_id & kNodeIdMask;
   dut->sys_start_is_factor_i = 0;
   dut->sys_start_valid_i = 1;
   tick(dut);
@@ -868,12 +877,12 @@ static int run_system_variable_command(Vgbp_pe_top *dut, uint32_t node_id,
   for (int cycle = 0; cycle < max_cycles; ++cycle) {
     tick(dut);
     if (dut->sys_done_valid_o) {
-      if (dut->sys_done_node_id_o != (node_id & 0x3FF) || dut->sys_done_is_factor_o) {
+      if (dut->sys_done_node_id_o != (node_id & kNodeIdMask) || dut->sys_done_is_factor_o) {
         char msg[160];
         snprintf(msg, sizeof(msg),
                  "unexpected sys_done node=%u is_factor=%u expected node=%u is_factor=0",
                  unsigned(dut->sys_done_node_id_o), unsigned(dut->sys_done_is_factor_o),
-                 unsigned(node_id & 0x3FF));
+                 unsigned(node_id & kNodeIdMask));
         return fail(tc_name, msg);
       }
       for (int i = 0; i < 50; ++i) tick(dut);

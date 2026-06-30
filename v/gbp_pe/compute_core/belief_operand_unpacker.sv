@@ -55,9 +55,9 @@ module belief_operand_unpacker
   assign d_i = dim_to_val(dim_i);
   assign e_i = 5'(E(d_i));
 
-  logic [ 5:0] prior_total;  // eta(d) + L_packed(e_i) + mu_old(d) (max 33)
+  logic [ 5:0] prior_total;  // eta/L packed plus mu_old (max 33)
   logic [15:0] msg_total;  // degree_i * e_i
-  assign prior_total = 6'(e_i + d_i + d_i);
+  assign prior_total = 6'(e_i + d_i);
   assign msg_total   = degree_i * 16'(e_i);
 
   // ----------------------------------------------------------
