@@ -157,7 +157,6 @@ module compute_unit
 
   always_ff @(posedge clk_i) begin
     if (cmd_valid_i && cmd_ready_o) begin
-      $display("COMPUTE_UNIT_DBG: cmd_adj_count_i=%d gbp_cmd_msg_count=%d", cmd_adj_count_i, gbp_cmd_msg_count);
     end
   end
 
@@ -290,13 +289,8 @@ module compute_unit
 
   always_ff @(posedge clk_i) begin
     if (stream_out_valid && stream_out_ready) begin
-      $display("COMPUTE_OUT_DBG: stream_out_data=%h %h %h %h %h %h %h %h",
-               stream_out_data[255:224], stream_out_data[223:192], stream_out_data[191:160],
-               stream_out_data[159:128], stream_out_data[127:96],  stream_out_data[95:64],
-               stream_out_data[63:32],   stream_out_data[31:0]);
     end
     if (wr_word_valid_o && wr_word_ready_i) begin
-      $display("COMPUTE_OUT_DBG: wr_word[%d]=%h (%f)", out_word_idx_r, wr_word_data_o, $bitstoreal(wr_word_data_o));
     end
   end
 

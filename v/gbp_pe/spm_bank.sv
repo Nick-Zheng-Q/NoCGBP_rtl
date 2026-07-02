@@ -28,19 +28,6 @@ module spm_bank #(
   // Memory array
   logic [BEAT_BITS-1:0] mem_r [(1<<ROW_ADDR_W)-1:0];
 
-  // synthesis translate_off
-  initial begin
-    string file_to_load;
-    if (INIT_FILE != "") begin
-      file_to_load = INIT_FILE;
-    end else begin
-      // Default naming convention: spm_init_bank<N>.hex in working directory
-      file_to_load = $sformatf("spm_init_bank%0d.hex", BANK_ID);
-    end
-    $readmemh(file_to_load, mem_r);
-  end
-  // synthesis translate_on
-
   // Read logic
   always_ff @(posedge clk_i) begin
     if (reset_i) begin

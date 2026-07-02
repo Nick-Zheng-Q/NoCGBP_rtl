@@ -267,10 +267,6 @@ module simd_array #(
   // Debug
   always_ff @(posedge clk_i) begin
     if (|op_add_en)
-      $display("SIMD_DBG: op_add=%b data_a[0]=%h (%f) data_b[0]=%h (%f) result[0]=%h (%f)",
-               op_add_en, data_a_i[0], $bitstoreal(data_a_i[0]),
-               data_b_i[0], $bitstoreal(data_b_i[0]),
-               result_o[0], $bitstoreal(result_o[0]));
   end
 
 endmodule

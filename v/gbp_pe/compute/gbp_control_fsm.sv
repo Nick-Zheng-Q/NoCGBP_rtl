@@ -285,12 +285,10 @@ module gbp_control_fsm #(
   // Debug
   always_ff @(posedge clk_i) begin
     if (state_r == GFSM_VAR_DONE || state_r == GFSM_FAC_DONE)
-      $display("GBP_FSM_DBG: DONE state=%b done_o=%b reset_i=%b", state_r, done_o, reset_i);
   end
 
   always_ff @(posedge clk_i) begin
     if (!reset_i && state_r != state_n) begin
-      $display("GBP_FSM_DBG: state %s -> %s @ time=%0t", state_r.name(), state_n.name(), $time);
     end
   end
 

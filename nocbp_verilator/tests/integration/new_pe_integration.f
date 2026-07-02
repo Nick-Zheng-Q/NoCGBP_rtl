@@ -19,7 +19,7 @@
 ../v/gbp_pe/write_stream_engine.sv
 ../v/gbp_pe/compute_unit.sv
 ../v/gbp_pe/spm_arbiter.sv
-../v/gbp_pe/spm_bank_dpi.sv
+sim/spm_bank_dpi.sv
 
 ../v/gbp_pe/compute/gbp_compute_engine.sv
 ../v/gbp_pe/compute/gbp_control_fsm.sv

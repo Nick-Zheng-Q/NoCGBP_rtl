@@ -108,7 +108,6 @@ module matrix_fsm #(
   // Debug (disabled)
   // always_ff @(posedge clk_i) begin
   //   if (state_r == S_DONE || state_n == S_DONE)
-  //     $display("MATRIX_DBG: state=%s done_o=%b", state_r.name(), done_o);
   // end
 
   // ============================================================
@@ -298,8 +297,6 @@ module matrix_fsm #(
             buf_rd_addr_b[i] = '0;
           end
         end
-        $display("MAT_DBG: ADD_EXEC iter=%d total=%d base_a=%d base_b=%d addr_a[0]=%d addr_b[0]=%d",
-                 iter_r, total_elements, base_a_r, base_b_r, buf_rd_addr_a[0], buf_rd_addr_b[0]);
       end
       
       S_MATADD_WAIT, S_MATADD_WRITE: begin
@@ -321,8 +318,6 @@ module matrix_fsm #(
           buf_wr_addr[i] = base_dest_r + iter_r - LANES + i;
           buf_wr_data[i] = simd_result[i];
         end
-        $display("MAT_DBG: ADD_WRITE iter=%d base_dest=%d wr_addr[0]=%d wr_data[0]=%h (%f)",
-                 iter_r, base_dest_r, buf_wr_addr[0], buf_wr_data[0], $bitstoreal(buf_wr_data[0]));
       end
       
       S_MATSUB_EXEC: begin

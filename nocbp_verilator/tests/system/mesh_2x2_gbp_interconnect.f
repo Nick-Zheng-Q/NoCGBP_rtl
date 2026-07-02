@@ -71,7 +71,7 @@
 ../v/gbp_pe/compute_core/compute_unit_wrapper.sv
 
 ../v/gbp_pe/spm_arbiter.sv
-../v/gbp_pe/spm_bank_dpi.sv
+sim/spm_bank_dpi.sv
 ../v/gbp_pe/dma_engine.sv
 ../v/gbp_pe/global_scheduler_dma_v0.sv
 

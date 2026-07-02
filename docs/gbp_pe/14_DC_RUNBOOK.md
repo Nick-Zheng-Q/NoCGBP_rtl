@@ -53,8 +53,8 @@ syn/dc/reports/gbp_pe.area.rpt
 
 ## Current synthesis notes
 
-- `v/gbp_pe/spm_bank.sv` keeps simulation preload under `synthesis translate_off`, so DC should not process `$readmemh` or `$sformatf`.
+- `v/gbp_pe/spm_bank.sv` has no simulation preload; testbenches initialize SPM through C++/DPI or explicit writes.
 - The current SPM banks infer large register/memory arrays unless the flow binds SRAM macros.
 - For real area and timing, replace or bind `spm_bank` memories to SRAM macros.
-- The script does not include Verilator/C++ testbench files.
+- The script does not include Verilator/C++ testbench files or `nocbp_verilator/sim/spm_bank_dpi.sv`.
 - `basejump_stl` is used as an RTL dependency, but the current local dirty submodule pointer is not part of the GBP PE changes.

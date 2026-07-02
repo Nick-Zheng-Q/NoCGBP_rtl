@@ -63,14 +63,12 @@ module staging_buffer #(
       for (int w = 0; w < 8; w++) begin
         mem[stream_wr_addr + ADDR_W'(w)] <= stream_wr_data[w*32 +: 32];
       end
-      $display("STG_WR: addr=%0d data=%h", stream_wr_addr, stream_wr_data[63:0]);
     end
     // SIMD writes: per-lane (last assignment wins on conflict)
     for (int i = 0; i < LANES; i++) begin
       if (simd_wr_valid[i]) begin
         mem[simd_wr_addr[i]] <= simd_wr_data[i];
         if (simd_wr_addr[i] < 10)
-          $display("STG_SIMD: lane=%0d addr=%0d data=%h", i, simd_wr_addr[i], simd_wr_data[i]);
       end
     end
   end

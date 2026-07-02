@@ -127,7 +127,6 @@ module gbp_compute_engine
 
   // Debug (disabled for cleaner output)
   // always_ff @(posedge clk_i) begin
-  //   $display("ENG_DBG: mat_cmd_valid=%b mat_cmd_valid_sampled=%b mat_cmd_ready=%b mat_done=%b", 
   //            mat_cmd_valid, mat_cmd_valid_sampled, mat_cmd_ready, mat_done);
   // end
   logic [2:0] mat_cmd_op;
@@ -427,21 +426,7 @@ module gbp_compute_engine
 
   always_ff @(posedge clk_i) begin
     if (stream_in_hs)
-      $display(
-          "ENG_HS: beats=%0d target=%0d fsm=%0d xfer_bytes=%0d",
-          stream_in_beats_r,
-          stream_target_beats,
-          u_gbp_control_fsm.state_r,
-          gbp_stream_xfer_bytes
-      );
     if (gbp_stream_done)
-      $display(
-          "ENG_DONE: dir_out=%0d in_hs=%0d beats=%0d target=%0d",
-          is_output_dir,
-          stream_in_hs,
-          stream_in_beats_r,
-          stream_target_beats
-      );
   end
   // Factor path: state already includes old messages; do NOT add message beats.
   // Variable path: state (prior) + messages are separate streams.
