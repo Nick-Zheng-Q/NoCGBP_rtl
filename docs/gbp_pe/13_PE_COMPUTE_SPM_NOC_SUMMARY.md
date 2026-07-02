@@ -1197,3 +1197,132 @@ variable_total:
 
 6. **dim=6 的最终数字还需要单独 system-level benchmark。**
    当前文档给出的是结构和已验证 dim=1 数字；dim=3/6 需要后续用对应 dataset 或专门 test 测量。
+
+---
+
+## 8. Current compute breakdown baseline
+
+This section records the current measured compute breakdown for the real directed-pairwise path.  The numbers are from the C++ system test counters; no RTL display statements are used.
+
+### 8.1 line1000 stride64, dim=1, 1 iteration
+
+Command shape:
+
+```sh
+NOCBP_SYNTHETIC_DATASET=/tmp/nocgbp_line1000_stride64.json \
+NOCBP_SYNTHETIC_PAIRWISE_DIRECTED=1 \
+NOCBP_DATASET_ITERS=1 \
+make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
+```
+
+Top-level result:
+
+```text
+compute cycles = 45958
+factor_cycles  = 33108
+variable_cycles= 12810
+MAE: 9.99999998 -> 9.59344753
+compute_pipeline_busy_util avg = 99.10%
+SPM read valid/fire/stall = 96914 / 76930 / 19984
+remote_fetch tx_req/rx_req = 1998 / 1998
+```
+
+Factor core state breakdown:
+
+| state | cycles | pct |
+|---|---:|---:|
+| MSG_STATIC | 5994 | 4.56% |
+| MSG_CAVITY | 25974 | 19.78% |
+| MSG_RHS | 1998 | 1.52% |
+| MSG_SOLVE | 55944 | 42.61% |
+| MSG_SCHUR | 13986 | 10.65% |
+| MSG_DAMP | 17982 | 13.69% |
+
+Factor path conclusion:
+
+```text
+MSG_SOLVE is the largest single part.
+CAVITY + SCHUR + DAMP together are also significant.
+SPM read stalls are visible in CAVITY/SOLVE/SCHUR, but the main first-order target remains factor solve and factor stream work.
+```
+
+Variable core state breakdown:
+
+| state | cycles | pct |
+|---|---:|---:|
+| BEL_PRIOR | 2000 | 3.93% |
+| BEL_MSG | 11990 | 23.57% |
+| BEL_ADAPT | 2000 | 3.93% |
+| BEL_SOLVE | 15637 | 30.74% |
+| BEL_RESULT | 15000 | 29.49% |
+
+Variable path conclusion:
+
+```text
+BEL_SOLVE and BEL_RESULT are similar size.
+BEL_MSG is the next largest part and scales with degree/message count.
+```
+
+### 8.2 lattice1000 stride64, dim=1, 3 iterations
+
+Top-level result:
+
+```text
+compute cycles/iteration = 80652.67
+factor cycles/iteration  ≈ 63801
+variable cycles/iteration≈ 16812
+MAE: 9.99999997 -> 8.82220116 after 3 iterations
+compute_pipeline_busy_util avg = 98.14%
+SPM read valid/fire/stall = 526965 / 424242 / 102723
+remote_fetch tx_req/rx_req = 5722 / 5722
+```
+
+Factor core state breakdown over 3 iterations:
+
+| state | cycles | pct |
+|---|---:|---:|
+| MSG_STATIC | 34578 | 4.60% |
+| MSG_CAVITY | 149838 | 19.95% |
+| MSG_RHS | 11526 | 1.53% |
+| MSG_SOLVE | 322728 | 42.96% |
+| MSG_SCHUR | 80682 | 10.74% |
+| MSG_DAMP | 103734 | 13.81% |
+
+Variable core state breakdown over 3 iterations:
+
+| state | cycles | pct |
+|---|---:|---:|
+| BEL_PRIOR | 5952 | 3.00% |
+| BEL_MSG | 63582 | 32.00% |
+| BEL_ADAPT | 5952 | 3.00% |
+| BEL_SOLVE | 47929 | 24.12% |
+| BEL_RESULT | 44640 | 22.47% |
+
+Lattice has higher variable BEL_MSG share than line because average degree is higher.
+
+### 8.3 dim=3/dim=6 directed-pairwise remote smoke/perf
+
+The default system regression now prints small dim=3/dim=6 directed-pairwise remote timings:
+
+```text
+dim=3, L_io=0:
+  factor_cycles=359 variable_cycles=289 total=648
+
+dim=3, nonzero L_io:
+  factor_cycles=359 variable_cycles=292 total=651
+
+dim=6, L_io=0:
+  factor_cycles=946 variable_cycles=638 total=1584
+
+dim=6, nonzero L_io:
+  factor_cycles=946 variable_cycles=638 total=1584
+```
+
+These are one factor node plus one variable node remote smoke tests, not full 1000-node datasets.  They prove the full message payload widths are exercised:
+
+```text
+dim=3 message payload = 9 FP32 words
+dim=6 message payload = 27 FP32 words
+```
+
+The dim=6 smoke latency is much larger than dim=1, as expected.  Before running dim=6 large datasets, the next useful step is to decide whether to optimize LDLT/factor solve or accept this cost for small subgraphs.

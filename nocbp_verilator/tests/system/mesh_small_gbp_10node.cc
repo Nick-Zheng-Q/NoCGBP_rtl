@@ -3493,8 +3493,10 @@ static int tc_dim_remote_factor_system(Vmesh_2x2_gbp_system_top* dut, int dim,
   for (int pe = 0; pe < kNumPEs; ++pe) start_by_pe[pe] = {0, 0};
   start_by_pe[c.factor_pe] = {1, c.factor_id};
 
+  const uint64_t factor_start_cycle = g_cycle;
   if (issue_start_wave(dut, start_by_pe, "dim factor", true, expected_done_by_pe) != 0) return 1;
   if (wait_expected_done(dut, expected_done_by_pe, start_by_pe, true, "dim factor") != 0) return 1;
+  const uint64_t factor_cycles = g_cycle - factor_start_cycle;
 
   const uint32_t msg_words = words_for_dof(dim);
   bool factor_ok = true;
@@ -3532,8 +3534,10 @@ static int tc_dim_remote_factor_system(Vmesh_2x2_gbp_system_top* dut, int dim,
   expected_done_by_pe.fill(0);
   for (int pe = 0; pe < kNumPEs; ++pe) start_by_pe[pe] = {0, 0};
   start_by_pe[c.variable_pe] = {1, c.variable_id};
+  const uint64_t variable_start_cycle = g_cycle;
   if (issue_start_wave(dut, start_by_pe, "dim variable", false, expected_done_by_pe) != 0) return 1;
   if (wait_expected_done(dut, expected_done_by_pe, start_by_pe, false, "dim variable") != 0) return 1;
+  const uint64_t variable_cycles = g_cycle - variable_start_cycle;
 
   // Expected belief after accumulation: eta=[1..dim],
   // Lambda=(1+expected_msg_diag_lam)*I.
@@ -3568,6 +3572,11 @@ static int tc_dim_remote_factor_system(Vmesh_2x2_gbp_system_top* dut, int dim,
 
   printf("PASS: dim=%d remote factor message payload of %u words was fetched and accumulated%s\n",
          dim, msg_words, nonzero_lio ? " with nonzero L_io" : "");
+  printf("  dim%d_remote_perf%s factor_cycles=%llu variable_cycles=%llu total_compute_cycles=%llu\n",
+         dim, nonzero_lio ? "_lio" : "",
+         static_cast<unsigned long long>(factor_cycles),
+         static_cast<unsigned long long>(variable_cycles),
+         static_cast<unsigned long long>(factor_cycles + variable_cycles));
   if (dma_dump_to_dram_and_verify(dut, dump_name) != 0) return 1;
   return 0;
 }
