@@ -181,3 +181,55 @@ A_STAGE_SUMMARY dataset=... iterations=... initial_mae=... best_mae=... compute_
 ```
 
 This is intended for scripts that compare compute-only and DMA-load runs without parsing the full human-readable breakdown.
+
+## 9. Large A-stage one-iteration results
+
+Large pre-DC checks were run with directed pairwise factors, DMA load, GS DMA, remote factors, and stride anchors.
+
+### line1000
+
+Command:
+
+```bash
+NOCBP_LINE_ITERS=1 nocbp_verilator/tests/system/run_a_stage_large.sh
+```
+
+Observed summary:
+
+```text
+DMA load total_cycles=314761 descriptors=12 words=209824 via_gs
+Iteration 1 MAE = 9.59344753 improvement = 0.40655246 cycles=45958 factor_cycles=33108 variable_cycles=12810 gap_cycles=40
+A_STAGE_SUMMARY dataset=.../nocgbp_line1000_a.json iterations=1 initial_mae=9.99999998 best_mae=9.59344753 compute_cycles=45958 cycles_per_iter=45958.00 factor_nodes=1998 variable_nodes=1000 dma_load_cycles=314761 dma_load_desc=12 dma_load_words=209824 throughput_cmd_per_cycle=0.065233 busy_avg_pct=99.10
+```
+
+### lattice1000
+
+Command:
+
+```bash
+NOCBP_RUN_LINE1000=0 NOCBP_RUN_LATTICE1000=1 NOCBP_LATTICE_ITERS=1 \
+  nocbp_verilator/tests/system/run_a_stage_large.sh
+```
+
+Observed summary from the same configuration, with `lattice1000` enabled:
+
+```text
+DMA load total_cycles=557769 descriptors=16 words=371824 via_gs
+Iteration 1 MAE = 9.54859522 improvement = 0.45140475 cycles=80580 factor_cycles=63822 variable_cycles=16718 gap_cycles=40
+A_STAGE_SUMMARY dataset=.../nocgbp_lattice1000_a.json iterations=1 initial_mae=9.99999997 best_mae=9.54859522 compute_cycles=80580 cycles_per_iter=80580.00 factor_nodes=3842 variable_nodes=992 dma_load_cycles=557769 dma_load_desc=16 dma_load_words=371824 throughput_cmd_per_cycle=0.059990 busy_avg_pct=98.13
+```
+
+The large script now supports independent selection:
+
+```bash
+NOCBP_RUN_LINE1000=1 NOCBP_RUN_LATTICE1000=0 nocbp_verilator/tests/system/run_a_stage_large.sh
+NOCBP_RUN_LINE1000=0 NOCBP_RUN_LATTICE1000=1 nocbp_verilator/tests/system/run_a_stage_large.sh
+```
+
+Main observation:
+
+```text
+1. Both line1000 and lattice1000 show MAE decrease in the first directed-pairwise iteration.
+2. Compute busy is already high, about 98-99%.
+3. DMA load is much larger than one compute iteration, so multi-iteration runs should amortize load cost or move toward subgraph-aware result store/load.
+```
