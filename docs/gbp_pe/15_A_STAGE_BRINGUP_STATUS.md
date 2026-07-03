@@ -233,3 +233,53 @@ Main observation:
 2. Compute busy is already high, about 98-99%.
 3. DMA load is much larger than one compute iteration, so multi-iteration runs should amortize load cost or move toward subgraph-aware result store/load.
 ```
+
+## 10. dim=3 / dim=6 system smoke
+
+A dedicated script runs the existing higher-dimensional remote factor-to-variable smoke tests:
+
+```bash
+nocbp_verilator/tests/system/run_dim_smoke.sh
+```
+
+Options:
+
+```bash
+NOCBP_DIM_SMOKE=all nocbp_verilator/tests/system/run_dim_smoke.sh
+NOCBP_DIM_SMOKE=3   nocbp_verilator/tests/system/run_dim_smoke.sh
+NOCBP_DIM_SMOKE=6   nocbp_verilator/tests/system/run_dim_smoke.sh
+```
+
+The smoke test covers:
+
+```text
+dim=3 remote factor -> variable
+dim=3 remote factor -> variable with nonzero L_io
+dim=6 remote factor -> variable
+dim=6 remote factor -> variable with nonzero L_io
+```
+
+Observed result:
+
+```text
+PASS: dim=3 remote factor message payload of 9 words was fetched and accumulated
+  dim3_remote_perf factor_cycles=359 variable_cycles=289 total_compute_cycles=648
+
+PASS: dim=3 remote factor message payload of 9 words was fetched and accumulated with nonzero L_io
+  dim3_remote_perf_lio factor_cycles=359 variable_cycles=292 total_compute_cycles=651
+
+PASS: dim=6 remote factor message payload of 27 words was fetched and accumulated
+  dim6_remote_perf factor_cycles=946 variable_cycles=638 total_compute_cycles=1584
+
+PASS: dim=6 remote factor message payload of 27 words was fetched and accumulated with nonzero L_io
+  dim6_remote_perf_lio factor_cycles=946 variable_cycles=638 total_compute_cycles=1584
+```
+
+Main observation:
+
+```text
+1. The dim=3 and dim=6 system paths both work through remote fetch and variable accumulation.
+2. Nonzero L_io is covered, so the Schur path is not just the trivial zero-cross-block case.
+3. dim=6 latency is much larger than dim=3.  This is expected from the larger packed payload and LDLT solve cost.
+4. Before large dim=6 datasets, decide whether the current latency is acceptable for small subgraphs or whether LDLT/factor solve should be optimized first.
+```
