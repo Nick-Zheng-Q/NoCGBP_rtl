@@ -57,6 +57,13 @@ VFLAGS += $(addprefix -I, $(call abs_list,$(INCDIRS)))
 VFLAGS += $(foreach d,$(call abs_list,$(INCDIRS)),-CFLAGS -I$(d))
 VFLAGS += $(addprefix +define+, $(DEFINES))
 
+# Tests that use the DPI SPM file also need the C++ DPI helper functions.
+ifneq ($(RTL_F),)
+ifneq ($(shell grep -q "spm_bank_dpi.sv" $(call abs_path,$(RTL_F)) 2>/dev/null && echo yes),)
+VFLAGS += -CFLAGS -DNOCBP_USE_DPI_SPM=1
+endif
+endif
+
 # C++ debug macro control. Set NOCBP_DEBUG=1 to enable testbench debug prints.
 ifdef NOCBP_DEBUG
 VFLAGS += -CFLAGS -DNOCBP_DEBUG=$(NOCBP_DEBUG)

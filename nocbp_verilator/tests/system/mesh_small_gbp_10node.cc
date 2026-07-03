@@ -17,12 +17,10 @@
 #include <deque>
 #include <algorithm>
 
-#include <svdpi.h>
 #include "../common/gbp_system_debug.hpp"
 #include "verilated.h"
 #include "Vmesh_2x2_gbp_system_top.h"
 #include "Vmesh_2x2_gbp_system_top_gbp_pe__pi1.h"
-#include "Vmesh_2x2_gbp_system_top_gbp_compute_core.h"
 #include "Vmesh_2x2_gbp_system_top___024root.h"
 
 using namespace std;
@@ -54,6 +52,8 @@ static uint64_t g_dma_read_data = 0;
 static uint32_t g_dma_write_addr = 0;
 static uint64_t g_dma_load_cycles = 0;
 static uint64_t g_dma_dump_cycles = 0;
+static uint32_t g_last_dma_load_desc = 0;
+static uint32_t g_last_dma_load_words = 0;
 static gbp_system_debug::EventTrace g_event_trace;
 static uint64_t g_cycle = 0;
 
@@ -168,6 +168,9 @@ static bool use_gs_dma_path() { return std::getenv("NOCBP_USE_GS_DMA") != nullpt
 static bool use_pe_range_path() { return std::getenv("NOCBP_USE_PE_RANGE") != nullptr; }
 static bool use_pe_bitmap_path() { return std::getenv("NOCBP_DISABLE_PE_BITMAP") == nullptr; }
 
+#ifdef NOCBP_USE_DPI_SPM
+#include <svdpi.h>
+
 static bool resolve_pe_and_bank_from_scope(int& pe, int& bank) {
   svScope scope = svGetScope();
   if (scope == nullptr) return false;
@@ -223,6 +226,8 @@ extern "C" void pmem_write(int waddr, int wdata, char byte_num) {
     g_spm_written[pe][bank][waddr] = 1;
   }
 }
+#endif
+
 
 
 static uint32_t get_packed18(const VlWide<3>& w, int idx) {
@@ -2748,6 +2753,8 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
   g_dma_read_pending = false;
   g_dma_read_data = 0;
   g_dma_load_cycles = 0;
+  g_last_dma_load_desc = 0;
+  g_last_dma_load_words = 0;
   uint32_t total_desc = 0;
   uint32_t total_words = 0;
   const bool gs_dma = use_gs_dma_path();
@@ -2823,6 +2830,8 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
     if (start_gs_dma(dut, false) != 0) return 1;
     if (wait_gs_dma_done(dut, &g_dma_load_cycles) != 0) return 1;
   }
+  g_last_dma_load_desc = total_desc;
+  g_last_dma_load_words = total_words;
   printf("  DMA load total_cycles=%llu descriptors=%u words=%u%s\n",
          static_cast<unsigned long long>(g_dma_load_cycles), total_desc, total_words,
          gs_dma ? " via_gs" : "");
@@ -3162,6 +3171,7 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   }
 
   double prev_mae = dataset_mae_from_mu(vars);
+  const double initial_mae = prev_mae;
   double best_mae = prev_mae;
   int decreases = 0;
   int completed_iters = 0;
@@ -3308,6 +3318,21 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
            static_cast<unsigned long long>(total_cycles), completed_iters,
            double(total_cycles) / double(completed_iters),
            static_cast<unsigned long long>(total_gap_cycles));
+    double busy_avg_pct = 0.0;
+    for (int pe_idx = 0; pe_idx < kNumPEs; ++pe_idx) {
+      busy_avg_pct += g_perf.cycles ? 100.0 * double(g_perf.comp_busy_cycles[pe_idx]) / double(g_perf.cycles) : 0.0;
+    }
+    busy_avg_pct /= double(kNumPEs);
+    printf("A_STAGE_SUMMARY dataset=%s iterations=%d initial_mae=%.8f best_mae=%.8f compute_cycles=%llu cycles_per_iter=%.2f factor_nodes=%zu variable_nodes=%zu dma_load_cycles=%llu dma_load_desc=%u dma_load_words=%u throughput_cmd_per_cycle=%.6f busy_avg_pct=%.2f\n",
+           dataset_path.c_str(), completed_iters, initial_mae, best_mae,
+           static_cast<unsigned long long>(total_cycles),
+           double(total_cycles) / double(completed_iters),
+           factor_starts.size() * size_t(completed_iters),
+           var_starts.size() * size_t(completed_iters),
+           static_cast<unsigned long long>(g_dma_load_cycles),
+           g_last_dma_load_desc, g_last_dma_load_words,
+           total_cycles == 0 ? 0.0 : double(total_factor.nodes + total_variable.nodes) / double(total_cycles),
+           busy_avg_pct);
     print_phase_perf("factor_total", total_factor);
     print_phase_perf("variable_total", total_variable);
     print_system_perf_summary(g_perf);
