@@ -1,5 +1,10 @@
-# Auto-generated from nocbp_verilator/tests/unit/gbp_pe.f, then checked in for DC runs.
-# Paths are relative to the repository root.
+# Source list for the GBP PE Design Compiler run.
+# Paths are relative to the nocgbp/rtl repository root.
+# Keep package/define files before modules that import or include them.
+#
+# This list is derived from nocbp_verilator/tests/unit/gbp_pe.f with
+# Verilator-only flags removed. It intentionally uses synthesizable RTL only;
+# C++ testbench files and Verilator wrappers are not included.
 
 set GBP_PE_INCLUDE_DIRS [list \
   v \
@@ -44,7 +49,6 @@ set GBP_PE_RTL_FILES [list \
   v/gbp_pe/read_stream_engine.sv \
   v/gbp_pe/write_stream_engine.sv \
   v/gbp_pe/compute_core/gbp_op_pkg.sv \
-  v/gbp_pe/compute_core/gbp_compute_core.sv \
   v/gbp_pe/compute_core/op_decoder.sv \
   v/gbp_pe/compute_core/operand_window.sv \
   v/gbp_pe/compute_core/packed_accumulator.sv \
@@ -56,11 +60,14 @@ set GBP_PE_RTL_FILES [list \
   v/gbp_pe/compute_core/belief_solve_adapter.sv \
   v/gbp_pe/compute_core/belief_result_builder.sv \
   v/gbp_pe/compute_core/damping_unit.sv \
+  v/gbp_pe/compute_core/gbp_compute_core.sv \
   v/gbp_pe/compute_core/writeback_packer.sv \
   v/gbp_pe/compute_core/operand_stream_assembler.sv \
   v/gbp_pe/compute_core/operand_stream_dispatcher.sv \
   v/gbp_pe/compute_core/wb_to_wse_adapter.sv \
   v/gbp_pe/compute_core/compute_unit_wrapper.sv \
+  v/gbp_pe/pull_server.sv \
+  v/gbp_pe/reverse_index_lookup.sv \
   v/gbp_pe/spm_arbiter.sv \
   v/gbp_pe/spm_bank.sv \
   v/gbp_pe/gbp_pe_control_subsystem.sv \
@@ -75,6 +82,7 @@ set GBP_PE_RTL_FILES [list \
   basejump_stl/bsg_misc/bsg_dff.sv \
   basejump_stl/bsg_misc/bsg_decode_with_v.sv \
   basejump_stl/bsg_misc/bsg_buf.sv \
+  basejump_stl/bsg_misc/bsg_circular_ptr.sv \
   basejump_stl/bsg_dataflow/bsg_fifo_tracker.sv \
   basejump_stl/bsg_dataflow/bsg_fifo_1r1w_small.sv \
   basejump_stl/bsg_dataflow/bsg_fifo_1r1w_small_unhardened.sv \
@@ -92,6 +100,11 @@ set GBP_PE_RTL_FILES [list \
   basejump_stl/bsg_misc/bsg_priority_encode.sv \
   basejump_stl/bsg_misc/bsg_priority_encode_one_hot_out.sv \
   basejump_stl/bsg_misc/bsg_encode_one_hot.sv \
+  basejump_stl/bsg_misc/bsg_scan.sv \
+  basejump_stl/bsg_misc/bsg_counting_leading_zeros.sv \
+  basejump_stl/bsg_misc/bsg_dff_chain.sv \
+  basejump_stl/bsg_misc/bsg_mul_add_unsigned.sv \
+  basejump_stl/bsg_misc/bsg_mux_one_hot.sv \
   imports/HardFloat/source/HardFloat_primitives.v \
   imports/HardFloat/source/HardFloat_rawFN.v \
   imports/HardFloat/source/isSigNaNRecFN.v \

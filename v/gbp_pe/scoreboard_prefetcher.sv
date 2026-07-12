@@ -79,91 +79,130 @@ module scoreboard_prefetcher
     , output logic scoreboard_full_o
 );
 
-  localparam EDGE_IDLE      = 2'b00;
-  localparam EDGE_NOTIFIED  = 2'b01;
-  localparam EDGE_IN_FLIGHT = 2'b10;
-  localparam EDGE_READY     = 2'b11;
-  localparam CACHE_INVALID  = 2'b00;
-  localparam CACHE_FILLING  = 2'b01;
-  localparam CACHE_VALID    = 2'b10;
-  localparam int PENDING_W  = NUM_NODES * ADJ_COUNT_W;
+
+  localparam int FETCH_CONTEXTS = 8;
+  localparam int FETCH_CONTEXT_W = $clog2(FETCH_CONTEXTS);
+  localparam int PENDING_W = $clog2(SCOREBOARD_DEPTH + 1);
 
   typedef struct packed {
-    logic [1:0]                   state;
+    logic [NODE_ID_W-1:0]         target_node;
     logic [NODE_ID_W-1:0]         consumer_node;
-    logic [NODE_ID_W-1:0]         source_node;
-    logic [X_CORD_W-1:0]          source_x;
-    logic [Y_CORD_W-1:0]          source_y;
     logic                         source_is_factor;
-    logic [STAGING_ENTRY_ID_W-1:0] entry_id;
-  } edge_entry_t;
+    logic [X_CORD_W-1:0]          target_x;
+    logic [Y_CORD_W-1:0]          target_y;
+    logic [TXN_ID_W-1:0]          txn_id;
+  } fetch_desc_t;
 
-  typedef struct packed {
-    logic [1:0]             state;
-    logic [NODE_ID_W-1:0]   source_node;
-    logic [X_CORD_W-1:0]    source_x;
-    logic [Y_CORD_W-1:0]    source_y;
-    logic                   source_is_factor;
-  } cache_entry_t;
+  fetch_desc_t fetch_fifo [SCOREBOARD_DEPTH];
 
-  edge_entry_t edges [SCOREBOARD_DEPTH];
-  cache_entry_t cache [STAGING_ENTRIES];
-  
-  logic [NUM_NODES-1:0] node_has_edge_r;
-  logic [PENDING_W-1:0] node_pending_r;
-  logic [NUM_NODES-1:0] node_registered_r;
-  logic [$clog2(SCOREBOARD_DEPTH):0] sb_count_r;
-  logic [TXN_ID_W-1:0] free_ptr_r;
-  logic [TXN_ID_W-1:0] scan_ptr_r;
-  logic [STAGING_ENTRY_ID_W-1:0] cache_alloc_ptr_r;
-  logic cache_free_found;
-  logic [STAGING_ENTRY_ID_W-1:0] cache_free_idx;
-  logic adj_cache_match_found;
-  logic adj_source_is_factor;
+  logic [TXN_ID_W-1:0] fifo_wr_ptr_r;
+  logic [TXN_ID_W-1:0] fifo_rd_ptr_r;
+  logic [$clog2(SCOREBOARD_DEPTH):0] fifo_count_r;
+  logic [$clog2(SCOREBOARD_DEPTH):0] in_flight_count_r;
+  logic [TXN_ID_W-1:0] next_txn_id_r;
 
-  logic                 fetch_pending_r;
-  logic [NODE_ID_W-1:0] fetch_target_r;
-  logic [NODE_ID_W-1:0] fetch_consumer_r;
-  logic                 fetch_is_factor_r;
-  logic [X_CORD_W-1:0]  fetch_target_x_r;
-  logic [Y_CORD_W-1:0]  fetch_target_y_r;
-  logic [TXN_ID_W-1:0]  fetch_txn_id_r;
-  logic [TXN_ID_W-1:0]  fetch_edge_idx_r;
+  logic [FETCH_CONTEXTS-1:0] ctx_valid_r;
+  logic [FETCH_CONTEXTS-1:0] ctx_adj_done_r;
+  logic [FETCH_CONTEXTS-1:0][NODE_ID_W-1:0] ctx_node_id_r;
+  logic [FETCH_CONTEXTS-1:0][PENDING_W-1:0] ctx_pending_r;
+
+  logic adj_ctx_found;
+  logic [FETCH_CONTEXT_W-1:0] adj_ctx_idx;
+  logic ctx_free_found;
+  logic [FETCH_CONTEXT_W-1:0] ctx_free_idx;
+  logic complete_ctx_found;
+  logic [FETCH_CONTEXT_W-1:0] complete_ctx_idx;
+
+  logic complete_buf_valid_r;
+  logic [TXN_ID_W-1:0] complete_txn_id_r;
+  logic [NODE_ID_W-1:0] complete_node_id_r;
+  logic [NODE_ID_W-1:0] complete_consumer_node_id_r;
+
+  logic [NUM_NODES-1:0] node_ready_r;
+
+  logic adj_buf_valid_r;
+  logic [NODE_ID_W-1:0] adj_neighbor_id_r;
+  logic [X_CORD_W-1:0]  adj_neighbor_x_r;
+  logic [Y_CORD_W-1:0]  adj_neighbor_y_r;
+  logic                 adj_is_local_r;
+  logic                 adj_last_r;
+  logic [ADJ_COUNT_W-1:0] adj_edge_idx_r;
+  logic [ADJ_COUNT_W-1:0] adj_msg_slot_r;
+  logic [DOF_W-1:0]       adj_neighbor_dof_r;
+  logic [NODE_ID_W-1:0] adj_current_node_id_r;
+  logic                 adj_current_is_factor_r;
+
+  logic fetch_pending_r;
+  logic fetch_reserve_valid_r;
+  logic fetch_reserved_r;
+  fetch_desc_t fetch_pending_desc_r;
 
   logic remote_base_valid_r;
   logic [NODE_ID_W-1:0] remote_base_consumer_node_id_r;
   logic [ADJ_COUNT_W-1:0] remote_base_edge_idx_r;
   logic [SPM_ADDR_W-1:0] remote_base_addr_r;
 
+  wire [$clog2(SCOREBOARD_DEPTH):0] total_used_w = fifo_count_r + in_flight_count_r;
+  wire fifo_full_w = (total_used_w >= SCOREBOARD_DEPTH[$clog2(SCOREBOARD_DEPTH):0]);
+  wire fifo_empty_w = (fifo_count_r == '0);
+  wire adj_input_accept_w = adj_valid_i && adj_ready_o;
+  wire adj_process_w = adj_buf_valid_r && !staging_batch_closed_i
+                     && (adj_is_local_r || !fifo_full_w)
+                     && (adj_ctx_found || ctx_free_found);
+  wire reserve_accept_w = fetch_reserve_valid_r && staging_reserve_ready_i;
+  wire fetch_accept_w = fetch_pending_r && fetch_reserved_r && fetch_req_ready_i;
+  wire complete_process_w = complete_buf_valid_r;
+
+  always_comb begin
+    adj_ctx_found = 1'b0;
+    adj_ctx_idx = '0;
+    ctx_free_found = 1'b0;
+    ctx_free_idx = '0;
+    complete_ctx_found = 1'b0;
+    complete_ctx_idx = '0;
+    for (int i = 0; i < FETCH_CONTEXTS; i++) begin
+      if (!adj_ctx_found && adj_buf_valid_r && ctx_valid_r[i] && (ctx_node_id_r[i] == adj_current_node_id_r)) begin
+        adj_ctx_found = 1'b1;
+        adj_ctx_idx = FETCH_CONTEXT_W'(i);
+      end
+      if (!ctx_free_found && !ctx_valid_r[i]) begin
+        ctx_free_found = 1'b1;
+        ctx_free_idx = FETCH_CONTEXT_W'(i);
+      end
+      if (!complete_ctx_found && complete_buf_valid_r && ctx_valid_r[i]
+          && (ctx_node_id_r[i] == complete_consumer_node_id_r)) begin
+        complete_ctx_found = 1'b1;
+        complete_ctx_idx = FETCH_CONTEXT_W'(i);
+      end
+    end
+  end
+
   assign rx_notif_ready_o = 1'b1;
-  assign scoreboard_occupancy_o = sb_count_r;
-  assign scoreboard_full_o = (sb_count_r >= SCOREBOARD_DEPTH);
+  assign scoreboard_occupancy_o = in_flight_count_r;
+  assign scoreboard_full_o = fifo_full_w;
 
-  assign fetch_req_valid_o = fetch_pending_r && !staging_batch_closed_i;
-  assign fetch_req_target_node_id_o = fetch_target_r;
-  assign fetch_req_consumer_node_id_o = fetch_consumer_r;
-  assign fetch_req_is_factor_o = fetch_is_factor_r;
-  assign fetch_req_target_x_o = fetch_target_x_r;
-  assign fetch_req_target_y_o = fetch_target_y_r;
-  assign fetch_req_txn_id_o = fetch_txn_id_r;
+  assign fetch_req_valid_o = fetch_pending_r && fetch_reserved_r;
+  assign fetch_req_target_node_id_o = fetch_pending_desc_r.target_node;
+  assign fetch_req_consumer_node_id_o = fetch_pending_desc_r.consumer_node;
+  assign fetch_req_is_factor_o = fetch_pending_desc_r.source_is_factor;
+  assign fetch_req_target_x_o = fetch_pending_desc_r.target_x;
+  assign fetch_req_target_y_o = fetch_pending_desc_r.target_y;
+  assign fetch_req_txn_id_o = fetch_pending_desc_r.txn_id;
 
-  assign staging_reserve_valid_o = fetch_pending_r && fetch_req_ready_i && !staging_batch_closed_i;
+  assign staging_reserve_valid_o = fetch_reserve_valid_r;
   assign staging_reserve_words_o = STATE_WORDS_W'(STAGING_ENTRY_WORDS);
-  assign staging_reserve_txn_id_o = fetch_txn_id_r;
+  assign staging_reserve_txn_id_o = fetch_pending_desc_r.txn_id;
   assign staging_reserve_base_o = gbp_pkg::SPM_ADDR_W'(gbp_pkg::STAGING_BASE_WORD)
-                                + (SPM_ADDR_W'(fetch_txn_id_r) * SPM_ADDR_W'(STAGING_ENTRY_WORDS));
+                                + (SPM_ADDR_W'(fetch_pending_desc_r.txn_id) * SPM_ADDR_W'(STAGING_ENTRY_WORDS));
 
   assign remote_base_valid_o = remote_base_valid_r;
   assign remote_base_consumer_node_id_o = remote_base_consumer_node_id_r;
   assign remote_base_edge_idx_o = remote_base_edge_idx_r;
   assign remote_base_addr_o = remote_base_addr_r;
 
-  generate
-    for (genvar gi = 0; gi < NUM_NODES; gi++) begin : g_nr
-      assign node_ready_o[gi] = node_has_edge_r[gi]
-              && (node_pending_r[gi*ADJ_COUNT_W +: ADJ_COUNT_W] == '0);
-    end
-  endgenerate
+  assign node_ready_o = node_ready_r;
+
+  assign adj_ready_o = !adj_buf_valid_r;
 
   function automatic [SPM_ADDR_W-1:0] compact_words_for_dof(input logic [DOF_W-1:0] dof);
     case (dof)
@@ -173,245 +212,222 @@ module scoreboard_prefetcher
     endcase
   endfunction
 
-  function automatic [PENDING_W-1:0] pending_incr(
-    input [PENDING_W-1:0] cur,
-    input [NODE_ID_W-1:0] node_id
+  function automatic fetch_desc_t make_desc(
+    input logic [NODE_ID_W-1:0] target_node,
+    input logic [NODE_ID_W-1:0] consumer_node,
+    input logic source_is_factor,
+    input logic [X_CORD_W-1:0] target_x,
+    input logic [Y_CORD_W-1:0] target_y,
+    input logic [TXN_ID_W-1:0] txn_id
   );
-    pending_incr = cur;
-    pending_incr[node_id*ADJ_COUNT_W +: ADJ_COUNT_W] =
-      cur[node_id*ADJ_COUNT_W +: ADJ_COUNT_W] + 1'b1;
+    fetch_desc_t d;
+    d.target_node = target_node;
+    d.consumer_node = consumer_node;
+    d.source_is_factor = source_is_factor;
+    d.target_x = target_x;
+    d.target_y = target_y;
+    d.txn_id = txn_id;
+    return d;
   endfunction
-
-  function automatic [PENDING_W-1:0] pending_decr(
-    input [PENDING_W-1:0] cur,
-    input [NODE_ID_W-1:0] node_id
-  );
-    pending_decr = cur;
-    pending_decr[node_id*ADJ_COUNT_W +: ADJ_COUNT_W] =
-      cur[node_id*ADJ_COUNT_W +: ADJ_COUNT_W] - 1'b1;
-  endfunction
-
-  function automatic [PENDING_W-1:0] pending_clear_node(
-    input [PENDING_W-1:0] cur,
-    input [NODE_ID_W-1:0] node_id
-  );
-    pending_clear_node = cur;
-    pending_clear_node[node_id*ADJ_COUNT_W +: ADJ_COUNT_W] = '0;
-  endfunction
-
-  function automatic logic cache_match(
-    input cache_entry_t e,
-    input [NODE_ID_W-1:0] node_id,
-    input [X_CORD_W-1:0] x,
-    input [Y_CORD_W-1:0] y,
-    input logic is_factor
-  );
-    cache_match = (e.state != CACHE_INVALID)
-               && (e.source_node == node_id)
-               && (e.source_x == x)
-               && (e.source_y == y)
-               && (e.source_is_factor == is_factor);
-  endfunction
-
-  assign adj_source_is_factor = !adj_current_is_factor_i;
-
-  always_comb begin
-    cache_free_found = 1'b0;
-    cache_free_idx = '0;
-    adj_cache_match_found = 1'b0;
-    for (int i = 0; i < STAGING_ENTRIES; i++) begin
-      if (!cache_free_found && cache[i].state == CACHE_INVALID) begin
-        cache_free_found = 1'b1;
-        cache_free_idx = STAGING_ENTRY_ID_W'(i);
-      end
-      if (!adj_cache_match_found && cache_match(cache[i], adj_neighbor_id_i, adj_neighbor_x_i,
-                                                adj_neighbor_y_i, adj_source_is_factor)) begin
-        adj_cache_match_found = 1'b1;
-      end
-    end
-  end
-
-  assign adj_ready_o = !scoreboard_full_o
-                    && !staging_batch_closed_i
-                    && (adj_is_local_i || adj_cache_match_found || cache_free_found);
 
   always_ff @(posedge clk_i) begin
     if (!rst_n_i) begin
-      sb_count_r <= '0;
-      free_ptr_r <= '0;
-      scan_ptr_r <= '0;
-      cache_alloc_ptr_r <= '0;
+      fifo_wr_ptr_r <= '0;
+      fifo_rd_ptr_r <= '0;
+      fifo_count_r <= '0;
+      in_flight_count_r <= '0;
+      next_txn_id_r <= '0;
+      ctx_valid_r <= '0;
+      ctx_adj_done_r <= '0;
+      ctx_node_id_r <= '0;
+      ctx_pending_r <= '0;
+      node_ready_r <= '0;
+      complete_buf_valid_r <= 1'b0;
+      complete_txn_id_r <= '0;
+      complete_node_id_r <= '0;
+      complete_consumer_node_id_r <= '0;
+      adj_buf_valid_r <= 1'b0;
+      adj_neighbor_id_r <= '0;
+      adj_neighbor_x_r <= '0;
+      adj_neighbor_y_r <= '0;
+      adj_is_local_r <= 1'b0;
+      adj_last_r <= 1'b0;
+      adj_edge_idx_r <= '0;
+      adj_msg_slot_r <= '0;
+      adj_neighbor_dof_r <= '0;
+      adj_current_node_id_r <= '0;
+      adj_current_is_factor_r <= 1'b0;
       fetch_pending_r <= 1'b0;
-      node_has_edge_r <= '0;
-      node_pending_r <= '0;
-      node_registered_r <= '0;
+      fetch_reserve_valid_r <= 1'b0;
+      fetch_reserved_r <= 1'b0;
+      fetch_pending_desc_r <= '0;
       remote_base_valid_r <= 1'b0;
       remote_base_consumer_node_id_r <= '0;
       remote_base_edge_idx_r <= '0;
       remote_base_addr_r <= '0;
       for (int i = 0; i < SCOREBOARD_DEPTH; i++) begin
-        edges[i] <= '0;
-      end
-      for (int i = 0; i < STAGING_ENTRIES; i++) begin
-        cache[i] <= '0;
+        fetch_fifo[i] <= '0;
       end
     end else begin
-      logic [PENDING_W-1:0] pending_next;
-      logic [$clog2(SCOREBOARD_DEPTH):0] sb_next;
-      logic [STAGING_ENTRY_ID_W-1:0] matched_entry;
-      logic match_found;
-      logic matched_valid;
+      logic [$clog2(SCOREBOARD_DEPTH):0] fifo_count_next;
+      logic [$clog2(SCOREBOARD_DEPTH):0] in_flight_count_next;
+      logic [FETCH_CONTEXT_W-1:0] use_ctx_idx;
+      logic [PENDING_W-1:0] pending_after_complete;
       logic source_is_factor_w;
       logic [SPM_ADDR_W-1:0] entry_base_w;
       logic [SPM_ADDR_W-1:0] source_offset_w;
 
-      pending_next = node_pending_r;
-      sb_next = sb_count_r;
+      fifo_count_next = fifo_count_r;
+      in_flight_count_next = in_flight_count_r;
+      use_ctx_idx = adj_ctx_found ? adj_ctx_idx : ctx_free_idx;
+      source_is_factor_w = !adj_current_is_factor_r;
       remote_base_valid_r <= 1'b0;
 
       if (clear_staging_i) begin
-        for (int i = 0; i < STAGING_ENTRIES; i++) begin
-          cache[i].state <= CACHE_INVALID;
-        end
+        fifo_wr_ptr_r <= '0;
+        fifo_rd_ptr_r <= '0;
+        fifo_count_next = '0;
+        in_flight_count_next = '0;
+        next_txn_id_r <= '0;
+        adj_buf_valid_r <= 1'b0;
         fetch_pending_r <= 1'b0;
-        sb_next = '0;
-      end
-
-      if (adj_valid_i && adj_ready_o && !node_registered_r[adj_current_node_id_i]) begin
-        node_has_edge_r[adj_current_node_id_i] <= 1'b1;
-        source_is_factor_w = !adj_current_is_factor_i;
-        match_found = 1'b0;
-        matched_valid = 1'b0;
-        matched_entry = '0;
-        for (int i = 0; i < STAGING_ENTRIES; i++) begin
-          if (!match_found && cache_match(cache[i], adj_neighbor_id_i, adj_neighbor_x_i,
-                                          adj_neighbor_y_i, source_is_factor_w)) begin
-            match_found = 1'b1;
-            matched_entry = STAGING_ENTRY_ID_W'(i);
-            matched_valid = (cache[i].state == CACHE_VALID);
+        fetch_reserve_valid_r <= 1'b0;
+        fetch_reserved_r <= 1'b0;
+        fetch_pending_desc_r <= '0;
+        ctx_valid_r <= '0;
+        ctx_adj_done_r <= '0;
+        ctx_pending_r <= '0;
+        complete_buf_valid_r <= 1'b0;
+      end else begin
+        if (adj_process_w) begin
+          adj_buf_valid_r <= 1'b0;
+          if (!adj_ctx_found) begin
+            ctx_valid_r[use_ctx_idx] <= 1'b1;
+            ctx_adj_done_r[use_ctx_idx] <= 1'b0;
+            ctx_node_id_r[use_ctx_idx] <= adj_current_node_id_r;
+            ctx_pending_r[use_ctx_idx] <= '0;
           end
-        end
-        if (!match_found) begin
-          matched_entry = cache_free_idx;
-          cache[cache_free_idx].state <= CACHE_FILLING;
-          cache[cache_free_idx].source_node <= adj_neighbor_id_i;
-          cache[cache_free_idx].source_x <= adj_neighbor_x_i;
-          cache[cache_free_idx].source_y <= adj_neighbor_y_i;
-          cache[cache_free_idx].source_is_factor <= source_is_factor_w;
-          cache_alloc_ptr_r <= cache_free_idx + 1'b1;
-        end
 
-        edges[free_ptr_r].consumer_node <= adj_current_node_id_i;
-        edges[free_ptr_r].source_node <= adj_neighbor_id_i;
-        edges[free_ptr_r].source_x <= adj_neighbor_x_i;
-        edges[free_ptr_r].source_y <= adj_neighbor_y_i;
-        edges[free_ptr_r].source_is_factor <= source_is_factor_w;
-        edges[free_ptr_r].entry_id <= matched_entry;
+          node_ready_r[adj_current_node_id_r] <= 1'b0;
 
-        if (adj_is_local_i || matched_valid) begin
-          edges[free_ptr_r].state <= EDGE_READY;
-        end else if (match_found) begin
-          edges[free_ptr_r].state <= EDGE_IN_FLIGHT;
-          pending_next = pending_incr(pending_next, adj_current_node_id_i);
-        end else begin
-          edges[free_ptr_r].state <= EDGE_NOTIFIED;
-          pending_next = pending_incr(pending_next, adj_current_node_id_i);
-        end
+          if (!adj_is_local_r) begin
+            fetch_fifo[fifo_wr_ptr_r] <= make_desc(adj_neighbor_id_r,
+                                                   adj_current_node_id_r,
+                                                   source_is_factor_w,
+                                                   adj_neighbor_x_r,
+                                                   adj_neighbor_y_r,
+                                                   next_txn_id_r);
+            fifo_wr_ptr_r <= fifo_wr_ptr_r + 1'b1;
+            fifo_count_next = fifo_count_next + 1'b1;
+            next_txn_id_r <= next_txn_id_r + 1'b1;
+            ctx_pending_r[use_ctx_idx] <= ctx_pending_r[use_ctx_idx] + PENDING_W'(1);
 
-        if (!adj_is_local_i) begin
-          entry_base_w = gbp_pkg::SPM_ADDR_W'(gbp_pkg::STAGING_BASE_WORD)
-                       + (SPM_ADDR_W'(matched_entry) * SPM_ADDR_W'(STAGING_ENTRY_WORDS));
-          source_offset_w = SPM_ADDR_W'(adj_msg_slot_i) * compact_words_for_dof(adj_neighbor_dof_i);
-          remote_base_valid_r <= 1'b1;
-          remote_base_consumer_node_id_r <= adj_current_node_id_i;
-          remote_base_edge_idx_r <= adj_edge_idx_i;
-          remote_base_addr_r <= entry_base_w + source_offset_w;
-        end
-
-        free_ptr_r <= free_ptr_r + 1'b1;
-        if (adj_last_i) begin
-          node_registered_r[adj_current_node_id_i] <= 1'b1;
-        end
-      end
-
-      if (fetch_pending_r && fetch_req_ready_i && staging_reserve_ready_i && !staging_batch_closed_i) begin
-        edges[fetch_edge_idx_r].state <= EDGE_IN_FLIGHT;
-        fetch_pending_r <= 1'b0;
-        sb_next = sb_next + 1'b1;
-      end
-
-      // The response path carries txn_id in META/DONE, not in every DATA
-      // flit, so this PE accepts one remote response stream at a time.
-      // Keep fetch issue serialized until response_collector is widened to
-      // track multiple interleaved response streams.
-      if (!fetch_pending_r && (sb_count_r == '0) && !staging_batch_closed_i) begin
-        for (int i = 0; i < SCOREBOARD_DEPTH; i++) begin
-          logic [TXN_ID_W-1:0] idx;
-          idx = scan_ptr_r + TXN_ID_W'(i);
-          if (edges[idx].state == EDGE_NOTIFIED) begin
-            fetch_pending_r   <= 1'b1;
-            fetch_target_r    <= edges[idx].source_node;
-            fetch_consumer_r  <= edges[idx].consumer_node;
-            fetch_is_factor_r <= edges[idx].source_is_factor;
-            fetch_target_x_r  <= edges[idx].source_x;
-            fetch_target_y_r  <= edges[idx].source_y;
-            // The transaction id tags the staging entry.  A completion for
-            // this id marks every consumer edge that was waiting for the same
-            // remote source.
-            fetch_txn_id_r    <= TXN_ID_W'(edges[idx].entry_id);
-            fetch_edge_idx_r  <= idx;
-            scan_ptr_r        <= idx + 1'b1;
-            break;
+            entry_base_w = gbp_pkg::SPM_ADDR_W'(gbp_pkg::STAGING_BASE_WORD)
+                         + (SPM_ADDR_W'(next_txn_id_r) * SPM_ADDR_W'(STAGING_ENTRY_WORDS));
+            source_offset_w = SPM_ADDR_W'(adj_msg_slot_r) * compact_words_for_dof(adj_neighbor_dof_r);
+            remote_base_valid_r <= 1'b1;
+            remote_base_consumer_node_id_r <= adj_current_node_id_r;
+            remote_base_edge_idx_r <= adj_edge_idx_r;
+            remote_base_addr_r <= entry_base_w + source_offset_w;
           end
-        end
-      end
 
-      if (complete_valid_i) begin
-        logic [STAGING_ENTRY_ID_W-1:0] done_entry;
-        done_entry = STAGING_ENTRY_ID_W'(complete_txn_id_i);
-        cache[done_entry].state <= CACHE_VALID;
-        if (sb_next > 0) sb_next = sb_next - 1'b1;
-        for (int i = 0; i < SCOREBOARD_DEPTH; i++) begin
-          if (edges[i].state == EDGE_IN_FLIGHT && edges[i].entry_id == done_entry) begin
-            edges[i].state <= EDGE_READY;
-            pending_next = pending_decr(pending_next, edges[i].consumer_node);
-          end
-        end
-      end
-
-      if (reset_valid_i) begin
-        for (int i = 0; i < SCOREBOARD_DEPTH; i++) begin
-          if (edges[i].consumer_node == reset_node_id_i) begin
-            logic keep_entry_live;
-            keep_entry_live = 1'b0;
-            for (int j = 0; j < SCOREBOARD_DEPTH; j++) begin
-              if ((j != i)
-                  && (edges[j].state != EDGE_IDLE)
-                  && (edges[j].entry_id == edges[i].entry_id)
-                  && (edges[j].consumer_node != reset_node_id_i)) begin
-                keep_entry_live = 1'b1;
-              end
+          if (adj_last_r) begin
+            ctx_adj_done_r[use_ctx_idx] <= 1'b1;
+            if (adj_is_local_r && (ctx_pending_r[use_ctx_idx] == '0)) begin
+              node_ready_r[adj_current_node_id_r] <= 1'b1;
+              ctx_valid_r[use_ctx_idx] <= 1'b0;
             end
-            if (!keep_entry_live) begin
-              cache[edges[i].entry_id].state <= CACHE_INVALID;
-            end
-            edges[i].state <= EDGE_IDLE;
           end
         end
-        pending_next = pending_clear_node(pending_next, reset_node_id_i);
-        node_has_edge_r[reset_node_id_i] <= 1'b0;
-        node_registered_r[reset_node_id_i] <= 1'b0;
+
+        if (reserve_accept_w) begin
+          fetch_reserve_valid_r <= 1'b0;
+          fetch_reserved_r <= 1'b1;
+        end
+
+        if (fetch_accept_w) begin
+          fetch_pending_r <= 1'b0;
+          fetch_reserve_valid_r <= 1'b0;
+          fetch_reserved_r <= 1'b0;
+          in_flight_count_next = in_flight_count_next + 1'b1;
+        end
+
+        if (!fetch_pending_r && !fifo_empty_w && (in_flight_count_next == '0) && !staging_batch_closed_i) begin
+          fetch_pending_desc_r <= fetch_fifo[fifo_rd_ptr_r];
+          fetch_pending_r <= 1'b1;
+          fetch_reserve_valid_r <= 1'b1;
+          fetch_reserved_r <= 1'b0;
+          fifo_rd_ptr_r <= fifo_rd_ptr_r + 1'b1;
+          fifo_count_next = fifo_count_next - 1'b1;
+        end
+
+        if (complete_process_w) begin
+          if (in_flight_count_next > 0) begin
+            in_flight_count_next = in_flight_count_next - 1'b1;
+          end
+          if (complete_ctx_found && (ctx_pending_r[complete_ctx_idx] > 0)) begin
+            pending_after_complete = ctx_pending_r[complete_ctx_idx] - PENDING_W'(1);
+            ctx_pending_r[complete_ctx_idx] <= pending_after_complete;
+            if (ctx_adj_done_r[complete_ctx_idx] && (pending_after_complete == '0)) begin
+              node_ready_r[ctx_node_id_r[complete_ctx_idx]] <= 1'b1;
+              ctx_valid_r[complete_ctx_idx] <= 1'b0;
+            end
+          end
+        end
+
+        if (reset_valid_i) begin
+          // A writeback resets readiness for the completed consumer node only.
+          // Do not clear the global fetch queue, in-flight count, or txn_id
+          // allocator here: other scheduled nodes in the same phase can still
+          // have remote fetches pending.  Clearing those global structures would
+          // strand their control contexts waiting for node_ready_i.
+          node_ready_r[reset_node_id_i] <= 1'b0;
+          for (int i = 0; i < FETCH_CONTEXTS; i++) begin
+            if (ctx_valid_r[i] && (ctx_node_id_r[i] == reset_node_id_i)) begin
+              ctx_valid_r[i] <= 1'b0;
+              ctx_adj_done_r[i] <= 1'b0;
+              ctx_pending_r[i] <= '0;
+            end
+          end
+        end
+
+        if (complete_process_w) begin
+          complete_buf_valid_r <= 1'b0;
+        end
+
+        if (complete_valid_i) begin
+          complete_buf_valid_r <= 1'b1;
+          complete_txn_id_r <= complete_txn_id_i;
+          complete_node_id_r <= complete_node_id_i;
+          complete_consumer_node_id_r <= complete_consumer_node_id_i;
+        end
+
+        if (adj_input_accept_w) begin
+          adj_buf_valid_r <= 1'b1;
+          adj_neighbor_id_r <= adj_neighbor_id_i;
+          adj_neighbor_x_r <= adj_neighbor_x_i;
+          adj_neighbor_y_r <= adj_neighbor_y_i;
+          adj_is_local_r <= adj_is_local_i;
+          adj_last_r <= adj_last_i;
+          adj_edge_idx_r <= adj_edge_idx_i;
+          adj_msg_slot_r <= adj_msg_slot_i;
+          adj_neighbor_dof_r <= adj_neighbor_dof_i;
+          adj_current_node_id_r <= adj_current_node_id_i;
+          adj_current_is_factor_r <= adj_current_is_factor_i;
+        end
       end
 
-      sb_count_r <= sb_next;
-      node_pending_r <= pending_next;
+      fifo_count_r <= fifo_count_next;
+      in_flight_count_r <= in_flight_count_next;
     end
   end
 
-  // Silence unused debug inputs until notification-driven filtering is restored.
+  // Notification inputs are accepted but fetch issue is driven by the adjacency
+  // stream.  Completion node fields are retained for interface compatibility.
   wire unused_notif = rx_notif_valid_i ^ rx_notif_is_factor_i
                     ^ ^rx_notif_source_node_id_i ^ ^rx_notif_source_x_i
                     ^ ^rx_notif_source_y_i ^ complete_node_id_i[0]
-                    ^ complete_consumer_node_id_i[0] ^ reset_is_factor_i;
+                    ^ complete_txn_id_i[0] ^ reset_is_factor_i
+                    ^ (STAGING_ENTRIES == 0) ^ (STAGING_ENTRY_ID_W == 0);
 
 endmodule

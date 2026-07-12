@@ -375,30 +375,32 @@ static int test_all_clients_active(Vspm_arbiter_top* dut) {
   }
 
   const int mask = 0x7F;
-  int granted = 0;
-  for (int waited = 0; waited < 20 && !granted; ++waited) {
-    tick(dut);
-    int wr_ok    = (dut->wr_ready & mask) == mask;
-    int rd_en_ok = ((unsigned)dut->bank_rd_en & mask) == mask;
-    int wr_en_ok = ((unsigned)dut->bank_wr_en & mask) == mask;
-    if (wr_ok && rd_en_ok && wr_en_ok) {
-      for (int c = 0; c < 7; ++c) {
-        uint64_t expected = (uint64_t)(0x1000 + c);
-        if (get_bank_wr_data(dut, c) != expected) {
-          fprintf(stderr, "\n    FAIL: bank_wr_data[%d]=0x%016lX, expected 0x%016lX",
-                  c, (unsigned long long)get_bank_wr_data(dut, c), expected);
-          pass = 0;
-        }
-      }
-      granted = 1;
+
+  // Same-bank read/write conflicts use one SRAM port, so writes and reads are
+  // granted in different cycles. Reset priority grants writes first.
+  tick(dut);
+  if ((dut->wr_ready & mask) != mask || ((unsigned)dut->bank_wr_en & mask) != mask) {
+    fprintf(stderr, "\n    FAIL: write grants mismatch (wr_ready=0x%X bank_wr_en=0x%X)",
+            dut->wr_ready, (unsigned)dut->bank_wr_en);
+    pass = 0;
+  }
+  for (int c = 0; c < 7; ++c) {
+    uint64_t expected = (uint64_t)(0x1000 + c);
+    if (get_bank_wr_data(dut, c) != expected) {
+      fprintf(stderr, "\n    FAIL: bank_wr_data[%d]=0x%016lX, expected 0x%016lX",
+              c, (unsigned long long)get_bank_wr_data(dut, c), expected);
+      pass = 0;
     }
   }
-  if (!granted) {
-    fprintf(stderr, "\n    FAIL: not all clients granted within 20 cycles");
+  dut->wr_valid = 0;
+
+  tick(dut);
+  if (((unsigned)dut->bank_rd_en & mask) != mask) {
+    fprintf(stderr, "\n    FAIL: bank_rd_en=0x%X, expected 0x7F", (unsigned)dut->bank_rd_en);
     pass = 0;
   }
 
-  // Registered read grants appear one cycle after the combinational grant
+  // Registered read grants appear one cycle after the bank read grant.
   tick(dut);
   if ((dut->rd_ready & mask) != mask) {
     fprintf(stderr, "\n    FAIL: rd_ready=0x%X, expected 0x7F", dut->rd_ready);
@@ -437,16 +439,22 @@ static int test_same_bank_same_address(Vspm_arbiter_top* dut) {
   set_wr_wstrb(dut, 2, 0xFFU);
   set_bank_rd_data(dut, 0, 0xDEADBEEFCAFEBABEULL);
 
-  int ok = 0;
-  for (int waited = 0; waited < 10 && !ok; ++waited) {
+  int saw_wr = 0;
+  int saw_rd = 0;
+  for (int waited = 0; waited < 10 && !(saw_wr && saw_rd); ++waited) {
     tick(dut);
-    ok = (dut->rd_ready & 1) && ((dut->wr_ready >> 2) & 1) &&
-         ((unsigned)dut->bank_rd_en & 1U) && ((unsigned)dut->bank_wr_en & 1U) &&
-         (get_rd_data(dut, 0) == 0xDEADBEEFCAFEBABEULL) &&
-         (get_bank_wr_data(dut, 0) == 0x1234567890ABCDEFULL);
+    if (((dut->wr_ready >> 2) & 1) && ((unsigned)dut->bank_wr_en & 1U) &&
+        get_bank_wr_data(dut, 0) == 0x1234567890ABCDEFULL) {
+      saw_wr = 1;
+      dut->wr_valid = 0;
+    }
+    if ((dut->rd_ready & 1) && get_rd_data(dut, 0) == 0xDEADBEEFCAFEBABEULL) {
+      saw_rd = 1;
+      dut->rd_valid = 0;
+    }
   }
-  if (!ok) {
-    fprintf(stderr, "\n    FAIL: grants or data mismatch (rd_ready=0x%X wr_ready=0x%X bank_rd_en=0x%X bank_wr_en=0x%X)",
+  if (!saw_wr || !saw_rd) {
+    fprintf(stderr, "\n    FAIL: same-bank read/write did not both complete (rd_ready=0x%X wr_ready=0x%X bank_rd_en=0x%X bank_wr_en=0x%X)",
             dut->rd_ready, dut->wr_ready, (unsigned)dut->bank_rd_en, (unsigned)dut->bank_wr_en);
     pass = 0;
   }

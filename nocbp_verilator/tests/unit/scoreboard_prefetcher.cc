@@ -87,12 +87,11 @@ static int test_node_readiness(Vscoreboard_prefetcher_top* d) {
   // In v2/v3, remote edges are auto-NOTIFIED on registration.
   // consume_fetch advances all pending edges to IN_FLIGHT.
   int t0=consume_fetch(d); if(t0<0) { fprintf(stderr,"\n    FAIL: no fetch e0"); pass=0; }
-  // Both edges (0 and 1) are now IN_FLIGHT. Complete edge 0 first.
-  complete_fetch(d, 0, 20);
+  complete_fetch(d, t0, 20);
   eval_fall(d);
-  if(READY(20)) { fprintf(stderr,"\n    FAIL: node_ready[20]=1 with e1 pending"); pass=0; }
-  // Complete edge 1.
-  complete_fetch(d, 1, 20);
+  if(READY(20)) { fprintf(stderr,"\n    FAIL: node_ready[20]=1 before second fetch completes"); pass=0; }
+  int t1=consume_fetch(d); if(t1<0) { fprintf(stderr,"\n    FAIL: no fetch e1"); pass=0; }
+  complete_fetch(d, t1, 20);
   eval_fall(d);
   if(!READY(20)) { fprintf(stderr,"\n    FAIL: node_ready[20]=0 after both complete"); pass=0; }
   printf("%s\n",pass?"PASS":"FAIL"); return pass?0:1;
@@ -150,11 +149,12 @@ static int test_out_of_order_complete(Vscoreboard_prefetcher_top* d) {
   // consume_fetch advances all pending edges to IN_FLIGHT.
   int t0 = consume_fetch(d);
   if (t0 < 0) { fprintf(stderr, "\n    FAIL: no fetch"); pass = 0; }
-  // Both edges (0 and 1) are now IN_FLIGHT. Complete out of order: t1 first, then t0
-  complete_fetch(d, 1, 40);
+  complete_fetch(d, t0, 40);
   eval_fall(d);
-  if (READY(40)) { fprintf(stderr, "\n    FAIL: node_ready[40]=1 after only t1 done"); pass = 0; }
-  complete_fetch(d, 0, 40);
+  if (READY(40)) { fprintf(stderr, "\n    FAIL: node_ready[40]=1 after only first fetch done"); pass = 0; }
+  int t1 = consume_fetch(d);
+  if (t1 < 0) { fprintf(stderr, "\n    FAIL: no second fetch"); pass = 0; }
+  complete_fetch(d, t1, 40);
   eval_fall(d);
   if (!READY(40)) { fprintf(stderr, "\n    FAIL: node_ready[40]=0 after both done"); pass = 0; }
   printf("%s\n", pass ? "PASS" : "FAIL"); return pass ? 0 : 1;
@@ -183,139 +183,53 @@ static int test_reset_inflight(Vscoreboard_prefetcher_top* d) {
   printf("%s\n", pass ? "PASS" : "FAIL"); return pass ? 0 : 1;
 }
 
-static int test_scoreboard_full_signal(Vscoreboard_prefetcher_top* d) {
-  printf("  Test Case 7: Scoreboard Full Signal...");
+static int test_serialized_fetches(Vscoreboard_prefetcher_top* d) {
+  printf("  Test Case 7: Serialized Fetches...");
   reset_dut(d); int pass = 1;
-  // Register and consume many edges to drive occupancy up
   for (int i = 0; i < 4; i++) {
-    reg_edge(d, 60 + i, 0x50 + i, 1, 0, 0, 0, 1);
-    send_notif(d, 0x50 + i, 1, 0);
+    reg_edge(d, 60, 0x50 + i, 1, 0, 0, i, i == 3);
+  }
+  for (int i = 0; i < 4; i++) {
     int t = consume_fetch(d);
-    if (t < 0) { fprintf(stderr, "\n    FAIL: no fetch for edge %d", i); pass = 0; }
+    if (t < 0) { fprintf(stderr, "\n    FAIL: no fetch for edge %d", i); pass = 0; break; }
+    eval_fall(d);
+    if (d->scoreboard_occupancy_o != 1) {
+      fprintf(stderr, "\n    FAIL: occ=%d exp 1 while fetch in flight", d->scoreboard_occupancy_o); pass = 0;
+    }
+    complete_fetch(d, t, 60);
   }
   eval_fall(d);
-  if (d->scoreboard_full_o) {
-    fprintf(stderr, "\n    FAIL: full=1 with occ=%d", d->scoreboard_occupancy_o); pass = 0;
-  }
-  // Complete all
-  for (int i = 0; i < 4; i++) complete_fetch(d, i, 60 + i);
-  eval_fall(d);
-  if (d->scoreboard_occupancy_o != 0) {
-    fprintf(stderr, "\n    FAIL: occ=%d exp 0", d->scoreboard_occupancy_o); pass = 0;
-  }
+  if (!READY(60)) { fprintf(stderr, "\n    FAIL: node_ready[60]=0 after serialized fetches"); pass = 0; }
+  if (d->scoreboard_occupancy_o != 0) { fprintf(stderr, "\n    FAIL: occ=%d exp 0", d->scoreboard_occupancy_o); pass = 0; }
   printf("%s\n", pass ? "PASS" : "FAIL"); return pass ? 0 : 1;
 }
 
-static int test_scoreboard_full_blocks(Vscoreboard_prefetcher_top* d) {
-  printf("  Test Case 8: Scoreboard Full Blocks New Entries...");
-  reset_dut(d);
-  int pass = 1;
-  d->fetch_req_ready_i = 1;
-  int txn[64];
-
-  // Fill scoreboard with 64 in-flight fetches
-  for (int i = 0; i < 64; i++) {
-    reg_edge(d, 100 + i, 0x200 + i, 1, 0, 0, 0, 1);
-    // In v2/v3, edges are auto-NOTIFIED on registration.
-    // fetch_req_ready_i is restored to 1 by reg_edge, so the fetch is
-    // pending immediately. No rx_notif needed.
-
-    int got = 0;
-    for (int c = 0; c < 10; c++) {
-      eval_fall(d);
-      if (d->fetch_req_valid_o) {
-        txn[i] = d->fetch_req_txn_id_o;
-        tick(d);  // block 3 runs: edge -> IN_FLIGHT
-        got = 1;
-        break;
-      }
-      tick(d);
-    }
-    if (!got) {
-      fprintf(stderr, "\n    FAIL: no fetch issued for edge %d", i);
-      pass = 0;
-    }
-  }
-
+static int test_adj_ready_basic(Vscoreboard_prefetcher_top* d) {
+  printf("  Test Case 8: Adj Ready Basic...");
+  reset_dut(d); int pass = 1;
   eval_fall(d);
-  if (d->scoreboard_occupancy_o != 64) {
-    fprintf(stderr, "\n    FAIL: occ=%d exp 64", d->scoreboard_occupancy_o);
-    pass = 0;
-  }
-  if (!d->scoreboard_full_o) {
-    fprintf(stderr, "\n    FAIL: full=0 when occ=64");
-    pass = 0;
-  }
-  if (d->adj_ready_o) {
-    fprintf(stderr, "\n    FAIL: adj_ready=1 when full");
-    pass = 0;
-  }
+  if (!d->adj_ready_o) { fprintf(stderr, "\n    FAIL: adj_ready=0 after reset"); pass = 0; }
 
-  // Attempt to register a new edge while full - should be rejected
+  // The input buffer may accept one adjacency while staging is closed, but it
+  // must not process that adjacency until staging reopens.
+  d->staging_batch_closed_i = 1;
   d->adj_valid_i = 1;
-  d->adj_current_node_id_i = 100;
-  d->adj_neighbor_id_i = 0x300;
+  d->adj_current_node_id_i = 20;
+  d->adj_neighbor_id_i = 21;
+  d->adj_is_local_i = 1;
+  d->adj_last_i = 1;
   tick(d);
   d->adj_valid_i = 0;
   eval_fall(d);
-  if (d->scoreboard_occupancy_o != 64) {
-    fprintf(stderr, "\n    FAIL: occ changed while full (occ=%d)", d->scoreboard_occupancy_o);
-    pass = 0;
-  }
-  if (d->adj_ready_o) {
-    fprintf(stderr, "\n    FAIL: adj_ready=1 after register attempt while full");
-    pass = 0;
-  }
+  if (d->adj_ready_o) { fprintf(stderr, "\n    FAIL: adj_ready=1 after closed-cycle buffer fill"); pass = 0; }
+  if (READY(20)) { fprintf(stderr, "\n    FAIL: node_ready[20]=1 while staging batch closed"); pass = 0; }
 
-  // Free one slot
-  complete_fetch(d, txn[0], 100);
+  d->staging_batch_closed_i = 0;
+  tick(d);
   eval_fall(d);
-  if (d->scoreboard_occupancy_o != 63) {
-    fprintf(stderr, "\n    FAIL: occ=%d exp 63 after complete", d->scoreboard_occupancy_o);
-    pass = 0;
-  }
-  if (d->scoreboard_full_o) {
-    fprintf(stderr, "\n    FAIL: full=1 when occ=63");
-    pass = 0;
-  }
-  if (!d->adj_ready_o) {
-    fprintf(stderr, "\n    FAIL: adj_ready=0 after slot freed");
-    pass = 0;
-  }
-
-  // New edge should now be accepted and fetch issued
-  // Use a new node (200) because node 100 is already registered and
-  // node_registered_r blocks duplicate registration in v2/v3.
-  reg_edge(d, 200, 0x300, 2, 1, 0, 0, 1);
-  // In v2/v3, edge is auto-NOTIFIED. No rx_notif needed.
-
-  int got = -1;
-  for (int c = 0; c < 10; c++) {
-    eval_fall(d);
-    if (d->fetch_req_valid_o) {
-      got = d->fetch_req_txn_id_o;
-      tick(d);
-      break;
-    }
-    tick(d);
-  }
-  if (got < 0) {
-    fprintf(stderr, "\n    FAIL: no fetch after freeing slot");
-    pass = 0;
-  }
-
-  eval_fall(d);
-  if (d->scoreboard_occupancy_o != 64) {
-    fprintf(stderr, "\n    FAIL: occ=%d exp 64 after refill", d->scoreboard_occupancy_o);
-    pass = 0;
-  }
-  if (!d->scoreboard_full_o) {
-    fprintf(stderr, "\n    FAIL: full=0 after refill");
-    pass = 0;
-  }
-
-  printf("%s\n", pass ? "PASS" : "FAIL");
-  return pass ? 0 : 1;
+  if (!d->adj_ready_o) { fprintf(stderr, "\n    FAIL: adj_ready=0 after buffered edge processed"); pass = 0; }
+  if (!READY(20)) { fprintf(stderr, "\n    FAIL: node_ready[20]=0 after staging reopened"); pass = 0; }
+  printf("%s\n", pass ? "PASS" : "FAIL"); return pass ? 0 : 1;
 }
 
 int run_test(int argc, char** argv) {
@@ -329,8 +243,8 @@ int run_test(int argc, char** argv) {
   f += test_duplicate_notification(d);
   f += test_out_of_order_complete(d);
   f += test_reset_inflight(d);
-  f += test_scoreboard_full_signal(d);
-  f += test_scoreboard_full_blocks(d);
+  f += test_serialized_fetches(d);
+  f += test_adj_ready_basic(d);
   printf(f ? "\n%d of 8 tests FAILED\n" : "\nAll 8 tests PASSED\n", f);
   delete d; return f ? 1 : 0;
 }

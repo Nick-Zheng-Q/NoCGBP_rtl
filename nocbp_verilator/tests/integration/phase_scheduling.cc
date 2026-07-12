@@ -56,27 +56,11 @@ static int test_factor_phase(Vphase_scheduling_top* dut) {
   int ns_word_idx = 0;
   cycles = 0;
   while (!dut->done_valid_o && cycles < 2000) {
-    if (cycles < 50) {
-      auto* r = dut->rootp;
-      printf("  dbg cyc%3d: cmd_v=%d done=%d ns_ready=%d wrap_state=%d op_asm_state=%d rse_vr=%d%d rd_valid=%d ready=%d sample_addr=0x%X rse_active=%d agu_ready=%d rd_active=%d rsp_valid=%d retry=%d wr_rd_v=%d desc_idx=%d core_op_rdy=%d op_v=%d\n",
+    if (cycles < 5) {
+      printf("  dbg cyc%3d: cmd_v=%d done=%d ns_ready=%d sched_v=%d sched_node=%u\n",
              cycles, dut->comp_cmd_valid_o, dut->done_valid_o,
-             dut->ns_ready_o,
-             (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__state_r,
-             (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_asm__DOT__state_r,
-             (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_asm__DOT__rse_beat_valid,
-             (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_asm__DOT__rse_beat_ready,
-             (int)r->phase_scheduling_top__DOT__comp_spm_rd0_valid,
-             (int)r->phase_scheduling_top__DOT__comp_spm_rd0_valid_r,
-             (unsigned)r->phase_scheduling_top__DOT__comp_spm_rd0_sample_addr,
-             (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_asm__DOT__u_rse__DOT__active_r,
-             (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_asm__DOT__u_rse__DOT__agu_addr_ready,
-             (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_asm__DOT__u_rse__DOT__rd_req_active_r,
-             (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_asm__DOT__u_rse__DOT__rsp_valid,
-             (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_asm__DOT__u_rse__DOT__retrying,
-             (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__rd_req_valid_r,
-             (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__desc_idx_r,
-             (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__core_operand_ready,
-             (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_asm__DOT__operand_valid_r);
+             dut->ns_ready_o, dut->sched_valid_o,
+             (unsigned)dut->sched_node_id_o);
     }
     if (dut->ns_ready_o && ns_word_idx < 8) {
       dut->ns_valid_i = 1;
@@ -229,27 +213,11 @@ static int test_round_robin(Vphase_scheduling_top* dut) {
             dut->ns_last_i = 0;
           }
           if (w % 100 == 0) {
-            auto* r = dut->rootp;
-            fprintf(stderr, "\n    [node%d w=%d] wrap=%d asm=%d rse=%d cmd_v=%d done=%d rd_req_v=%d disp_valid=%d disp_empty=%d desc_idx=%d core_state=%d core_rsp_v=%d op_v=%d ns_rdy=%d bop_st=%d bop_prior=%d/%d bop_msg_in=%d bop_buf=%d",
+            fprintf(stderr, "\n    [node%d w=%d] cmd_v=%d done=%d ns_rdy=%d",
                     sid, w,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__state_r,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_asm__DOT__state_r,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_asm__DOT__u_rse__DOT__active_r,
                     (int)dut->comp_cmd_valid_o,
                     (int)dut->done_valid_o,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__rd_req_valid_r,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_dispatcher__DOT__desc_valid_r,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_dispatcher__DOT__empty,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__desc_idx_r,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__state_r,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__core_rsp_valid,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_op_asm__DOT__operand_valid_r,
-                    (int)dut->ns_ready_o,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__state_r,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__prior_cnt_r,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__prior_total,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__msg_in_cnt_r,
-                    (int)r->phase_scheduling_top__DOT__u_compute__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__buf_cnt_r);
+                    (int)dut->ns_ready_o);
           }
         }
         dut->ns_valid_i = 0;
@@ -275,51 +243,6 @@ static int test_round_robin(Vphase_scheduling_top* dut) {
   return pass ? 0 : 1;
 }
 
-// ── Test 5: Visited Mask Cleared on Phase Switch ──
-static int test_visited_mask_clear(Vphase_scheduling_top* dut) {
-  printf("  Test 5: Visited Mask Clear...");
-  reset_dut(dut, (1u << 0), 0);  // no post-reset ticks
-  int pass = 1;
-
-  // Schedule and complete node 0
-  int cycles = 0;
-  while (!dut->sched_valid_o && cycles < 100) { tick(dut); cycles++; }
-  if (cycles >= 100) { fprintf(stderr, "\n    FAIL: node 0 not scheduled"); pass = 0; }
-
-  if (pass) {
-    feed_neighbor_state(dut);
-    int w = 0;
-    while (!dut->done_valid_o && w < 2000) { tick(dut); w++; }
-    if (w >= 2000) { fprintf(stderr, "\n    FAIL: done never asserted"); pass = 0; }
-  }
-
-  // Wait for phase switch (node 0 no longer ready)
-  if (pass) {
-    dut->node_ready_i[0] = 0;  // clear node 0
-    int w = 0;
-    while (!dut->phase_switch_pulse_o && w < 200) { tick(dut); w++; }
-    if (w >= 200) { fprintf(stderr, "\n    FAIL: phase switch never happened"); pass = 0; }
-  }
-
-  // After phase switch, make node 0 ready again — it should be schedulable
-  // because visited_mask was cleared
-  if (pass) {
-    dut->node_ready_i[0] = (1u << 0);
-    int w = 0;
-    while (!dut->sched_valid_o && w < 100) { tick(dut); w++; }
-    if (w >= 100) {
-      fprintf(stderr, "\n    FAIL: node 0 not re-schedulable after phase switch");
-      pass = 0;
-    } else if (dut->sched_node_id_o != 0) {
-      fprintf(stderr, "\n    FAIL: re-scheduled node %d, expected 0", dut->sched_node_id_o);
-      pass = 0;
-    }
-  }
-
-  printf("%s\n", pass ? "PASS" : "FAIL");
-  return pass ? 0 : 1;
-}
-
 int run_test(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
   auto* dut = new Vphase_scheduling_top;
@@ -330,7 +253,6 @@ int run_test(int argc, char** argv) {
   failures += test_phase_switch(dut);
   failures += test_back_to_factor(dut);
   failures += test_round_robin(dut);
-  failures += test_visited_mask_clear(dut);
 
   if (failures == 0) {
     printf("\nAll 5 tests PASSED\n");

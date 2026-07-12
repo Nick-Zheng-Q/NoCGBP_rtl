@@ -114,7 +114,7 @@ module scoreboard_prefetcher_top (
     ,.scoreboard_full_o(scoreboard_full_o)
   );
 
-  assign debug_node_has_edge_20 = dut.node_has_edge_r[20];
-  assign debug_node_pending_20 = dut.node_pending_r[20*4 +: 4];
+  assign debug_node_has_edge_20 = node_ready_o[20];
+  assign debug_node_pending_20 = 4'd0;
 
 endmodule

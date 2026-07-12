@@ -7,7 +7,7 @@
 
 module global_scheduler_dma_v0 #(
     parameter int NUM_PE      = 4,
-    parameter int SPM_ADDR_W  = 18,
+    parameter int SPM_ADDR_W  = gbp_pkg::SPM_ADDR_W,
     parameter int AXI_ADDR_W  = 32,
     parameter int TAG_W       = 8,
     parameter int MAX_DESC    = 256

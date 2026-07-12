@@ -131,6 +131,11 @@ module gbp_pe
   wire [X_CORD_W-1:0] my_x_gbp = X_CORD_W'(my_x_i);
   wire [Y_CORD_W-1:0] my_y_gbp = Y_CORD_W'(my_y_i);
 
+  // Global manycore coordinates for the NoC adapter.  The pod/subcord
+  // concatenation is zero-extended to the configured manycore coordinate width.
+  wire [x_cord_width_p-1:0] my_x_manycore = x_cord_width_p'({pod_x_i, my_x_i});
+  wire [y_cord_width_p-1:0] my_y_manycore = y_cord_width_p'({pod_y_i, my_y_i});
+
   // ========================================================================
   // NoC Adapter
   // ========================================================================
@@ -210,8 +215,8 @@ module gbp_pe
     ,.rst_n_i(rst_n)
     ,.link_sif_i(link_sif_i)
     ,.link_sif_o(link_sif_o)
-    ,.my_x_i({pod_x_i, my_x_i})
-    ,.my_y_i({pod_y_i, my_y_i})
+    ,.my_x_i(my_x_manycore)
+    ,.my_y_i(my_y_manycore)
 
     ,.tx_notif_valid_i(tx_notif_valid)
     ,.tx_notif_ready_o(tx_notif_ready)
@@ -329,6 +334,54 @@ module gbp_pe
 
   logic                 ctrl_wb_done;
 
+  // One-entry input buffers for top-level start commands.  These remove
+  // combinational valid-to-ready paths from the top-level ports through the
+  // control subsystem.
+  logic                 sys_start_buf_valid_r;
+  logic [NODE_ID_W-1:0] sys_start_node_id_r;
+  logic                 sys_start_is_factor_r;
+  logic                 ctrl_sys_start_ready;
+
+  logic                 sys_range_start_buf_valid_r;
+  logic [NODE_ID_W-1:0] sys_range_start_base_node_id_r;
+  logic [15:0]          sys_range_start_count_r;
+  logic                 sys_range_start_is_factor_r;
+  logic                 ctrl_sys_range_start_ready;
+
+  assign sys_start_ready_o       = !sys_start_buf_valid_r;
+  assign sys_range_start_ready_o = !sys_range_start_buf_valid_r;
+
+  always_ff @(posedge clk_i) begin
+    if (reset_i) begin
+      sys_start_buf_valid_r           <= 1'b0;
+      sys_start_node_id_r             <= '0;
+      sys_start_is_factor_r           <= 1'b0;
+      sys_range_start_buf_valid_r     <= 1'b0;
+      sys_range_start_base_node_id_r  <= '0;
+      sys_range_start_count_r         <= '0;
+      sys_range_start_is_factor_r     <= 1'b0;
+    end else begin
+      if (sys_start_buf_valid_r && ctrl_sys_start_ready) begin
+        sys_start_buf_valid_r <= 1'b0;
+      end
+      if (!sys_start_buf_valid_r && sys_start_valid_i) begin
+        sys_start_buf_valid_r <= 1'b1;
+        sys_start_node_id_r   <= sys_start_node_id_i;
+        sys_start_is_factor_r <= sys_start_is_factor_i;
+      end
+
+      if (sys_range_start_buf_valid_r && ctrl_sys_range_start_ready) begin
+        sys_range_start_buf_valid_r <= 1'b0;
+      end
+      if (!sys_range_start_buf_valid_r && sys_range_start_valid_i) begin
+        sys_range_start_buf_valid_r    <= 1'b1;
+        sys_range_start_base_node_id_r <= sys_range_start_base_node_id_i;
+        sys_range_start_count_r        <= sys_range_start_count_i;
+        sys_range_start_is_factor_r    <= sys_range_start_is_factor_i;
+      end
+    end
+  end
+
   // Signals for reverse_index_lookup -> control_subsystem
   logic                 ri_affected_valid;
   logic [NODE_ID_W-1:0] ri_affected_local_id;
@@ -341,16 +394,15 @@ module gbp_pe
   ) u_control_subsystem (
     .clk(clk_i)
     ,.rst_n(rst_n)
-    ,.node_ready_i(ctrl_node_ready)
-    ,.start_valid_i(sys_start_valid_i)
-    ,.start_ready_o(sys_start_ready_o)
-    ,.start_node_id_i(sys_start_node_id_i)
-    ,.start_is_factor_i(sys_start_is_factor_i)
-    ,.range_start_valid_i(sys_range_start_valid_i)
-    ,.range_start_ready_o(sys_range_start_ready_o)
-    ,.range_start_base_node_id_i(sys_range_start_base_node_id_i)
-    ,.range_start_count_i(sys_range_start_count_i)
-    ,.range_start_is_factor_i(sys_range_start_is_factor_i)
+    ,.start_valid_i(sys_start_buf_valid_r)
+    ,.start_ready_o(ctrl_sys_start_ready)
+    ,.start_node_id_i(sys_start_node_id_r)
+    ,.start_is_factor_i(sys_start_is_factor_r)
+    ,.range_start_valid_i(sys_range_start_buf_valid_r)
+    ,.range_start_ready_o(ctrl_sys_range_start_ready)
+    ,.range_start_base_node_id_i(sys_range_start_base_node_id_r)
+    ,.range_start_count_i(sys_range_start_count_r)
+    ,.range_start_is_factor_i(sys_range_start_is_factor_r)
     ,.range_seed_busy_o(sys_range_seed_busy_o)
     ,.range_seed_done_o(sys_range_seed_done_o)
     ,.bitmap_wr_valid_i(sys_bitmap_wr_valid_i)
@@ -394,6 +446,7 @@ module gbp_pe
     ,.remote_base_consumer_node_id_i(fetch_remote_base_consumer_node_id)
     ,.remote_base_edge_idx_i(fetch_remote_base_edge_idx)
     ,.remote_base_addr_i(fetch_remote_base_addr)
+    ,.node_ready_i(ctrl_node_ready)
     ,.reset_valid_i(ctrl_reset_valid)
     ,.reset_node_id_i(ctrl_reset_node_id)
     ,.reset_is_factor_i(ctrl_reset_is_factor)
@@ -452,6 +505,22 @@ module gbp_pe
   logic [SPM_ADDR_W-1:0] fetch_spm_wr_addr;
   logic [BEAT_BITS-1:0] fetch_spm_wr_data;
   logic [WSTRB_W-1:0]   fetch_spm_wr_wstrb;
+
+  logic                 rx_fetch_resp_valid_mux;
+  logic                 rx_fetch_resp_is_factor_mux;
+  logic [STATE_WORDS_W-1:0] rx_fetch_resp_state_words_mux;
+  logic [data_width_p-1:0]  rx_fetch_resp_data_mux;
+  logic                 rx_fetch_resp_data_valid_mux;
+  logic                 rx_fetch_resp_last_mux;
+  logic                 rx_fetch_resp_done_valid_mux;
+  logic [TXN_ID_W-1:0]  rx_fetch_resp_txn_id_mux;
+  logic [NODE_ID_W-1:0] rx_fetch_resp_node_id_mux;
+  logic [NODE_ID_W-1:0] rx_fetch_resp_consumer_node_id_mux;
+
+  logic                 comp_done_valid;
+  logic [NODE_ID_W-1:0] comp_done_node_id;
+  logic                 comp_done_is_factor;
+  logic                 comp_batch_done;
 
   gbp_pe_fetch_subsystem u_fetch_subsystem (
     .clk(clk_i)
@@ -551,11 +620,6 @@ module gbp_pe
   logic [BEAT_BITS-1:0] comp_spm_wr_data;
   logic [WSTRB_W-1:0]   comp_spm_wr_wstrb;
 
-  logic                 comp_done_valid;
-  logic [NODE_ID_W-1:0] comp_done_node_id;
-  logic                 comp_done_is_factor;
-  logic                 comp_batch_done;
-
 `ifdef GBP_WHITEBOX_TEST
   wire wb_cmd_sel = wb_cmd_valid_i;
   assign comp_cmd_valid        = wb_cmd_sel ? wb_cmd_valid_i       : ctrl_cmd_valid;
@@ -596,17 +660,6 @@ module gbp_pe
   assign ctrl_wb_adj_neighbor_ys  = wb_cmd_adj_neighbor_ys_i;
 
   // Fetch Response injection mux (testbench simulates pull_server)
-  logic                 rx_fetch_resp_valid_mux;
-  logic                 rx_fetch_resp_is_factor_mux;
-  logic [STATE_WORDS_W-1:0] rx_fetch_resp_state_words_mux;
-  logic [data_width_p-1:0]  rx_fetch_resp_data_mux;
-  logic                 rx_fetch_resp_data_valid_mux;
-  logic                 rx_fetch_resp_last_mux;
-  logic                 rx_fetch_resp_done_valid_mux;
-  logic [TXN_ID_W-1:0]  rx_fetch_resp_txn_id_mux;
-  logic [NODE_ID_W-1:0] rx_fetch_resp_node_id_mux;
-  logic [NODE_ID_W-1:0] rx_fetch_resp_consumer_node_id_mux;
-
   assign rx_fetch_resp_valid_mux        = rx_fetch_resp_valid | wb_inject_fetch_resp_valid_i;
   assign rx_fetch_resp_is_factor_mux    = wb_inject_fetch_resp_valid_i ? 1'b0 : rx_fetch_resp_is_factor;
   assign rx_fetch_resp_state_words_mux  = wb_inject_fetch_resp_valid_i ? STATE_WORDS_W'(1) : rx_fetch_resp_state_words;
@@ -635,17 +688,6 @@ module gbp_pe
   assign ctrl_wb_adj_neighbor_ys  = ctrl_wb_adj_neighbor_ys_ctrl;
 
   // No injection in non-whitebox mode
-  logic                 rx_fetch_resp_valid_mux;
-  logic                 rx_fetch_resp_is_factor_mux;
-  logic [STATE_WORDS_W-1:0] rx_fetch_resp_state_words_mux;
-  logic [data_width_p-1:0]  rx_fetch_resp_data_mux;
-  logic                 rx_fetch_resp_data_valid_mux;
-  logic                 rx_fetch_resp_last_mux;
-  logic                 rx_fetch_resp_done_valid_mux;
-  logic [TXN_ID_W-1:0]  rx_fetch_resp_txn_id_mux;
-  logic [NODE_ID_W-1:0] rx_fetch_resp_node_id_mux;
-  logic [NODE_ID_W-1:0] rx_fetch_resp_consumer_node_id_mux;
-
   assign rx_fetch_resp_valid_mux        = rx_fetch_resp_valid;
   assign rx_fetch_resp_is_factor_mux    = rx_fetch_resp_is_factor;
   assign rx_fetch_resp_state_words_mux  = rx_fetch_resp_state_words;
@@ -754,6 +796,11 @@ module gbp_pe
   logic [MEM_CLIENTS-1:0][BEAT_BITS-1:0]  mem_wr_data;
   logic [MEM_CLIENTS-1:0][WSTRB_W-1:0]   mem_wr_wstrb;
 
+  logic                 ps_spm_rd_valid;
+  logic                 ps_spm_rd_ready;
+  logic [SPM_ADDR_W-1:0] ps_spm_rd_addr;
+  logic [BEAT_BITS-1:0]  ps_spm_rd_data;
+
   assign mem_rd_valid[0] = ctrl_spm_rd_valid;
   assign ctrl_spm_rd_ready = mem_rd_ready[0];
   assign mem_rd_addr[0]  = ctrl_spm_rd_addr;
@@ -806,15 +853,42 @@ module gbp_pe
   assign mem_wr_wstrb[6] = '0;
 
   // Client 7: external DMA / loader
+  // One-entry write buffer removes the top-level combinational path from
+  // dma_spm_wr_addr_i through SPM arbitration to dma_spm_wr_ready_o.
+  logic                   dma_spm_wr_buf_valid_r;
+  logic [SPM_ADDR_W-1:0]  dma_spm_wr_addr_r;
+  logic [BEAT_BITS-1:0]   dma_spm_wr_data_r;
+  logic [WSTRB_W-1:0]     dma_spm_wr_wstrb_r;
+
+  assign dma_spm_wr_ready_o = !dma_spm_wr_buf_valid_r;
+
+  always_ff @(posedge clk_i) begin
+    if (reset_i) begin
+      dma_spm_wr_buf_valid_r <= 1'b0;
+      dma_spm_wr_addr_r      <= '0;
+      dma_spm_wr_data_r      <= '0;
+      dma_spm_wr_wstrb_r     <= '0;
+    end else begin
+      if (dma_spm_wr_buf_valid_r && mem_wr_ready[7]) begin
+        dma_spm_wr_buf_valid_r <= 1'b0;
+      end
+      if (!dma_spm_wr_buf_valid_r && dma_spm_wr_valid_i) begin
+        dma_spm_wr_buf_valid_r <= 1'b1;
+        dma_spm_wr_addr_r      <= dma_spm_wr_addr_i;
+        dma_spm_wr_data_r      <= dma_spm_wr_data_i;
+        dma_spm_wr_wstrb_r     <= dma_spm_wr_wstrb_i;
+      end
+    end
+  end
+
   assign mem_rd_valid[7] = dma_spm_rd_valid_i;
   assign dma_spm_rd_ready_o = mem_rd_ready[7];
   assign mem_rd_addr[7] = dma_spm_rd_addr_i;
   assign dma_spm_rd_data_o = mem_rd_data[7];
-  assign mem_wr_valid[7] = dma_spm_wr_valid_i;
-  assign dma_spm_wr_ready_o = mem_wr_ready[7];
-  assign mem_wr_addr[7] = dma_spm_wr_addr_i;
-  assign mem_wr_data[7] = dma_spm_wr_data_i;
-  assign mem_wr_wstrb[7] = dma_spm_wr_wstrb_i;
+  assign mem_wr_valid[7] = dma_spm_wr_buf_valid_r;
+  assign mem_wr_addr[7] = dma_spm_wr_addr_r;
+  assign mem_wr_data[7] = dma_spm_wr_data_r;
+  assign mem_wr_wstrb[7] = dma_spm_wr_wstrb_r;
 
   // ========================================================================
   // Reverse Index Lookup (v3: Reverse CSR)
@@ -866,11 +940,6 @@ module gbp_pe
   // ========================================================================
   // Pull Server — serves FETCH_REQUEST from other PEs
   // ========================================================================
-  logic                 ps_spm_rd_valid;
-  logic                 ps_spm_rd_ready;
-  logic [SPM_ADDR_W-1:0] ps_spm_rd_addr;
-  logic [BEAT_BITS-1:0] ps_spm_rd_data;
-
   pull_server u_pull_server (
     .clk_i(clk_i)
     ,.rst_n_i(rst_n)

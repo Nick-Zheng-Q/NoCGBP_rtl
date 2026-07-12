@@ -48,6 +48,27 @@ module read_stream_engine
   logic        all_issued_r;
   logic        drain_r;
 
+  // AGU and output-path signals are declared before the sequential control
+  // block because DC requires declarations before use.
+  logic                  agu_start;
+  logic [SPM_ADDR_W-1:0] agu_base_addr;
+  logic [          15:0] agu_beat_count;
+  logic                  agu_addr_valid;
+  logic                  agu_addr_ready;
+  logic [SPM_ADDR_W-1:0] agu_addr;
+  logic                  agu_last_addr;
+  logic                  skid_valid_r;
+  logic [BEAT_BITS-1:0] skid_data_r;
+
+  // Outstanding request tracking.  The SPM arbiter returns read data one
+  // cycle after accepting a request, but its ready output is the response pulse,
+  // not a same-cycle accept signal.  Drive the request port from registers so
+  // spm_rd_ready_i cannot feed back into spm_rd_valid_o or spm_rd_addr_o.
+  logic                  rd_req_active_r;
+  logic                  rd_issue_valid_r;
+  logic                  rd_wait_resp_r;
+  logic [SPM_ADDR_W-1:0] issued_addr_r;
+
   assign desc_ready_o = ~active_r && ~drain_r;
 
   always_ff @(posedge clk_i) begin
@@ -69,7 +90,7 @@ module read_stream_engine
         if (agu_last_addr && agu_addr_ready) begin
           all_issued_r <= 1'b1;
         end
-        if (active_r && all_issued_r && !beat_valid_o) begin
+        if (active_r && all_issued_r && !rd_req_active_r && !beat_valid_o) begin
           active_r <= 1'b0;
           drain_r  <= 1'b1;
         end
@@ -80,13 +101,6 @@ module read_stream_engine
   // ------------------------------------------------------------------
   // AGU (beat-level addressing)
   // ------------------------------------------------------------------
-  logic                  agu_start;
-  logic [SPM_ADDR_W-1:0] agu_base_addr;
-  logic [          15:0] agu_beat_count;
-  logic                  agu_addr_valid;
-  logic                  agu_addr_ready;
-  logic [SPM_ADDR_W-1:0] agu_addr;
-  logic                  agu_last_addr;
 
   // AGU uses combinational desc_base_addr_i (stable from assembler's register)
   // instead of desc_base_r, to avoid the same-edge race condition.
@@ -119,47 +133,47 @@ module read_stream_engine
   // the same address if the arbiter does not return data in the following
   // cycle (e.g. due to round-robin contention).
 
-  // Outstanding request tracking
-  logic                  rd_req_active_r;
-  logic [SPM_ADDR_W-1:0] issued_addr_r;
-
-  // Response valid for the output stage.
+  // Response valid for the output stage.  Only the cycle after a request pulse
+  // is eligible to consume a response.  During that cycle rd_issue_valid_r is
+  // low, so the arbiter cannot accept the same request a second time.
   logic                  rsp_valid;
-  assign rsp_valid = spm_rd_ready_i & rd_req_active_r;
+  assign rsp_valid = spm_rd_ready_i & rd_wait_resp_r;
 
-  // We can accept a new response only when the output path has room.
-  // The skid buffer holds one beat; if a response is arriving this cycle
-  // and the consumer is not ready, the skid is needed for it.
+  // Start a new read only when no previous read is awaiting response and the
+  // one-entry output skid buffer has room.  Retries reuse issued_addr_r.
   logic can_issue_read;
-  assign can_issue_read = ~skid_valid_r & (~rsp_valid | beat_ready_i);
-
-  // If the previous request was not granted, retry the same address.
-  logic retrying;
-  assign retrying = rd_req_active_r & ~spm_rd_ready_i;
-
-  // We may start a new request when there is no outstanding request, or
-  // when the outstanding request is completing this cycle.
-  logic can_start_new;
-  assign can_start_new  = ~rd_req_active_r | spm_rd_ready_i;
-
-  assign spm_rd_valid_o = (agu_addr_valid & can_issue_read & can_start_new) | retrying;
-  assign spm_rd_addr_o  = retrying ? issued_addr_r : (agu_addr << BEAT_ADDR_SHIFT);
-
-  // Advance the AGU only when we actually issue a fresh request (not a retry).
   logic issue_new;
-  assign issue_new      = spm_rd_valid_o & ~retrying;
+  assign can_issue_read = ~skid_valid_r;
+  assign issue_new      = active_r & ~rd_req_active_r & agu_addr_valid & can_issue_read;
+
+  assign spm_rd_valid_o = rd_issue_valid_r;
+  assign spm_rd_addr_o  = issued_addr_r;
   assign agu_addr_ready = issue_new;
 
   always_ff @(posedge clk_i) begin
     if (!rst_n_i) begin
-      rd_req_active_r <= 1'b0;
-      issued_addr_r   <= '0;
+      rd_req_active_r  <= 1'b0;
+      rd_issue_valid_r <= 1'b0;
+      rd_wait_resp_r   <= 1'b0;
+      issued_addr_r    <= '0;
     end else begin
-      if (issue_new) begin
-        rd_req_active_r <= 1'b1;
-        issued_addr_r   <= agu_addr << BEAT_ADDR_SHIFT;
-      end else if (spm_rd_ready_i) begin
-        rd_req_active_r <= 1'b0;
+      // Request pulses are one cycle wide.  The following cycle waits for the
+      // arbiter response with valid deasserted to avoid duplicate accepts.
+      if (rd_issue_valid_r) begin
+        rd_issue_valid_r <= 1'b0;
+        rd_wait_resp_r   <= 1'b1;
+      end else if (rd_wait_resp_r) begin
+        if (spm_rd_ready_i) begin
+          rd_req_active_r <= 1'b0;
+          rd_wait_resp_r  <= 1'b0;
+        end else begin
+          rd_issue_valid_r <= 1'b1;
+          rd_wait_resp_r   <= 1'b0;
+        end
+      end else if (issue_new) begin
+        rd_req_active_r  <= 1'b1;
+        rd_issue_valid_r <= 1'b1;
+        issued_addr_r    <= agu_addr << BEAT_ADDR_SHIFT;
       end
     end
   end
@@ -167,8 +181,6 @@ module read_stream_engine
   // ------------------------------------------------------------------
   // Skid buffer (1-entry) — holds beat when beat_ready_i is low
   // ------------------------------------------------------------------
-  logic skid_valid_r;
-  logic [BEAT_BITS-1:0] skid_data_r;
 
   always_ff @(posedge clk_i) begin
     if (!rst_n_i) begin

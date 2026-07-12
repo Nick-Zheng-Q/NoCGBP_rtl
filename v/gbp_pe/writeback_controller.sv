@@ -59,9 +59,15 @@ module writeback_controller
   logic [1:0] state_r;
   logic [1:0] state_next;
 
-  // Latched node info
+  // Latched node info and adjacency snapshot.  Outputs are driven from these
+  // registers instead of directly muxing the adjacency input arrays.
   logic [NODE_ID_W-1:0] node_id_r;
   logic                  is_factor_r;
+  logic [ADJ_COUNT_W-1:0] adj_count_r;
+  logic [MAX_ADJ_COUNT-1:0][NODE_ID_W-1:0] adj_neighbor_ids_r;
+  logic [MAX_ADJ_COUNT-1:0][X_CORD_W-1:0]  adj_neighbor_xs_r;
+  logic [MAX_ADJ_COUNT-1:0][Y_CORD_W-1:0]  adj_neighbor_ys_r;
+  logic [MAX_ADJ_COUNT-1:0]                 adj_is_local_r;
 
   // Scan counter
   logic [ADJ_COUNT_W-1:0] adj_idx_r;
@@ -70,18 +76,20 @@ module writeback_controller
   // Output assignments
   assign tx_notif_valid_o = (state_r == S_SEND);
   assign tx_notif_source_node_id_o = node_id_r;
-  assign tx_notif_target_node_id_o = adj_neighbor_ids_i[adj_idx_r];
+  assign tx_notif_target_node_id_o = adj_neighbor_ids_r[adj_idx_r];
   assign tx_notif_is_factor_o = is_factor_r;
-  assign tx_notif_target_x_o = adj_neighbor_xs_i[adj_idx_r];
-  assign tx_notif_target_y_o = adj_neighbor_ys_i[adj_idx_r];
+  assign tx_notif_target_x_o = adj_neighbor_xs_r[adj_idx_r];
+  assign tx_notif_target_y_o = adj_neighbor_ys_r[adj_idx_r];
 
+  // Keep reset as a same-cycle pulse with done_valid_i; downstream logic and
+  // existing tests depend on this timing.
   assign reset_valid_o = done_valid_i && (state_r == S_IDLE);
   assign reset_node_id_o = done_node_id_i;
   assign reset_is_factor_o = done_is_factor_i;
 
   assign wb_done_o = (state_r == S_DONE);
-  assign local_affected_valid_o = (state_r == S_SEND) && adj_is_local_i[adj_idx_r];
-  assign local_affected_node_id_o = adj_neighbor_ids_i[adj_idx_r];
+  assign local_affected_valid_o = (state_r == S_SEND) && adj_is_local_r[adj_idx_r];
+  assign local_affected_node_id_o = adj_neighbor_ids_r[adj_idx_r];
 
   // Sequential: adj_idx_r
   always_ff @(posedge clk_i) begin
@@ -112,13 +120,13 @@ module writeback_controller
         end
       end
       S_SEND: begin
-        if (adj_is_local_i[adj_idx_r]) begin
-          if (adj_idx_r != adj_count_i - 1) begin
+        if (adj_is_local_r[adj_idx_r]) begin
+          if (adj_idx_r != adj_count_r - 1) begin
             adj_idx_next = adj_idx_r + 1;
           end
         end else begin
           if (tx_notif_ready_i) begin
-            if (adj_idx_r != adj_count_i - 1) begin
+            if (adj_idx_r != adj_count_r - 1) begin
               adj_idx_next = adj_idx_r + 1;
             end
           end
@@ -134,11 +142,21 @@ module writeback_controller
       state_r <= S_IDLE;
       node_id_r <= '0;
       is_factor_r <= 1'b0;
+      adj_count_r <= '0;
+      adj_neighbor_ids_r <= '0;
+      adj_neighbor_xs_r <= '0;
+      adj_neighbor_ys_r <= '0;
+      adj_is_local_r <= '0;
     end else begin
       state_r <= state_next;
       if (done_valid_i && (state_r == S_IDLE)) begin
         node_id_r <= done_node_id_i;
         is_factor_r <= done_is_factor_i;
+        adj_count_r <= adj_count_i;
+        adj_neighbor_ids_r <= adj_neighbor_ids_i;
+        adj_neighbor_xs_r <= adj_neighbor_xs_i;
+        adj_neighbor_ys_r <= adj_neighbor_ys_i;
+        adj_is_local_r <= adj_is_local_i;
       end
     end
   end
@@ -163,15 +181,15 @@ module writeback_controller
         end
       end
       S_SEND: begin
-        if (adj_is_local_i[adj_idx_r]) begin
-          if (adj_idx_r == adj_count_i - 1) begin
+        if (adj_is_local_r[adj_idx_r]) begin
+          if (adj_idx_r == adj_count_r - 1) begin
             state_next = S_DONE;
           end else begin
             state_next = S_SEND;
           end
         end else begin
           if (tx_notif_ready_i) begin
-            if (adj_idx_r == adj_count_i - 1) begin
+            if (adj_idx_r == adj_count_r - 1) begin
               state_next = S_DONE;
             end else begin
               state_next = S_SEND;

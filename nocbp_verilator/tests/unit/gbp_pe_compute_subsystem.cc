@@ -41,7 +41,7 @@ static void clear_msg_bases(Vgbp_pe_compute_subsystem_top* d) {
 }
 
 static void set_msg_base(Vgbp_pe_compute_subsystem_top* d, int slot, uint32_t addr) {
-  const int SPM_ADDR_W = 18;
+  const int SPM_ADDR_W = 14;
   int bit = slot * SPM_ADDR_W;
   int word = bit / 32;
   int shift = bit % 32;

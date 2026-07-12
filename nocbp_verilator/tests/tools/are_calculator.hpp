@@ -81,12 +81,12 @@ struct Landmark {
 inline NodeHeader decode_node_header(uint32_t lo, uint32_t hi) {
   uint64_t h = (uint64_t)hi << 32 | (uint64_t)lo;
   NodeHeader hdr;
-  hdr.node_id    = (h >> 0)  & 0x3FF;
-  hdr.dof        = (h >> 10) & 0xF;
-  hdr.adj_count  = (h >> 14) & 0xF;
-  hdr.adj_base   = (h >> 18) & 0x3FFFF;
-  hdr.state_base = (h >> 36) & 0x3FFFF;
-  hdr.state_words = (h >> 54) & 0x1FF;
+  hdr.node_id    = (h >> 0)  & 0x7FF;
+  hdr.dof        = (h >> 11) & 0xF;
+  hdr.adj_count  = (h >> 15) & 0xF;
+  hdr.adj_base   = (h >> 19) & 0x3FFF;
+  hdr.state_base = (h >> 33) & 0x3FFF;
+  hdr.state_words = (h >> 47) & 0x1FF;
   return hdr;
 }
 

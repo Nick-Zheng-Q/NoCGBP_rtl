@@ -59,6 +59,53 @@ module operand_window
   assign offset2 = E(d_i) + d_i * d_o;
   assign offset3 = 2 * E(d_i) + d_i * d_o;
 
+
+  function automatic logic [5:0] lio_dense_index(
+    input logic [6:0] rel,
+    input logic [2:0] dim_o
+  );
+    case (dim_o)
+      3'd1: begin
+        // Column count 1: dense index = row * 6.
+        case (rel[2:0])
+          3'd0: lio_dense_index = 6'd0;
+          3'd1: lio_dense_index = 6'd6;
+          3'd2: lio_dense_index = 6'd12;
+          3'd3: lio_dense_index = 6'd18;
+          3'd4: lio_dense_index = 6'd24;
+          default: lio_dense_index = 6'd30;
+        endcase
+      end
+      3'd3: begin
+        // Column count 3: map packed row-major d_i x 3 into 6-column dense rows.
+        case (rel[4:0])
+          5'd0:  lio_dense_index = 6'd0;
+          5'd1:  lio_dense_index = 6'd1;
+          5'd2:  lio_dense_index = 6'd2;
+          5'd3:  lio_dense_index = 6'd6;
+          5'd4:  lio_dense_index = 6'd7;
+          5'd5:  lio_dense_index = 6'd8;
+          5'd6:  lio_dense_index = 6'd12;
+          5'd7:  lio_dense_index = 6'd13;
+          5'd8:  lio_dense_index = 6'd14;
+          5'd9:  lio_dense_index = 6'd18;
+          5'd10: lio_dense_index = 6'd19;
+          5'd11: lio_dense_index = 6'd20;
+          5'd12: lio_dense_index = 6'd24;
+          5'd13: lio_dense_index = 6'd25;
+          5'd14: lio_dense_index = 6'd26;
+          5'd15: lio_dense_index = 6'd30;
+          5'd16: lio_dense_index = 6'd31;
+          default: lio_dense_index = 6'd32;
+        endcase
+      end
+      default: begin
+        // Column count 6: already dense row-major with 6-column stride.
+        lio_dense_index = rel[5:0];
+      end
+    endcase
+  endfunction
+
   // ----------------------------------------------------------
   // Scalar position counter (tracks position across beats)
   // ----------------------------------------------------------
@@ -143,7 +190,7 @@ module operand_window
         end else if (abs_idx[i] < offset2) begin
           // L_io stream is row-major d_i x d_o; store into max-size dense buffer
           // with GBP_MAX_VAR_DIM row stride.
-          L_io_r[(rel1[i] / d_o) * GBP_MAX_VAR_DIM + (rel1[i] % d_o)] <= load_data_flat_i[i*32 +: 32];
+          L_io_r[lio_dense_index(rel1[i], d_o)] <= load_data_flat_i[i*32 +: 32];
         end else if (abs_idx[i] < offset3) begin
           if (rel2[i] < d_i)
             old_eta_r[rel2[i][2:0]] <= load_data_flat_i[i*32 +: 32];

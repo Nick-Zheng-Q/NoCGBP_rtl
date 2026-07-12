@@ -12,9 +12,6 @@ module gbp_pe_control_subsystem_top (
     , input logic        adj_ready_i
     , input logic        local_ready_i
 
-    // Node readiness from fetch subsystem (test-controlled)
-    , input logic [gbp_pkg::NUM_NODES_PER_PE-1:0] node_ready_i
-
     // External start instruction
     , input logic        start_valid_i
     , output logic       start_ready_o
@@ -110,7 +107,6 @@ module gbp_pe_control_subsystem_top (
   ) u_dut (
     .clk(clk)
     ,.rst_n(rst_n)
-    ,.node_ready_i(node_ready_i)
     ,.start_valid_i(start_valid_i)
     ,.start_ready_o(start_ready_o)
     ,.start_node_id_i(start_node_id_i)
@@ -147,6 +143,7 @@ module gbp_pe_control_subsystem_top (
     ,.remote_base_consumer_node_id_i((last_start_node_r != '0) ? last_start_node_r : comp_cmd_node_id_o)
     ,.remote_base_edge_idx_i(adj_edge_idx_o)
     ,.remote_base_addr_i(gbp_pkg::SPM_ADDR_W'(gbp_pkg::STAGING_BASE_WORD))
+    ,.node_ready_i({gbp_pkg::NUM_NODES_PER_PE{1'b1}})
     ,.affected_valid_i(1'b0)
     ,.affected_local_id_i('0)
     ,.reset_valid_i(wb_done_i)
@@ -174,7 +171,7 @@ module gbp_pe_control_subsystem_top (
   assign phase_factor_first_o = u_dut.u_phase_controller.phase_factor_first_o;
   assign phase_switch_pulse_o = u_dut.u_phase_controller.phase_switch_pulse_o;
   assign no_schedulable_nodes_o = u_dut.u_node_scheduler.no_schedulable_nodes_o;
-  assign visited_mask_o = u_dut.u_phase_controller.visited_mask_o;
+  assign visited_mask_o = '0;
   assign debug_spm_rd_addr_o = spm_rd_addr;
   assign debug_sched_node_id_o = u_dut.u_node_scheduler.sched_node_id_o;
   assign remote_base_valid = adj_valid_o && !adj_is_local_o;

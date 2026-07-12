@@ -51,6 +51,23 @@ module write_stream_engine
   logic all_words_received_r;
   logic all_beats_written_r;
 
+  // Signals declared before the sequential control block because DC requires
+  // declarations before use.
+  logic [WORDS_PER_BEAT-1:0][FP32_W-1:0] beat_assembler_r;
+  logic [WORD_IDX_W-1:0]                 word_idx_r;
+  logic [15:0]                           word_cnt_r;
+  logic                                  beat_full;
+  logic                                  partial_beat_trigger;
+  logic                                  write_pending_r;
+  logic                                  agu_start;
+  logic [SPM_ADDR_W-1:0]                 agu_base_addr;
+  logic [15:0]                           agu_beat_count;
+  logic                                  agu_addr_valid;
+  logic                                  agu_addr_ready;
+  logic [SPM_ADDR_W-1:0]                 agu_addr;
+  logic                                  agu_last_addr;
+  logic                                  agu_start_r;
+
   assign desc_ready_o = ~active_r;
 
   always_ff @(posedge clk_i) begin
@@ -83,11 +100,6 @@ module write_stream_engine
   // ------------------------------------------------------------------
   // Word assembler (32b → 64b)
   // ------------------------------------------------------------------
-  logic [WORDS_PER_BEAT-1:0][FP32_W-1:0] beat_assembler_r;
-  logic [WORD_IDX_W-1:0]                 word_idx_r;
-  logic [15:0]                           word_cnt_r;
-  logic                                  beat_full;
-  logic                                  partial_beat_trigger;
 
   assign word_ready_o = active_r && ~all_words_received_r && !write_pending_r;
 
@@ -123,7 +135,6 @@ module write_stream_engine
   // ------------------------------------------------------------------
   // Write-pending flag (one per beat)
   // ------------------------------------------------------------------
-  logic write_pending_r;
   always_ff @(posedge clk_i) begin
     if (!rst_n_i) begin
       write_pending_r <= 1'b0;
@@ -153,19 +164,10 @@ module write_stream_engine
   // avoids a Verilator evaluation-order race where the AGU could latch
   // a stale combinational word_count_i in the same cycle that the
   // descriptor is accepted.
-  logic                 agu_start;
-  logic [SPM_ADDR_W-1:0] agu_base_addr;
-  logic [15:0]          agu_beat_count;
-  logic                 agu_addr_valid;
-  logic                 agu_addr_ready;
-  logic [SPM_ADDR_W-1:0] agu_addr;
-  logic                 agu_last_addr;
-
   assign agu_start      = desc_valid_i && desc_ready_o;
   assign agu_base_addr  = desc_base_addr_i >> BEAT_ADDR_SHIFT;
   assign agu_beat_count = (desc_count_r + WORDS_PER_BEAT[15:0] - 16'd1) >> BEAT_ADDR_SHIFT;
 
-  logic agu_start_r;
   always_ff @(posedge clk_i) begin
     if (!rst_n_i) begin
       agu_start_r <= 1'b0;

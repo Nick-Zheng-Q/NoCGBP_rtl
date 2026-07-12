@@ -1,10 +1,12 @@
 // node_scheduler
-// Bitmap scheduler for autonomous GBP PE execution.
+// Scheduler for autonomous GBP PE execution.
 //
-// Work source is not a FIFO.  Notifications set compact variable/factor
-// pending bits.  The scheduler round-robins over the current phase bitmap and
-// holds one selected node on a ready/valid output until the control pipeline
-// accepts it.
+// The scheduler keeps compact valid/computed/in-fifo bit tables for local
+// variable and factor nodes.  A small round-robin scanner checks one node per
+// cycle in the active phase.  When a valid node has not been computed in the
+// active phase and is not already queued, the node is pushed into a ready FIFO.
+// The compute/control pipeline then consumes nodes from the explicit FIFO first
+// and the ready FIFO second.
 
 module node_scheduler #(
     parameter int NUM_NODES = gbp_pkg::NUM_NODES_PER_PE,
@@ -13,7 +15,10 @@ module node_scheduler #(
     parameter int LOCAL_FAC_CAP = gbp_pkg::LOCAL_FAC_CAP,
     parameter int VAR_NODE_BASE = gbp_pkg::VAR_NODE_BASE,
     parameter int FAC_NODE_BASE = gbp_pkg::FAC_NODE_BASE,
-    parameter int PENDING_Q_DEPTH = 16
+    parameter int PENDING_Q_DEPTH = 16,
+    // Kept for interface compatibility.  The implementation checks one node
+    // per cycle regardless of this value.
+    parameter int SCHED_SCAN_COUNT = 1
 )(
     input  logic clk_i,
     input  logic rst_n_i,
@@ -21,23 +26,12 @@ module node_scheduler #(
     input  logic phase_factor_first_i,
     input  logic phase_switch_i,
 
-    // Legacy inputs kept for existing wrappers.  node_ready_i can still seed
-    // autonomous work in non-explicit tests; visited_mask_i is ignored because
-    // this module owns the compact visited bitmaps.
-    input  logic [NUM_NODES-1:0] node_ready_i,
-    input  logic [NUM_NODES-1:0] visited_mask_i,
-
-    // Affected node notification or explicit start.  affected_is_factor_i is
-    // used when the node id is outside the fixed var/factor ranges.
     input  logic                 affected_valid_i,
     output logic                 affected_ready_o,
     input  logic [NODE_ID_W-1:0] affected_local_id_i,
     input  logic                 affected_is_factor_i,
-    input  logic                 affected_force_legacy_i,
+    input  logic                 affected_force_fifo_i,
 
-    // Bitmap chunk write.  Bitmap indices are compact local slots:
-    //   var bit i -> local node id VAR_NODE_BASE + i
-    //   fac bit i -> local node id FAC_NODE_BASE + i
     input  logic                 bitmap_wr_valid_i,
     output logic                 bitmap_wr_ready_o,
     input  logic                 bitmap_wr_is_factor_i,
@@ -58,229 +52,320 @@ module node_scheduler #(
 
   localparam int VAR_IDX_W = (LOCAL_VAR_CAP <= 1) ? 1 : $clog2(LOCAL_VAR_CAP);
   localparam int FAC_IDX_W = (LOCAL_FAC_CAP <= 1) ? 1 : $clog2(LOCAL_FAC_CAP);
+  localparam int FIFO_DEPTH_SAFE = (PENDING_Q_DEPTH < 1) ? 1 : PENDING_Q_DEPTH;
+  localparam int FIFO_IDX_W = (FIFO_DEPTH_SAFE <= 1) ? 1 : $clog2(FIFO_DEPTH_SAFE);
+  localparam int FIFO_COUNT_W = $clog2(FIFO_DEPTH_SAFE + 1);
+  localparam int VAR_SCAN_COUNT_W = $clog2(LOCAL_VAR_CAP + 1);
+  localparam int FAC_SCAN_COUNT_W = $clog2(LOCAL_FAC_CAP + 1);
 
-  logic [LOCAL_VAR_CAP-1:0] var_valid_r, var_current_pending_r, var_next_pending_r;
-  logic [LOCAL_FAC_CAP-1:0] fac_valid_r, fac_current_pending_r, fac_next_pending_r;
-  logic [NUM_NODES-1:0] legacy_pending_r;
-  logic [NUM_NODES-1:0] legacy_is_factor_r;
-  logic [VAR_IDX_W-1:0] var_rr_r;
-  logic [FAC_IDX_W-1:0] fac_rr_r;
+  logic [LOCAL_VAR_CAP-1:0] var_valid_r;
+  logic [LOCAL_VAR_CAP-1:0] var_computed_epoch_r;
+  logic [LOCAL_VAR_CAP-1:0] var_in_fifo_r;
+  logic [LOCAL_FAC_CAP-1:0] fac_valid_r;
+  logic [LOCAL_FAC_CAP-1:0] fac_computed_epoch_r;
+  logic [LOCAL_FAC_CAP-1:0] fac_in_fifo_r;
+  logic var_epoch_r;
+  logic fac_epoch_r;
+  logic [VAR_IDX_W-1:0] var_scan_idx_r;
+  logic [FAC_IDX_W-1:0] fac_scan_idx_r;
+  logic [VAR_SCAN_COUNT_W-1:0] var_scan_count_r;
+  logic [FAC_SCAN_COUNT_W-1:0] fac_scan_count_r;
+  logic [VAR_SCAN_COUNT_W-1:0] var_valid_count_r;
+  logic [FAC_SCAN_COUNT_W-1:0] fac_valid_count_r;
+
+  logic [FIFO_DEPTH_SAFE-1:0][NODE_ID_W-1:0] explicit_node_id_r;
+  logic [FIFO_DEPTH_SAFE-1:0] explicit_is_factor_r;
+  logic [FIFO_IDX_W-1:0] explicit_head_r, explicit_tail_r;
+  logic [FIFO_COUNT_W-1:0] explicit_count_r;
+
+  logic [FIFO_DEPTH_SAFE-1:0][NODE_ID_W-1:0] ready_node_id_r;
+  logic [FIFO_DEPTH_SAFE-1:0] ready_is_factor_r;
+  logic [FIFO_IDX_W-1:0] ready_head_r, ready_tail_r;
+  logic [FIFO_COUNT_W-1:0] ready_count_r;
+
+  logic phase_switch_r;
+  wire phase_switch_edge_w = phase_switch_i && !phase_switch_r;
+
+  wire explicit_empty_w = (explicit_count_r == '0);
+  wire explicit_full_w  = (explicit_count_r == FIFO_COUNT_W'(FIFO_DEPTH_SAFE));
+  wire ready_empty_w = (ready_count_r == '0);
+  wire ready_full_w  = (ready_count_r == FIFO_COUNT_W'(FIFO_DEPTH_SAFE));
+
+  wire [FIFO_IDX_W-1:0] explicit_head_next_w =
+      (explicit_head_r == FIFO_IDX_W'(FIFO_DEPTH_SAFE - 1)) ? '0 : (explicit_head_r + 1'b1);
+  wire [FIFO_IDX_W-1:0] explicit_tail_next_w =
+      (explicit_tail_r == FIFO_IDX_W'(FIFO_DEPTH_SAFE - 1)) ? '0 : (explicit_tail_r + 1'b1);
+  wire [FIFO_IDX_W-1:0] ready_head_next_w =
+      (ready_head_r == FIFO_IDX_W'(FIFO_DEPTH_SAFE - 1)) ? '0 : (ready_head_r + 1'b1);
+  wire [FIFO_IDX_W-1:0] ready_tail_next_w =
+      (ready_tail_r == FIFO_IDX_W'(FIFO_DEPTH_SAFE - 1)) ? '0 : (ready_tail_r + 1'b1);
 
   wire affected_is_var_range_w = (affected_local_id_i >= NODE_ID_W'(VAR_NODE_BASE))
                               && (affected_local_id_i <  NODE_ID_W'(FAC_NODE_BASE));
   wire affected_is_fac_range_w = (affected_local_id_i >= NODE_ID_W'(FAC_NODE_BASE));
   wire [VAR_IDX_W-1:0] affected_var_idx_w = VAR_IDX_W'(affected_local_id_i - NODE_ID_W'(VAR_NODE_BASE));
   wire [FAC_IDX_W-1:0] affected_fac_idx_w = FAC_IDX_W'(affected_local_id_i - NODE_ID_W'(FAC_NODE_BASE));
+
+  wire selected_from_explicit_w = !explicit_empty_w;
+  wire selected_from_ready_w = explicit_empty_w && !ready_empty_w;
+  wire selected_found_w = selected_from_explicit_w || selected_from_ready_w;
+  wire selected_is_factor_w = selected_from_explicit_w ? explicit_is_factor_r[explicit_head_r]
+                                                       : ready_is_factor_r[ready_head_r];
+  wire [NODE_ID_W-1:0] selected_node_w = selected_from_explicit_w ? explicit_node_id_r[explicit_head_r]
+                                                                  : ready_node_id_r[ready_head_r];
   wire accept_w = sched_valid_o && sched_ready_i;
-  logic phase_switch_r;
-  wire phase_switch_edge_w = phase_switch_i && !phase_switch_r;
+  wire pop_explicit_w = accept_w && selected_from_explicit_w;
+  wire pop_ready_w = accept_w && !selected_from_explicit_w && selected_from_ready_w;
 
-  assign affected_ready_o = 1'b1;
-  assign bitmap_wr_ready_o = 1'b1;
+  logic seed_active_r;
+  logic seed_is_factor_r;
+  logic seed_next_r;
+  logic [7:0] seed_chunk_idx_r;
+  logic [63:0] seed_data_r;
+  logic [63:0] seed_mask_r;
+  logic [5:0] seed_bit_idx_r;
 
-  logic [VAR_IDX_W-1:0] rr_var_selected;
-  logic                 rr_var_found;
-  logic [FAC_IDX_W-1:0] rr_fac_selected;
-  logic                 rr_fac_found;
-  logic [NODE_ID_W-1:0] rr_legacy_selected;
-  logic                 rr_legacy_found;
+  assign affected_ready_o = !explicit_full_w;
+  assign bitmap_wr_ready_o = !seed_active_r;
 
-  always_comb begin
-    rr_var_selected = '0;
-    rr_var_found = 1'b0;
-    for (int i = 0; i < LOCAL_VAR_CAP; i++) begin
-      logic [VAR_IDX_W-1:0] idx;
-      int unsigned sum;
-      sum = int'(var_rr_r) + i;
-      if (sum >= LOCAL_VAR_CAP) begin
-        idx = VAR_IDX_W'(sum - LOCAL_VAR_CAP);
-      end else begin
-        idx = VAR_IDX_W'(sum);
-      end
-      if (!rr_var_found && var_valid_r[idx] && var_current_pending_r[idx]
-          && !(accept_w && !sched_is_factor_o
-               && (sched_node_id_o == (NODE_ID_W'(VAR_NODE_BASE) + NODE_ID_W'(idx))))) begin
-        rr_var_found = 1'b1;
-        rr_var_selected = idx;
-      end
-    end
-  end
+  wire scan_var_w = !phase_factor_first_i && !ready_full_w && !seed_active_r;
+  wire scan_fac_w =  phase_factor_first_i && !ready_full_w && !seed_active_r;
+  wire var_scan_candidate_w = scan_var_w
+                            && var_valid_r[var_scan_idx_r]
+                            && (var_computed_epoch_r[var_scan_idx_r] != var_epoch_r)
+                            && !var_in_fifo_r[var_scan_idx_r];
+  wire fac_scan_candidate_w = scan_fac_w
+                            && fac_valid_r[fac_scan_idx_r]
+                            && (fac_computed_epoch_r[fac_scan_idx_r] != fac_epoch_r)
+                            && !fac_in_fifo_r[fac_scan_idx_r];
+  wire scan_push_w = var_scan_candidate_w || fac_scan_candidate_w;
 
-  always_comb begin
-    rr_fac_selected = '0;
-    rr_fac_found = 1'b0;
-    for (int i = 0; i < LOCAL_FAC_CAP; i++) begin
-      logic [FAC_IDX_W-1:0] idx;
-      int unsigned sum;
-      sum = int'(fac_rr_r) + i;
-      if (sum >= LOCAL_FAC_CAP) begin
-        idx = FAC_IDX_W'(sum - LOCAL_FAC_CAP);
-      end else begin
-        idx = FAC_IDX_W'(sum);
-      end
-      if (!rr_fac_found && fac_valid_r[idx] && fac_current_pending_r[idx]
-          && !(accept_w && sched_is_factor_o
-               && (sched_node_id_o == (NODE_ID_W'(FAC_NODE_BASE) + NODE_ID_W'(idx))))) begin
-        rr_fac_found = 1'b1;
-        rr_fac_selected = idx;
-      end
-    end
-  end
+  wire var_scan_done_w = (var_scan_count_r >= VAR_SCAN_COUNT_W'(LOCAL_VAR_CAP));
+  wire fac_scan_done_w = (fac_scan_count_r >= FAC_SCAN_COUNT_W'(LOCAL_FAC_CAP));
 
-
-  always_comb begin
-    rr_legacy_selected = '0;
-    rr_legacy_found = 1'b0;
-    for (int i = 0; i < NUM_NODES; i++) begin
-      if (!rr_legacy_found && legacy_pending_r[i]
-          && !(accept_w && (sched_node_id_o == NODE_ID_W'(i)))) begin
-        rr_legacy_found = 1'b1;
-        rr_legacy_selected = NODE_ID_W'(i);
-      end
-    end
-  end
-
-  wire selected_found_w = rr_legacy_found || (phase_factor_first_i ? rr_fac_found : rr_var_found);
-  wire [NODE_ID_W-1:0] selected_node_w = rr_legacy_found
-      ? rr_legacy_selected
-      : (phase_factor_first_i
-          ? (NODE_ID_W'(FAC_NODE_BASE) + NODE_ID_W'(rr_fac_selected))
-          : (NODE_ID_W'(VAR_NODE_BASE) + NODE_ID_W'(rr_var_selected)));
-  wire selected_is_factor_w = rr_legacy_found ? legacy_is_factor_r[rr_legacy_selected]
-                                               : phase_factor_first_i;
-
-  // The old overflow output now reports invalid affected ids.
-  always_ff @(posedge clk_i) begin
-    if (!rst_n_i) begin
-      pending_q_overflow_o <= 1'b0;
-    end else if (affected_valid_i && !affected_is_var_range_w && !affected_is_fac_range_w) begin
-      pending_q_overflow_o <= 1'b1;
-    end
-  end
+  assign sched_valid_o = selected_found_w;
+  assign sched_node_id_o = selected_node_w;
+  assign sched_is_factor_o = selected_is_factor_w;
+  assign no_schedulable_nodes_o = !selected_found_w
+                               && (phase_factor_first_i
+                                   ? ((fac_valid_count_r == '0) || fac_scan_done_w)
+                                   : ((var_valid_count_r == '0) || var_scan_done_w));
+  assign has_any_pending_o = selected_found_w || scan_push_w || seed_active_r
+                          || (phase_factor_first_i
+                              ? ((fac_valid_count_r != '0) && !fac_scan_done_w)
+                              : ((var_valid_count_r != '0) && !var_scan_done_w));
 
   always_ff @(posedge clk_i) begin
     if (!rst_n_i) begin
       var_valid_r <= '0;
-      var_current_pending_r <= '0;
-      var_next_pending_r <= '0;
+      var_computed_epoch_r <= '0;
+      var_in_fifo_r <= '0;
       fac_valid_r <= '0;
-      fac_current_pending_r <= '0;
-      fac_next_pending_r <= '0;
-      legacy_pending_r <= '0;
-      legacy_is_factor_r <= '0;
-      var_rr_r <= '0;
-      fac_rr_r <= '0;
+      fac_computed_epoch_r <= '0;
+      fac_in_fifo_r <= '0;
+      var_epoch_r <= 1'b1;
+      fac_epoch_r <= 1'b1;
+      var_scan_idx_r <= '0;
+      fac_scan_idx_r <= '0;
+      var_scan_count_r <= '0;
+      fac_scan_count_r <= '0;
+      var_valid_count_r <= '0;
+      fac_valid_count_r <= '0;
+      explicit_node_id_r <= '0;
+      explicit_is_factor_r <= '0;
+      explicit_head_r <= '0;
+      explicit_tail_r <= '0;
+      explicit_count_r <= '0;
+      ready_node_id_r <= '0;
+      ready_is_factor_r <= '0;
+      ready_head_r <= '0;
+      ready_tail_r <= '0;
+      ready_count_r <= '0;
       phase_switch_r <= 1'b0;
-      sched_valid_o <= 1'b0;
-      sched_node_id_o <= '0;
-      sched_is_factor_o <= 1'b0;
+      seed_active_r <= 1'b0;
+      seed_is_factor_r <= 1'b0;
+      seed_next_r <= 1'b0;
+      seed_chunk_idx_r <= '0;
+      seed_data_r <= '0;
+      seed_mask_r <= '0;
+      seed_bit_idx_r <= '0;
+      pending_q_overflow_o <= 1'b0;
     end else begin
+      logic [FIFO_COUNT_W-1:0] explicit_count_next;
+      logic [FIFO_COUNT_W-1:0] ready_count_next;
+      logic ready_push;
+      logic [NODE_ID_W-1:0] ready_push_node;
+      logic ready_push_is_factor;
+
+      explicit_count_next = explicit_count_r;
+      ready_count_next = ready_count_r;
+      ready_push = 1'b0;
+      ready_push_node = '0;
+      ready_push_is_factor = 1'b0;
       phase_switch_r <= phase_switch_i;
 
       if (phase_switch_edge_w) begin
         if (phase_factor_first_i) begin
-          // Leaving factor phase; make variable notifications visible.
-          var_current_pending_r <= var_current_pending_r | var_next_pending_r;
-          var_next_pending_r <= '0;
+          var_epoch_r <= ~var_epoch_r;
+          var_scan_idx_r <= '0;
+          var_scan_count_r <= '0;
+          var_in_fifo_r <= '0;
+          ready_head_r <= '0;
+          ready_tail_r <= '0;
+          ready_count_next = '0;
         end else begin
-          // Leaving variable phase; make factor notifications visible.
-          fac_current_pending_r <= fac_current_pending_r | fac_next_pending_r;
-          fac_next_pending_r <= '0;
+          fac_epoch_r <= ~fac_epoch_r;
+          fac_scan_idx_r <= '0;
+          fac_scan_count_r <= '0;
+          fac_in_fifo_r <= '0;
+          ready_head_r <= '0;
+          ready_tail_r <= '0;
+          ready_count_next = '0;
         end
       end
 
-      if (accept_w) begin
-        if (legacy_pending_r[sched_node_id_o]) begin
-          legacy_pending_r[sched_node_id_o] <= 1'b0;
-        end else if (sched_node_id_o >= NODE_ID_W'(FAC_NODE_BASE)) begin
-          fac_current_pending_r[FAC_IDX_W'(sched_node_id_o - NODE_ID_W'(FAC_NODE_BASE))] <= 1'b0;
-        end else if (sched_node_id_o >= NODE_ID_W'(VAR_NODE_BASE)) begin
-          var_current_pending_r[VAR_IDX_W'(sched_node_id_o - NODE_ID_W'(VAR_NODE_BASE))] <= 1'b0;
+      if (pop_explicit_w) begin
+        explicit_head_r <= explicit_head_next_w;
+        explicit_count_next = explicit_count_next - 1'b1;
+      end
+      if (pop_ready_w) begin
+        ready_head_r <= ready_head_next_w;
+        ready_count_next = ready_count_next - 1'b1;
+        if (selected_is_factor_w) begin
+          fac_computed_epoch_r[FAC_IDX_W'(selected_node_w - NODE_ID_W'(FAC_NODE_BASE))] <= fac_epoch_r;
+          fac_in_fifo_r[FAC_IDX_W'(selected_node_w - NODE_ID_W'(FAC_NODE_BASE))] <= 1'b0;
+        end else begin
+          var_computed_epoch_r[VAR_IDX_W'(selected_node_w - NODE_ID_W'(VAR_NODE_BASE))] <= var_epoch_r;
+          var_in_fifo_r[VAR_IDX_W'(selected_node_w - NODE_ID_W'(VAR_NODE_BASE))] <= 1'b0;
         end
       end
 
-      if (bitmap_wr_valid_i) begin
-        for (int b = 0; b < 64; b++) begin
-          int unsigned bit_idx;
-          bit_idx = ({24'd0, bitmap_wr_chunk_idx_i} << 6) + b;
-          if (bitmap_wr_mask_i[b]) begin
-            if (bitmap_wr_is_factor_i) begin
-              if (bit_idx < LOCAL_FAC_CAP) begin
-                fac_valid_r[bit_idx] <= 1'b1;
-                if (bitmap_wr_next_i) begin
-                  fac_next_pending_r[bit_idx] <= bitmap_wr_data_i[b];
-                end else begin
-                  fac_current_pending_r[bit_idx] <= bitmap_wr_data_i[b];
-                end
+      if (affected_valid_i && affected_force_fifo_i) begin
+        if (!explicit_full_w) begin
+          explicit_node_id_r[explicit_tail_r] <= affected_local_id_i;
+          explicit_is_factor_r[explicit_tail_r] <= affected_is_factor_i;
+          explicit_tail_r <= explicit_tail_next_w;
+          explicit_count_next = explicit_count_next + 1'b1;
+        end else begin
+          pending_q_overflow_o <= 1'b1;
+        end
+      end
+
+      if (affected_valid_i && affected_ready_o && !affected_force_fifo_i) begin
+        if (affected_is_var_range_w) begin
+          if (!var_valid_r[affected_var_idx_w]) begin
+            var_valid_count_r <= var_valid_count_r + 1'b1;
+          end
+          var_valid_r[affected_var_idx_w] <= 1'b1;
+          var_computed_epoch_r[affected_var_idx_w] <= ~var_epoch_r;
+          var_scan_idx_r <= affected_var_idx_w;
+          var_scan_count_r <= '0;
+        end else if (affected_is_fac_range_w) begin
+          if (!fac_valid_r[affected_fac_idx_w]) begin
+            fac_valid_count_r <= fac_valid_count_r + 1'b1;
+          end
+          fac_valid_r[affected_fac_idx_w] <= 1'b1;
+          fac_computed_epoch_r[affected_fac_idx_w] <= ~fac_epoch_r;
+          fac_scan_idx_r <= affected_fac_idx_w;
+          fac_scan_count_r <= '0;
+        end else begin
+          pending_q_overflow_o <= 1'b1;
+        end
+      end
+
+      if (bitmap_wr_valid_i && bitmap_wr_ready_o) begin
+        seed_active_r <= 1'b1;
+        seed_is_factor_r <= bitmap_wr_is_factor_i;
+        seed_next_r <= bitmap_wr_next_i;
+        seed_chunk_idx_r <= bitmap_wr_chunk_idx_i;
+        seed_data_r <= bitmap_wr_data_i;
+        seed_mask_r <= bitmap_wr_mask_i;
+        seed_bit_idx_r <= '0;
+      end else if (seed_active_r) begin
+        int unsigned bit_idx;
+        bit_idx = ({24'd0, seed_chunk_idx_r} << 6) + seed_bit_idx_r;
+        if (seed_mask_r[seed_bit_idx_r]) begin
+          if (seed_is_factor_r) begin
+            if (bit_idx < LOCAL_FAC_CAP) begin
+              if (seed_data_r[seed_bit_idx_r] && !fac_valid_r[bit_idx]) begin
+                fac_valid_count_r <= fac_valid_count_r + 1'b1;
+              end else if (!seed_data_r[seed_bit_idx_r] && fac_valid_r[bit_idx] && (fac_valid_count_r != '0)) begin
+                fac_valid_count_r <= fac_valid_count_r - 1'b1;
               end
-            end else begin
-              if (bit_idx < LOCAL_VAR_CAP) begin
-                var_valid_r[bit_idx] <= 1'b1;
-                if (bitmap_wr_next_i) begin
-                  var_next_pending_r[bit_idx] <= bitmap_wr_data_i[b];
-                end else begin
-                  var_current_pending_r[bit_idx] <= bitmap_wr_data_i[b];
-                end
+              fac_valid_r[bit_idx] <= seed_data_r[seed_bit_idx_r];
+              fac_in_fifo_r[bit_idx] <= 1'b0;
+              if (seed_data_r[seed_bit_idx_r]) begin
+                fac_computed_epoch_r[bit_idx] <= seed_next_r ? fac_epoch_r : ~fac_epoch_r;
+                fac_scan_idx_r <= FAC_IDX_W'(bit_idx);
+                fac_scan_count_r <= '0;
+              end
+            end
+          end else begin
+            if (bit_idx < LOCAL_VAR_CAP) begin
+              if (seed_data_r[seed_bit_idx_r] && !var_valid_r[bit_idx]) begin
+                var_valid_count_r <= var_valid_count_r + 1'b1;
+              end else if (!seed_data_r[seed_bit_idx_r] && var_valid_r[bit_idx] && (var_valid_count_r != '0)) begin
+                var_valid_count_r <= var_valid_count_r - 1'b1;
+              end
+              var_valid_r[bit_idx] <= seed_data_r[seed_bit_idx_r];
+              var_in_fifo_r[bit_idx] <= 1'b0;
+              if (seed_data_r[seed_bit_idx_r]) begin
+                var_computed_epoch_r[bit_idx] <= seed_next_r ? var_epoch_r : ~var_epoch_r;
+                var_scan_idx_r <= VAR_IDX_W'(bit_idx);
+                var_scan_count_r <= '0;
               end
             end
           end
         end
-      end
-
-      // Legacy seed path for unit tests that drive node_ready_i directly.
-      // Autonomous system mode uses affected_valid_i notifications instead.
-      for (int i = 0; i < NUM_NODES; i++) begin
-        if (node_ready_i[i] && !visited_mask_i[i]) begin
-          legacy_pending_r[i] <= 1'b1;
-          legacy_is_factor_r[i] <= phase_factor_first_i;
-        end
-      end
-
-      if (affected_valid_i) begin
-        if (affected_force_legacy_i) begin
-          // Explicit host start path: preserve exact node id and requested
-          // node type.  This path is independent of the current phase so a
-          // host-started factor or variable cannot get stuck behind the other
-          // phase's compact bitmap.
-          legacy_pending_r[affected_local_id_i] <= 1'b1;
-          legacy_is_factor_r[affected_local_id_i] <= affected_is_factor_i;
-        end else if (affected_is_factor_i) begin
-          legacy_pending_r[affected_local_id_i] <= 1'b1;
-          legacy_is_factor_r[affected_local_id_i] <= 1'b1;
-        end else if (affected_is_var_range_w) begin
-          var_valid_r[affected_var_idx_w] <= 1'b1;
-          var_next_pending_r[affected_var_idx_w] <= 1'b1;
-        end else if (affected_is_fac_range_w) begin
-          fac_valid_r[affected_fac_idx_w] <= 1'b1;
-          fac_next_pending_r[affected_fac_idx_w] <= 1'b1;
+        if (seed_bit_idx_r == 6'd63) begin
+          seed_active_r <= 1'b0;
         end else begin
-          legacy_pending_r[affected_local_id_i] <= 1'b1;
-          legacy_is_factor_r[affected_local_id_i] <= affected_is_factor_i;
+          seed_bit_idx_r <= seed_bit_idx_r + 1'b1;
         end
       end
 
-      if (!sched_valid_o || sched_ready_i) begin
-        sched_valid_o <= selected_found_w;
-        sched_node_id_o <= selected_node_w;
-        sched_is_factor_o <= selected_is_factor_w;
-        if (selected_found_w) begin
-          if (!rr_legacy_found && phase_factor_first_i) begin
-            fac_rr_r <= (rr_fac_selected == FAC_IDX_W'(LOCAL_FAC_CAP - 1))
-              ? '0 : (rr_fac_selected + 1'b1);
-          end else if (!rr_legacy_found) begin
-            var_rr_r <= (rr_var_selected == VAR_IDX_W'(LOCAL_VAR_CAP - 1))
-              ? '0 : (rr_var_selected + 1'b1);
-          end
+      if (scan_push_w && !ready_full_w) begin
+        ready_push = 1'b1;
+        if (var_scan_candidate_w) begin
+          ready_push_node = NODE_ID_W'(VAR_NODE_BASE) + NODE_ID_W'(var_scan_idx_r);
+          ready_push_is_factor = 1'b0;
+          var_in_fifo_r[var_scan_idx_r] <= 1'b1;
+          var_scan_count_r <= '0;
+        end else begin
+          ready_push_node = NODE_ID_W'(FAC_NODE_BASE) + NODE_ID_W'(fac_scan_idx_r);
+          ready_push_is_factor = 1'b1;
+          fac_in_fifo_r[fac_scan_idx_r] <= 1'b1;
+          fac_scan_count_r <= '0;
         end
       end
+
+      if (ready_push && (ready_count_next != FIFO_COUNT_W'(FIFO_DEPTH_SAFE))) begin
+        ready_node_id_r[ready_tail_r] <= ready_push_node;
+        ready_is_factor_r[ready_tail_r] <= ready_push_is_factor;
+        ready_tail_r <= ready_tail_next_w;
+        ready_count_next = ready_count_next + 1'b1;
+      end else if (ready_push) begin
+        pending_q_overflow_o <= 1'b1;
+      end
+
+      if (scan_var_w) begin
+        var_scan_idx_r <= (var_scan_idx_r == VAR_IDX_W'(LOCAL_VAR_CAP - 1)) ? '0 : (var_scan_idx_r + 1'b1);
+        if (!var_scan_done_w && !var_scan_candidate_w) begin
+          var_scan_count_r <= var_scan_count_r + 1'b1;
+        end
+      end
+      if (scan_fac_w) begin
+        fac_scan_idx_r <= (fac_scan_idx_r == FAC_IDX_W'(LOCAL_FAC_CAP - 1)) ? '0 : (fac_scan_idx_r + 1'b1);
+        if (!fac_scan_done_w && !fac_scan_candidate_w) begin
+          fac_scan_count_r <= fac_scan_count_r + 1'b1;
+        end
+      end
+
+      explicit_count_r <= explicit_count_next;
+      ready_count_r <= ready_count_next;
     end
   end
 
-  assign no_schedulable_nodes_o = !sched_valid_o && !selected_found_w;
-  assign has_any_pending_o = (|legacy_pending_r)
-                           || (|(var_valid_r & (var_current_pending_r | var_next_pending_r)))
-                           || (|(fac_valid_r & (fac_current_pending_r | fac_next_pending_r)));
-
-  wire unused = ^visited_mask_i ^ affected_is_factor_i ^ affected_force_legacy_i;
+  wire unused = affected_is_factor_i ^ seed_next_r ^ (SCHED_SCAN_COUNT == 0) ^ (NUM_NODES == 0);
 
 endmodule

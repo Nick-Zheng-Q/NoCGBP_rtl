@@ -435,21 +435,38 @@ static int test_read_during_write(Vgbp_pe_memory_subsystem_top* dut) {
   tick(dut);
   dut->c0_wr_valid_i = 0;
 
-  // Same cycle: c0 reads same address, c1 writes new value to same address
+  // Same bank read and write cannot use the single-port SRAM in one cycle.
+  // Hold both valids until each side sees ready.
   dut->c0_rd_valid_i = 1; dut->c0_rd_addr_i = 0x0300;
   dut->c1_wr_valid_i = 1; dut->c1_wr_addr_i = 0x0300;
   dut->c1_wr_data_i  = 0xBBBBBBBBBBBBBBBBULL;
   dut->c1_wr_wstrb_i = 0xFF;
+  int saw_rd = 0;
+  int saw_wr = 0;
+  for (int i = 0; i < 8 && !(saw_rd && saw_wr); ++i) {
+    tick(dut);
+    if (dut->c0_rd_ready_o) {
+      saw_rd = 1;
+      dut->c0_rd_valid_i = 0;
+    }
+    if (dut->c1_wr_ready_o) {
+      saw_wr = 1;
+    }
+  }
+  if (!saw_rd || !saw_wr) {
+    fprintf(stderr, "\n    FAIL: same-bank read/write did not both complete");
+    pass = 0;
+  }
+  // wr_ready is combinational; keep the write valid for one more clock after
+  // observing ready in this C++ cycle-level test.
+  if (saw_wr) {
+    tick(dut);
+    dut->c1_wr_valid_i = 0;
+  }
   tick(dut);
-  dut->c0_rd_valid_i = 0;
-  dut->c1_wr_valid_i = 0;
-
-  // Both should have been granted (read and write can coexist to same bank)
-  // Read returns OLD data (1-cycle latency, sampled before write is visible)
   tick(dut);
 
-  // The read-during-write policy returns old data on the read cycle
-  // We verify the write landed by a subsequent read
+  // Verify the write landed by a subsequent read.
   dut->c0_rd_valid_i = 1; dut->c0_rd_addr_i = 0x0300;
   tick(dut);
   dut->c0_rd_valid_i = 0;

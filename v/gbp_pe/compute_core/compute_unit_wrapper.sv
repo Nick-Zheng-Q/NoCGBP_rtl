@@ -80,10 +80,7 @@ module compute_unit_wrapper
     output logic [31:0] done_min_pivot_o
 );
 
-  localparam int SLOT_COUNT = 2;
-  localparam int SLOT_IDX_W = 1;
-  localparam int MAX_SLOT_BEATS = 128;
-  localparam int SLOT_BEAT_IDX_W = 7;
+  localparam int DESC_COUNT = 9;
 
   cu_cmd_t cmd_i;
   always_comb begin
@@ -103,7 +100,7 @@ module compute_unit_wrapper
     cmd_i.diag_lambda   = cmd_diag_lambda_i;
     cmd_i.pivot_eps     = cmd_pivot_eps_i;
     cmd_i.regularize_en = cmd_regularize_en_i;
-    for (int i = 0; i < 9; i++) begin
+    for (int i = 0; i < DESC_COUNT; i++) begin
       cmd_i.operand_desc[i].valid     = cmd_operand_desc_valid_i[i];
       cmd_i.operand_desc[i].kind      = operand_stream_kind_e'(cmd_operand_desc_kind_i[i*4 +: 4]);
       cmd_i.operand_desc[i].base_addr = cmd_operand_desc_base_addr_i[i*32 +: 32];
@@ -111,56 +108,47 @@ module compute_unit_wrapper
     end
   end
 
-  cu_cmd_t slot_cmd_r [SLOT_COUNT];
-  logic [SLOT_COUNT-1:0] slot_valid_r;
-  logic [SLOT_COUNT-1:0] slot_rd_done_r;
-  logic [SLOT_COUNT-1:0] slot_desc_done_r;
-  logic [SLOT_COUNT-1:0] slot_rsp_latched_r;
-  logic [SLOT_COUNT-1:0][3:0] slot_desc_idx_r;
-  logic [SLOT_COUNT-1:0][SLOT_BEAT_IDX_W:0] slot_beat_count_r;
-  logic [SLOT_COUNT-1:0][SLOT_BEAT_IDX_W:0] slot_expected_count_r;
+  cu_cmd_t cmd_r;
+  logic active_r;
+  logic cmd_sent_r;
+  logic desc_done_r;
+  logic [3:0] desc_idx_r;
 
-  operand_stream_kind_e slot_beat_kind_r [SLOT_COUNT][MAX_SLOT_BEATS];
-  logic [SLOT_COUNT-1:0][MAX_SLOT_BEATS-1:0] slot_beat_ctx_id_r;
-  logic [SLOT_COUNT-1:0][MAX_SLOT_BEATS-1:0][31:0] slot_beat_op_id_r;
-  logic [SLOT_COUNT-1:0][MAX_SLOT_BEATS-1:0][15:0] slot_beat_idx_r;
-  logic [SLOT_COUNT-1:0][MAX_SLOT_BEATS-1:0] slot_beat_last_r;
-  logic [SLOT_COUNT-1:0][MAX_SLOT_BEATS-1:0][OPERAND_STREAM_WIDTH*32-1:0] slot_beat_data_r;
-
-  logic alloc_found;
-  logic [SLOT_IDX_W-1:0] alloc_idx;
-  always_comb begin
-    alloc_found = 1'b0;
-    alloc_idx = '0;
-    for (int i = 0; i < SLOT_COUNT; i++) begin
-      if (!alloc_found && !slot_valid_r[i]) begin
-        alloc_found = 1'b1;
-        alloc_idx = SLOT_IDX_W'(i);
-      end
-    end
-  end
-
-  assign cmd_ready_o = alloc_found;
-  wire cmd_fire_w = cmd_valid_i && cmd_ready_o;
-
-  // Descriptor issue: one descriptor at a time from the oldest slot that still
-  // needs operand reads.
   logic       rd_req_valid_r;
   cu_rd_req_t rd_req_r;
-  logic [SLOT_IDX_W-1:0] rd_req_slot_r;
 
-  logic rd_issue_found;
-  logic [SLOT_IDX_W-1:0] rd_issue_slot;
-  always_comb begin
-    rd_issue_found = 1'b0;
-    rd_issue_slot = '0;
-    for (int i = 0; i < SLOT_COUNT; i++) begin
-      if (!rd_issue_found && slot_valid_r[i] && !slot_desc_done_r[i]) begin
-        rd_issue_found = 1'b1;
-        rd_issue_slot = SLOT_IDX_W'(i);
-      end
-    end
-  end
+  gbp_core_req_t core_cmd;
+  operand_stream_beat_t core_operand;
+  logic core_cmd_valid, core_cmd_ready;
+  logic core_operand_valid, core_operand_ready;
+  logic core_rsp_valid, core_rsp_ready;
+  gbp_core_rsp_t core_rsp;
+
+  logic wbp_valid, wbp_ready, wbp_wb_valid, wbp_wb_ready;
+  logic [31:0] wbp_addr;
+  logic [15:0] wbp_nwords;
+  wb_kind_e wbp_kind;
+  logic [GBP_MAX_WB_SCALARS*32-1:0] wbp_payload_flat;
+  logic wbp_fail, wbp_regularized, wbp_nan_guard;
+  logic [GBP_MAX_VAR_DIM*32-1:0]    wbp_msg_eta_flat;
+  logic [GBP_MAX_PACKED_VAR*32-1:0] wbp_msg_L_flat;
+  logic [GBP_MAX_VAR_DIM*32-1:0]    wbp_bel_eta_flat;
+  logic [GBP_MAX_PACKED_VAR*32-1:0] wbp_bel_L_flat;
+  logic [GBP_MAX_VAR_DIM*32-1:0]    wbp_bel_mu_flat;
+
+  logic wb_pending_r;
+  logic done_hold_valid_r;
+  logic [31:0] done_node_id_r, done_factor_id_r, done_residual_r, done_min_pivot_r;
+  logic [3:0] done_op_r;
+  logic done_ctx_id_r, done_success_r, done_fail_r, done_regularized_r, done_nan_guard_r;
+  logic done_degree_mismatch_r, done_stream_error_r;
+
+  wire cmd_fire_w = cmd_valid_i && cmd_ready_o;
+  wire core_rsp_fire_w = core_rsp_valid && core_rsp_ready;
+  wire done_can_accept_w = !done_hold_valid_r || done_ready_i;
+  wire wb_fire_w = wb_valid_o && wb_ready_i && done_can_accept_w;
+
+  assign cmd_ready_o = !active_r && !wb_pending_r && !done_hold_valid_r;
 
   assign rd_req_valid_o     = rd_req_valid_r;
   assign rd_req_op_id_o     = rd_req_r.op_id;
@@ -169,85 +157,39 @@ module compute_unit_wrapper
   assign rd_req_nbeats_o    = rd_req_r.nbeats;
   assign rd_req_kind_o      = rd_req_r.kind;
 
-  // Operand buffering into the matching slot by op_id.
-  logic operand_slot_found;
-  logic [SLOT_IDX_W-1:0] operand_slot;
-  logic operand_slot_has_space;
   always_comb begin
-    operand_slot_found = 1'b0;
-    operand_slot = '0;
-    for (int i = 0; i < SLOT_COUNT; i++) begin
-      if (!operand_slot_found && slot_valid_r[i]
-          && !slot_rd_done_r[i]
-          && (operand_op_id_i == slot_cmd_r[i].op_id)) begin
-        operand_slot_found = 1'b1;
-        operand_slot = SLOT_IDX_W'(i);
-      end
-    end
-    operand_slot_has_space = (slot_beat_count_r[operand_slot] < MAX_SLOT_BEATS[SLOT_BEAT_IDX_W:0]);
-  end
-  assign operand_ready_o = operand_slot_found && operand_slot_has_space;
-  wire operand_fire_w = operand_valid_i && operand_ready_o;
-
-  // One shared compute core.
-  logic core_busy_r;
-  logic core_cmd_sent_r;
-  logic [SLOT_IDX_W-1:0] core_slot_r;
-  logic [SLOT_BEAT_IDX_W:0] core_replay_idx_r;
-
-  logic core_start_found;
-  logic [SLOT_IDX_W-1:0] core_start_slot;
-  always_comb begin
-    core_start_found = 1'b0;
-    core_start_slot = '0;
-    for (int i = 0; i < SLOT_COUNT; i++) begin
-      if (!core_start_found && slot_valid_r[i] && slot_rd_done_r[i] && !slot_rsp_latched_r[i]) begin
-        core_start_found = 1'b1;
-        core_start_slot = SLOT_IDX_W'(i);
-      end
-    end
+    core_cmd.op            = cmd_r.op;
+    core_cmd.factor_type   = cmd_r.factor_type;
+    core_cmd.dim_i         = cmd_r.dim_i;
+    core_cmd.dim_o         = cmd_r.dim_o;
+    core_cmd.direction     = cmd_r.direction;
+    core_cmd.ctx_id        = cmd_r.ctx_id;
+    core_cmd.op_id         = cmd_r.op_id;
+    core_cmd.node_id       = cmd_r.node_id;
+    core_cmd.factor_id     = cmd_r.factor_id;
+    core_cmd.dst_addr      = cmd_r.dst_addr;
+    core_cmd.aux_addr      = cmd_r.aux_addr;
+    core_cmd.damping       = cmd_r.damping;
+    core_cmd.diag_lambda   = cmd_r.diag_lambda;
+    core_cmd.pivot_eps     = cmd_r.pivot_eps;
+    core_cmd.regularize_en = cmd_r.regularize_en;
+    core_cmd.degree        = cmd_r.degree;
   end
 
-  gbp_core_req_t core_cmd;
   always_comb begin
-    core_cmd.op            = slot_cmd_r[core_slot_r].op;
-    core_cmd.factor_type   = slot_cmd_r[core_slot_r].factor_type;
-    core_cmd.dim_i         = slot_cmd_r[core_slot_r].dim_i;
-    core_cmd.dim_o         = slot_cmd_r[core_slot_r].dim_o;
-    core_cmd.direction     = slot_cmd_r[core_slot_r].direction;
-    core_cmd.ctx_id        = slot_cmd_r[core_slot_r].ctx_id;
-    core_cmd.op_id         = slot_cmd_r[core_slot_r].op_id;
-    core_cmd.node_id       = slot_cmd_r[core_slot_r].node_id;
-    core_cmd.factor_id     = slot_cmd_r[core_slot_r].factor_id;
-    core_cmd.dst_addr      = slot_cmd_r[core_slot_r].dst_addr;
-    core_cmd.aux_addr      = slot_cmd_r[core_slot_r].aux_addr;
-    core_cmd.damping       = slot_cmd_r[core_slot_r].damping;
-    core_cmd.diag_lambda   = slot_cmd_r[core_slot_r].diag_lambda;
-    core_cmd.pivot_eps     = slot_cmd_r[core_slot_r].pivot_eps;
-    core_cmd.regularize_en = slot_cmd_r[core_slot_r].regularize_en;
-    core_cmd.degree        = slot_cmd_r[core_slot_r].degree;
-  end
-
-  operand_stream_beat_t core_operand;
-  always_comb begin
-    core_operand.kind     = slot_beat_kind_r[core_slot_r][core_replay_idx_r[SLOT_BEAT_IDX_W-1:0]];
-    core_operand.ctx_id   = slot_beat_ctx_id_r[core_slot_r][core_replay_idx_r[SLOT_BEAT_IDX_W-1:0]];
-    core_operand.op_id    = slot_beat_op_id_r[core_slot_r][core_replay_idx_r[SLOT_BEAT_IDX_W-1:0]];
-    core_operand.beat_idx = slot_beat_idx_r[core_slot_r][core_replay_idx_r[SLOT_BEAT_IDX_W-1:0]];
-    core_operand.last     = slot_beat_last_r[core_slot_r][core_replay_idx_r[SLOT_BEAT_IDX_W-1:0]];
+    core_operand.kind     = operand_stream_kind_e'(operand_kind_i);
+    core_operand.ctx_id   = operand_ctx_id_i;
+    core_operand.op_id    = operand_op_id_i;
+    core_operand.beat_idx = operand_beat_idx_i;
+    core_operand.last     = operand_last_i;
     for (int i = 0; i < OPERAND_STREAM_WIDTH; i++) begin
-      core_operand.data[i] = slot_beat_data_r[core_slot_r][core_replay_idx_r[SLOT_BEAT_IDX_W-1:0]][i*32 +: 32];
+      core_operand.data[i] = operand_data_flat_i[i*32 +: 32];
     end
   end
 
-  logic core_cmd_valid, core_cmd_ready;
-  logic core_operand_valid, core_operand_ready;
-  logic core_rsp_valid, core_rsp_ready;
-  gbp_core_rsp_t core_rsp;
-
-  assign core_cmd_valid = core_busy_r && !core_cmd_sent_r;
-  assign core_operand_valid = core_busy_r && core_cmd_sent_r
-      && (core_replay_idx_r < slot_beat_count_r[core_slot_r]);
+  assign core_cmd_valid     = active_r && !cmd_sent_r;
+  assign core_operand_valid = active_r && cmd_sent_r && operand_valid_i;
+  assign operand_ready_o    = active_r && cmd_sent_r && core_operand_ready;
 
   gbp_compute_core #(
       .EXTERNAL_LDLT_P(1'b0)
@@ -280,19 +222,6 @@ module compute_unit_wrapper
       .ext_ldlt_rsp_nan_guard_i(1'b0),
       .ext_ldlt_rsp_min_pivot_i('0)
   );
-
-  // One shared writeback packer.
-  logic wbp_valid, wbp_ready, wbp_wb_valid, wbp_wb_ready;
-  logic [31:0] wbp_addr;
-  logic [15:0] wbp_nwords;
-  wb_kind_e wbp_kind;
-  logic [GBP_MAX_WB_SCALARS*32-1:0] wbp_payload_flat;
-  logic wbp_fail, wbp_regularized, wbp_nan_guard;
-  logic [GBP_MAX_VAR_DIM*32-1:0]    wbp_msg_eta_flat;
-  logic [GBP_MAX_PACKED_VAR*32-1:0] wbp_msg_L_flat;
-  logic [GBP_MAX_VAR_DIM*32-1:0]    wbp_bel_eta_flat;
-  logic [GBP_MAX_PACKED_VAR*32-1:0] wbp_bel_L_flat;
-  logic [GBP_MAX_VAR_DIM*32-1:0]    wbp_bel_mu_flat;
 
   always_comb begin
     for (int i = 0; i < GBP_MAX_VAR_DIM; i++) begin
@@ -346,18 +275,7 @@ module compute_unit_wrapper
   assign wbp_valid = core_rsp_valid;
   assign core_rsp_ready = core_rsp_valid && wbp_ready;
 
-  logic [SLOT_IDX_W-1:0] wb_slot_r;
-  logic wb_slot_valid_r;
-  logic done_hold_valid_r;
-  logic [31:0] done_node_id_r, done_factor_id_r, done_residual_r, done_min_pivot_r;
-  logic [3:0] done_op_r;
-  logic done_ctx_id_r, done_success_r, done_fail_r, done_regularized_r, done_nan_guard_r;
-  logic done_degree_mismatch_r, done_stream_error_r;
-
-  wire done_can_accept_w = !done_hold_valid_r || done_ready_i;
-  wire wb_fire_w = wb_valid_o && wb_ready_i && done_can_accept_w;
-
-  assign wb_valid_o = wbp_wb_valid && wb_slot_valid_r && done_can_accept_w;
+  assign wb_valid_o = wbp_wb_valid && wb_pending_r && done_can_accept_w;
   assign wb_addr_o = wbp_addr;
   assign wb_nwords_o = wbp_nwords;
   assign wb_kind_o = wbp_kind;
@@ -365,7 +283,7 @@ module compute_unit_wrapper
   assign wb_fail_o = wbp_fail;
   assign wb_regularized_o = wbp_regularized;
   assign wb_nan_guard_o = wbp_nan_guard;
-  assign wbp_wb_ready = wb_ready_i && wb_slot_valid_r && done_can_accept_w;
+  assign wbp_wb_ready = wb_ready_i && wb_pending_r && done_can_accept_w;
 
   assign done_valid_o           = done_hold_valid_r;
   assign done_node_id_o         = done_node_id_r;
@@ -383,150 +301,91 @@ module compute_unit_wrapper
 
   always_ff @(posedge clk_i) begin
     if (reset_i) begin
-      slot_valid_r <= '0;
-      slot_rd_done_r <= '0;
-      slot_desc_done_r <= '0;
-      slot_rsp_latched_r <= '0;
-      slot_desc_idx_r <= '0;
-      slot_beat_count_r <= '0;
-      slot_expected_count_r <= '0;
+      active_r <= 1'b0;
+      cmd_sent_r <= 1'b0;
+      desc_done_r <= 1'b0;
+      desc_idx_r <= '0;
       rd_req_valid_r <= 1'b0;
-      rd_req_slot_r <= '0;
-      core_busy_r <= 1'b0;
-      core_cmd_sent_r <= 1'b0;
-      core_slot_r <= '0;
-      core_replay_idx_r <= '0;
-      wb_slot_r <= '0;
-      wb_slot_valid_r <= 1'b0;
+      wb_pending_r <= 1'b0;
       done_hold_valid_r <= 1'b0;
-      for (int s = 0; s < SLOT_COUNT; s++) begin
-        slot_cmd_r[s].op <= OP_MSG_F2V;
-        slot_cmd_r[s].factor_type <= FACTOR_SCALAR;
-        slot_cmd_r[s].dim_i <= DIM_1;
-        slot_cmd_r[s].dim_o <= DIM_1;
-        slot_cmd_r[s].direction <= 1'b0;
-        slot_cmd_r[s].ctx_id <= 1'b0;
-        slot_cmd_r[s].op_id <= '0;
-        slot_cmd_r[s].node_id <= '0;
-        slot_cmd_r[s].factor_id <= '0;
-        slot_cmd_r[s].dst_addr <= '0;
-        slot_cmd_r[s].aux_addr <= '0;
-        slot_cmd_r[s].degree <= '0;
-        slot_cmd_r[s].damping <= '0;
-        slot_cmd_r[s].diag_lambda <= '0;
-        slot_cmd_r[s].pivot_eps <= '0;
-        slot_cmd_r[s].regularize_en <= 1'b0;
-        for (int dsc = 0; dsc < 9; dsc++) begin
-          slot_cmd_r[s].operand_desc[dsc].valid <= 1'b0;
-          slot_cmd_r[s].operand_desc[dsc].kind <= OST_MSG_STATIC;
-          slot_cmd_r[s].operand_desc[dsc].base_addr <= '0;
-          slot_cmd_r[s].operand_desc[dsc].nbeats <= '0;
-        end
-      end
+      done_node_id_r <= '0;
+      done_factor_id_r <= '0;
+      done_op_r <= '0;
+      done_ctx_id_r <= '0;
+      done_success_r <= 1'b0;
+      done_fail_r <= 1'b0;
+      done_regularized_r <= 1'b0;
+      done_nan_guard_r <= 1'b0;
+      done_degree_mismatch_r <= 1'b0;
+      done_stream_error_r <= 1'b0;
+      done_residual_r <= '0;
+      done_min_pivot_r <= '0;
     end else begin
       if (done_hold_valid_r && done_ready_i) begin
         done_hold_valid_r <= 1'b0;
       end
 
       if (cmd_fire_w) begin
-        slot_valid_r[alloc_idx] <= 1'b1;
-        slot_rd_done_r[alloc_idx] <= 1'b0;
-        slot_desc_done_r[alloc_idx] <= 1'b0;
-        slot_rsp_latched_r[alloc_idx] <= 1'b0;
-        slot_desc_idx_r[alloc_idx] <= '0;
-        slot_beat_count_r[alloc_idx] <= '0;
-        slot_expected_count_r[alloc_idx] <= '0;
-        slot_cmd_r[alloc_idx] <= cmd_i;
+        cmd_r <= cmd_i;
+        active_r <= 1'b1;
+        cmd_sent_r <= 1'b0;
+        desc_done_r <= 1'b0;
+        desc_idx_r <= '0;
       end
 
-      if (operand_fire_w) begin
-        slot_beat_kind_r[operand_slot][slot_beat_count_r[operand_slot][SLOT_BEAT_IDX_W-1:0]] <= operand_stream_kind_e'(operand_kind_i);
-        slot_beat_ctx_id_r[operand_slot][slot_beat_count_r[operand_slot][SLOT_BEAT_IDX_W-1:0]] <= operand_ctx_id_i;
-        slot_beat_op_id_r[operand_slot][slot_beat_count_r[operand_slot][SLOT_BEAT_IDX_W-1:0]] <= operand_op_id_i;
-        slot_beat_idx_r[operand_slot][slot_beat_count_r[operand_slot][SLOT_BEAT_IDX_W-1:0]] <= operand_beat_idx_i;
-        slot_beat_last_r[operand_slot][slot_beat_count_r[operand_slot][SLOT_BEAT_IDX_W-1:0]] <= operand_last_i;
-        slot_beat_data_r[operand_slot][slot_beat_count_r[operand_slot][SLOT_BEAT_IDX_W-1:0]] <= operand_data_flat_i;
-        slot_beat_count_r[operand_slot] <= slot_beat_count_r[operand_slot] + {{SLOT_BEAT_IDX_W{1'b0}}, 1'b1};
+      if (core_cmd_valid && core_cmd_ready) begin
+        cmd_sent_r <= 1'b1;
       end
 
       if (rd_req_valid_r && rd_req_ready_i) begin
         rd_req_valid_r <= 1'b0;
-        slot_expected_count_r[rd_req_slot_r] <= slot_expected_count_r[rd_req_slot_r] + {1'b0, rd_req_r.nbeats[SLOT_BEAT_IDX_W-1:0]};
-        if (slot_desc_idx_r[rd_req_slot_r] >= 4'd8) begin
-          slot_desc_idx_r[rd_req_slot_r] <= 4'd9;
-          slot_desc_done_r[rd_req_slot_r] <= 1'b1;
+        if (desc_idx_r >= 4'(DESC_COUNT-1)) begin
+          desc_idx_r <= 4'(DESC_COUNT);
+          desc_done_r <= 1'b1;
         end else begin
-          slot_desc_idx_r[rd_req_slot_r] <= slot_desc_idx_r[rd_req_slot_r] + 4'd1;
+          desc_idx_r <= desc_idx_r + 4'd1;
         end
-      end else if (!rd_req_valid_r && rd_issue_found) begin
-        if (slot_desc_idx_r[rd_issue_slot] >= 4'd9) begin
-          slot_desc_done_r[rd_issue_slot] <= 1'b1;
-        end else if (slot_cmd_r[rd_issue_slot].operand_desc[slot_desc_idx_r[rd_issue_slot]].valid) begin
+      end else if (active_r && cmd_sent_r && !desc_done_r && !rd_req_valid_r) begin
+        if (desc_idx_r >= 4'(DESC_COUNT)) begin
+          desc_done_r <= 1'b1;
+        end else if (cmd_r.operand_desc[desc_idx_r].valid) begin
           rd_req_valid_r <= 1'b1;
-          rd_req_slot_r <= rd_issue_slot;
-          rd_req_r.op_id <= slot_cmd_r[rd_issue_slot].op_id;
-          rd_req_r.op <= slot_cmd_r[rd_issue_slot].op;
-          rd_req_r.base_addr <= slot_cmd_r[rd_issue_slot].operand_desc[slot_desc_idx_r[rd_issue_slot]].base_addr;
-          rd_req_r.nbeats <= slot_cmd_r[rd_issue_slot].operand_desc[slot_desc_idx_r[rd_issue_slot]].nbeats;
-          rd_req_r.kind <= slot_cmd_r[rd_issue_slot].operand_desc[slot_desc_idx_r[rd_issue_slot]].kind;
+          rd_req_r.op_id <= cmd_r.op_id;
+          rd_req_r.op <= cmd_r.op;
+          rd_req_r.base_addr <= cmd_r.operand_desc[desc_idx_r].base_addr;
+          rd_req_r.nbeats <= cmd_r.operand_desc[desc_idx_r].nbeats;
+          rd_req_r.kind <= cmd_r.operand_desc[desc_idx_r].kind;
+        end else if (desc_idx_r >= 4'(DESC_COUNT-1)) begin
+          desc_idx_r <= 4'(DESC_COUNT);
+          desc_done_r <= 1'b1;
         end else begin
-          if (slot_desc_idx_r[rd_issue_slot] >= 4'd8) begin
-            slot_desc_idx_r[rd_issue_slot] <= 4'd9;
-            slot_desc_done_r[rd_issue_slot] <= 1'b1;
-          end else begin
-            slot_desc_idx_r[rd_issue_slot] <= slot_desc_idx_r[rd_issue_slot] + 4'd1;
-          end
+          desc_idx_r <= desc_idx_r + 4'd1;
         end
       end
 
-      for (int s = 0; s < SLOT_COUNT; s++) begin
-        if (slot_valid_r[s] && slot_desc_done_r[s]
-            && (slot_beat_count_r[s] >= slot_expected_count_r[s])) begin
-          slot_rd_done_r[s] <= 1'b1;
-        end
-      end
-
-      if (!core_busy_r && core_start_found) begin
-        core_busy_r <= 1'b1;
-        core_cmd_sent_r <= 1'b0;
-        core_slot_r <= core_start_slot;
-        core_replay_idx_r <= '0;
-      end
-      if (core_cmd_valid && core_cmd_ready) begin
-        core_cmd_sent_r <= 1'b1;
-      end
-      if (core_operand_valid && core_operand_ready) begin
-        core_replay_idx_r <= core_replay_idx_r + {{SLOT_BEAT_IDX_W{1'b0}}, 1'b1};
-      end
-      if (core_rsp_valid && core_rsp_ready) begin
-        slot_rsp_latched_r[core_slot_r] <= 1'b1;
-        wb_slot_r <= core_slot_r;
-        wb_slot_valid_r <= 1'b1;
-        core_busy_r <= 1'b0;
-        core_cmd_sent_r <= 1'b0;
-      end
-
-      if (wb_fire_w) begin
-        slot_valid_r[wb_slot_r] <= 1'b0;
-        slot_rd_done_r[wb_slot_r] <= 1'b0;
-        slot_desc_done_r[wb_slot_r] <= 1'b0;
-        slot_rsp_latched_r[wb_slot_r] <= 1'b0;
-        slot_beat_count_r[wb_slot_r] <= '0;
-        slot_expected_count_r[wb_slot_r] <= '0;
-        wb_slot_valid_r <= 1'b0;
-        done_hold_valid_r <= 1'b1;
-        done_node_id_r <= slot_cmd_r[wb_slot_r].node_id;
-        done_factor_id_r <= slot_cmd_r[wb_slot_r].factor_id;
-        done_op_r <= slot_cmd_r[wb_slot_r].op;
-        done_ctx_id_r <= slot_cmd_r[wb_slot_r].ctx_id;
-        done_success_r <= !wbp_fail;
-        done_fail_r <= wbp_fail;
-        done_regularized_r <= wbp_regularized;
-        done_nan_guard_r <= wbp_nan_guard;
+      if (core_rsp_fire_w) begin
+        active_r <= 1'b0;
+        cmd_sent_r <= 1'b0;
+        desc_done_r <= 1'b1;
+        rd_req_valid_r <= 1'b0;
+        wb_pending_r <= 1'b1;
+        done_node_id_r <= cmd_r.node_id;
+        done_factor_id_r <= cmd_r.factor_id;
+        done_op_r <= cmd_r.op;
+        done_ctx_id_r <= cmd_r.ctx_id;
         done_degree_mismatch_r <= core_rsp.degree_mismatch;
         done_stream_error_r <= core_rsp.stream_error;
         done_residual_r <= core_rsp.belief_result.residual;
         done_min_pivot_r <= core_rsp.min_pivot;
+      end
+
+      if (wb_fire_w) begin
+        wb_pending_r <= 1'b0;
+        done_hold_valid_r <= 1'b1;
+        done_success_r <= !wbp_fail;
+        done_fail_r <= wbp_fail;
+        done_regularized_r <= wbp_regularized;
+        done_nan_guard_r <= wbp_nan_guard;
       end
     end
   end

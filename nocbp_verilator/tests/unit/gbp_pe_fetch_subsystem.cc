@@ -569,6 +569,10 @@ static int test_node_ready_mixed(Vgbp_pe_fetch_subsystem_top* dut) {
   dut->adj_edge_idx_i = 0;
   dut->adj_current_node_id_i = 0x50;
   tick(dut);
+  dut->adj_valid_i = 0;
+  while (!dut->adj_ready_o) {
+    tick(dut);
+  }
 
   // Edge 1: remote
   dut->adj_valid_i = 1;

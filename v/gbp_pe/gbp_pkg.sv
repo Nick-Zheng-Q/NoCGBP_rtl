@@ -6,15 +6,20 @@ package gbp_pkg;
   // ============================================================
 
   // -- SPM physical parameters --
-  parameter int unsigned SPM_BYTES_PER_PE = 1048576;   // 1MB per PE
-  parameter int unsigned NUM_BANKS        = 8;         // 8 banks
+  // The chip-level SPM budget is 1 MiB total.  It is partitioned across
+  // the target PE array, so a 16-PE configuration has 64 KiB per PE.
+  parameter int unsigned TOTAL_SPM_BYTES  = 1048576;   // 1 MiB total SPM
+  parameter int unsigned TARGET_NUM_PE    = 16;        // target PE count sharing TOTAL_SPM_BYTES
+  parameter int unsigned SPM_BYTES_PER_PE = TOTAL_SPM_BYTES / TARGET_NUM_PE; // 64 KiB for 16 PE
+  parameter int unsigned NUM_BANKS        = 8;         // 8 banks per PE
   parameter int unsigned WORD_BYTES       = 4;         // 32-bit word
-  parameter int unsigned BEAT_BYTES       = 8;         // 64-bit SPM beat (per spec)
+  parameter int unsigned BEAT_BYTES       = 8;         // 64-bit SPM beat
   parameter int unsigned BEAT_BITS        = BEAT_BYTES * 8; // 64
 
   // -- Address widths (word address) --
-  parameter int unsigned SPM_ADDR_W = $clog2(SPM_BYTES_PER_PE / WORD_BYTES); // 18
-  parameter int unsigned ROW_ADDR_W = $clog2(SPM_BYTES_PER_PE / NUM_BANKS / BEAT_BYTES); // 14
+  parameter int unsigned SPM_WORDS_PER_PE = SPM_BYTES_PER_PE / WORD_BYTES; // 16K words for 64 KiB
+  parameter int unsigned SPM_ADDR_W = $clog2(SPM_WORDS_PER_PE); // 14 for 64 KiB/PE
+  parameter int unsigned ROW_ADDR_W = $clog2(SPM_BYTES_PER_PE / NUM_BANKS / BEAT_BYTES); // 10 for 8 KiB/bank
   parameter int unsigned BANK_ID_W  = $clog2(NUM_BANKS); // 3
 
   // -- Graph / node parameters --
@@ -45,9 +50,11 @@ package gbp_pkg;
   parameter int unsigned SCOREBOARD_DEPTH = 64;
   parameter int unsigned TXN_ID_W         = $clog2(SCOREBOARD_DEPTH); // 6
   parameter int unsigned FETCH_SERVER_MAX_PER_CYCLE = 1;
-  parameter int unsigned STAGING_BASE_WORD   = 18'h08000;
   parameter int unsigned STAGING_ENTRY_WORDS = 64;
   parameter int unsigned STAGING_ENTRIES     = 64;
+  parameter int unsigned STAGING_REGION_WORDS = STAGING_ENTRY_WORDS * STAGING_ENTRIES;
+  // Place staging at the top of the per-PE SPM address space.
+  parameter int unsigned STAGING_BASE_WORD   = SPM_WORDS_PER_PE - STAGING_REGION_WORDS;
   parameter int unsigned STAGING_ENTRY_ID_W  = $clog2(STAGING_ENTRIES);
 
   // -- NoC coordinate parameters (overridden at top level) --

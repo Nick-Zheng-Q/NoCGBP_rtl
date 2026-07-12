@@ -33,7 +33,8 @@ static constexpr uint32_t kNodeIdMask = kNumNodesPerPe - 1;
 static constexpr int kNodeIdW = 11;
 static constexpr int kDofW = 4;
 static constexpr int kAdjCountW = 4;
-static constexpr int kSpmAddrW = 18;
+static constexpr int kSpmAddrW = 14;
+static constexpr uint32_t kSpmAddrMask = (1u << kSpmAddrW) - 1u;
 static constexpr int kStateWordsW = 9;
 
 static float u2f(uint32_t u) {
@@ -60,7 +61,7 @@ static inline bool link_sif_fwd_v(const Vgbp_pe_top *dut) {
 // SPM backdoor helpers.  addr is a 32-bit word address.
 static uint64_t *spm_bank_ptr(Vgbp_pe_top *dut, uint32_t addr) {
   uint32_t bank_id = (addr >> 1) & 0x7;
-  uint32_t row = (addr >> 4) & 0x3FFF;
+  uint32_t row = (addr >> 4) & 0x3FF;
   auto *r = dut->rootp;
   switch (bank_id) {
   case 0:
@@ -135,8 +136,8 @@ static void spm_write_node_header(Vgbp_pe_top *dut, uint32_t node_id, uint32_t d
   header |= uint64_t(node_id & kNodeIdMask);
   header |= uint64_t(dof & 0xF) << kNodeIdW;
   header |= uint64_t(adj_count & 0xF) << (kNodeIdW + kDofW);
-  header |= uint64_t(adj_base & 0x3FFFF) << (kNodeIdW + kDofW + kAdjCountW);
-  header |= uint64_t(state_base & 0x3FFFF) << (kNodeIdW + kDofW + kAdjCountW + kSpmAddrW);
+  header |= uint64_t(adj_base & kSpmAddrMask) << (kNodeIdW + kDofW + kAdjCountW);
+  header |= uint64_t(state_base & kSpmAddrMask) << (kNodeIdW + kDofW + kAdjCountW + kSpmAddrW);
   header |= uint64_t(state_words & ((1u << kStateWordsW) - 1u)) << (kNodeIdW + kDofW + kAdjCountW + 2 * kSpmAddrW);
   spm_write_beat(dut, node_id * 2, header);
 }
@@ -357,14 +358,8 @@ static void probe_belief_pipeline(Vgbp_pe_top *dut, const char *tc_name, int d,
   uint32_t agu_addr =
       (uint32_t)r
           ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_wse__DOT__agu_addr;
-  uint8_t arb_wr_grant3 =
-      (uint8_t)((r->gbp_pe_top__DOT__dut__DOT__u_memory_subsystem__DOT__u_spm_arbiter__DOT__wr_grant_oh >>
-                 3) &
-                1);
-  uint8_t arb_wr_grant5 =
-      (uint8_t)((r->gbp_pe_top__DOT__dut__DOT__u_memory_subsystem__DOT__u_spm_arbiter__DOT__wr_grant_oh >>
-                 5) &
-                1);
+  uint8_t arb_wr_grant3 = 0;
+  uint8_t arb_wr_grant5 = 0;
   uint8_t arb_bank_wr =
       (uint8_t)r
           ->gbp_pe_top__DOT__dut__DOT__u_memory_subsystem__DOT__u_spm_arbiter__DOT__bank_wr_en_tmp;
@@ -441,7 +436,7 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
   dut->wb_cmd_state_words_i = state_words & 0x1FF;
   dut->wb_cmd_neighbor_dofs_i = dof & 0x7;
   for (int i = 0; i < 5; i++) dut->wb_cmd_msg_bases_i[i] = 0;
-  dut->wb_cmd_msg_bases_i[0] = msg_base & 0x3FFFF;
+  dut->wb_cmd_msg_bases_i[0] = msg_base & kSpmAddrMask;
   tick(dut);
   dut->wb_cmd_valid_i = 0;
 
@@ -498,7 +493,7 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
                 [fifo_rd_idx]
                     .m_storage[1];
         uint32_t fifo_base =
-            (uint32_t)(((w0 >> 16) & 0x3FFFF) | ((w1 & 0xF) << 18));
+            (uint32_t)((w0 >> 16) & 0xFFFFFFFFu);
         uint32_t fifo_nbeats = (uint32_t)(w0 & 0xFFFF);
         NOCBP_DBG("[%s] c%d wr=%d rd=%d empty=%d asm=%d rse=%d "
                   "d_val=%d d_rdy=%d d_hsk=%d "
@@ -510,7 +505,7 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
       static int last_wrap = -1, last_core = -1, last_ldlt = -1;
       int wrap =
           (int)r
-              ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__slot_valid_r;
+              ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__active_r;
       int core =
           (int)r
               ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__state_r;
@@ -594,10 +589,10 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
                       .m_storage[1];
           uint32_t nbeats = (uint32_t)(w0 & 0xFFFF);
           uint32_t base_addr =
-              (uint32_t)(((w0 >> 16) & 0x3FFFF) | ((w1 & 0xF) << 18));
+              (uint32_t)((w0 >> 16) & 0xFFFFFFFFu);
           uint32_t kind = (uint32_t)((w0 >> 34) & 0xF);
           uint32_t op_id =
-              (uint32_t)(((w0 >> 38) & 0x3FFFFFFF) | ((w1 & 0x3F) << 26));
+              (uint32_t)((w0 >> 38) & 0xFFFFFFFFu);
           int asm_state =
               (int)r
                   ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_op_asm__DOT__state_r;
@@ -649,7 +644,7 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
                 ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_op_asm__DOT__u_rse__DOT__rd_req_active_r;
         int retrying =
             (int)r
-                ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_op_asm__DOT__u_rse__DOT__retrying;
+                ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_op_asm__DOT__u_rse__DOT__rd_issue_valid_r;
         uint32_t issued_addr =
             (uint32_t)r
                 ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_op_asm__DOT__u_rse__DOT__issued_addr_r;
@@ -658,7 +653,7 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
                 ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_op_asm__DOT__u_rse__DOT__agu_addr;
         int arb_grant_oh =
             (int)r
-                ->gbp_pe_top__DOT__dut__DOT__u_memory_subsystem__DOT__u_spm_arbiter__DOT__rd_grant_oh;
+                ->gbp_pe_top__DOT__dut__DOT__u_memory_subsystem__DOT__u_spm_arbiter__DOT__rd_grant_r;
         int arb_grant_r =
             (int)r
                 ->gbp_pe_top__DOT__dut__DOT__u_memory_subsystem__DOT__u_spm_arbiter__DOT__rd_grant_r;
@@ -853,6 +848,7 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
   if (expect_reset && !reset_seen) {
     return fail(tc_name, "reset_valid_o never asserted (adj_count=0 path)");
   }
+  printf("  PERF %s whitebox_cmd_cycles=%d\n", tc_name, cycle + 1);
   // Allow write_stream_engine to flush any residual SPM writes.
   for (int i = 0; i < 200; i++)
     tick(dut);
@@ -885,6 +881,7 @@ static int run_system_variable_command(Vgbp_pe_top *dut, uint32_t node_id,
                  unsigned(node_id & kNodeIdMask));
         return fail(tc_name, msg);
       }
+      printf("  PERF %s sys_cmd_cycles=%d\n", tc_name, cycle + 1);
       for (int i = 0; i < 50; ++i) tick(dut);
       return 0;
     }
@@ -1031,6 +1028,7 @@ static int tc2_remote_edge(Vgbp_pe_top *dut) {
   if (pkt_op != 0x2) {
     return fail("TC2", "NoC packet op mismatch (expected e_remote_sw=2)");
   }
+  printf("  PERF TC2 notification_cycles=%d\n", cycle + 1);
   printf("TC2 PASS\n");
   return 0;
 }

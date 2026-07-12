@@ -105,23 +105,30 @@ module response_collector
   logic [BEAT_FIFO_DEPTH-1:0][SPM_ADDR_W-1:0]  beat_fifo_addr_r;
   logic [BEAT_FIFO_DEPTH-1:0][WSTRB_W-1:0]     beat_fifo_wstrb_r;
 
-  // STAGING reservation: response data is written to the base assigned by
-  // scoreboard_prefetcher for this txn_id.
-  localparam STAGING_REGION_WORDS = gbp_pkg::STAGING_ENTRIES * gbp_pkg::STAGING_ENTRY_WORDS;
+  // STAGING reservation: response data is written to a fixed slot derived
+  // from txn_id.  Do not limit reservations by a monotonic per-batch bump:
+  // a long phase can issue more than STAGING_ENTRIES total fetches, while only
+  // a small number of contexts are live at once.  Limit only the number of
+  // outstanding responses.
+  localparam OUTSTANDING_DEPTH = 8;
   wire [SPM_ADDR_W-1:0] reserve_words = SPM_ADDR_W'(staging_reserve_words_i);
-  assign staging_reserve_ready_o = (staging_reserved_r + reserve_words <= STAGING_REGION_WORDS);
+  assign staging_reserve_ready_o = (batch_outstanding_r < OUTSTANDING_DEPTH);
 
   // Batch closed when outstanding count reaches limit
-  localparam OUTSTANDING_DEPTH = 8;
   assign staging_batch_closed_o = (batch_outstanding_r >= OUTSTANDING_DEPTH);
 
   logic rst_i;
   assign rst_i = ~rst_n_i;
 
-  // Data pass-through to accumulator
-  assign remote_valid_o = rx_fetch_resp_data_valid_i;
-  assign remote_data_o  = rx_fetch_resp_data_i;
-  assign remote_last_o  = rx_fetch_resp_last_i;
+  logic                    remote_valid_r;
+  logic [DATA_WIDTH-1:0]   remote_data_r;
+  logic                    remote_last_r;
+
+  // Data stream to accumulator.  Register these outputs to avoid a direct
+  // rx_fetch_resp_* input to remote_* output timing path.
+  assign remote_valid_o = remote_valid_r;
+  assign remote_data_o  = remote_data_r;
+  assign remote_last_o  = remote_last_r;
 
   // The current NoC RX adapter consumes mailbox stores immediately, so this
   // ready is informational until the adapter grows response backpressure.
@@ -169,10 +176,21 @@ module response_collector
       beat_fifo_data_r <= '0;
       beat_fifo_addr_r <= '0;
       beat_fifo_wstrb_r <= '0;
+      remote_valid_r <= 1'b0;
+      remote_data_r <= '0;
+      remote_last_r <= 1'b0;
       for (int i = 0; i < (1 << TXN_ID_W); i++) begin
         txn_base_table_r[i] <= '0;
       end
     end else begin
+      remote_valid_r <= rx_data_accept_w;
+      if (rx_data_accept_w) begin
+        remote_data_r <= rx_fetch_resp_data_i;
+        remote_last_r <= rx_fetch_resp_last_i;
+      end else begin
+        remote_last_r <= 1'b0;
+      end
+
       // Drain one assembled beat when the SPM arbiter accepts it.
       if (beat_fifo_pop_w) begin
         beat_fifo_rd_ptr_r <= beat_fifo_rd_ptr_r + 1'b1;
@@ -187,7 +205,6 @@ module response_collector
       // Handle reservation
       if (staging_reserve_valid_i && staging_reserve_ready_o) begin
         txn_base_table_r[staging_reserve_txn_id_i] <= staging_reserve_base_i;
-        staging_reserved_r <= staging_reserved_r + reserve_words;
         batch_outstanding_r <= batch_outstanding_r + 1;
       end
 

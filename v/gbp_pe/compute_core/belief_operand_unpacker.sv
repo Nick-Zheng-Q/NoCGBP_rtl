@@ -101,14 +101,14 @@ module belief_operand_unpacker
   logic   [PTR_W:0] room;
   logic   [    4:0] beat_nwrite;  // up to 16
   logic             beat_room_enough;
+  logic [5:0] first_prior_rem;
+  logic [5:0] prior_rem;
+  logic [4:0] msg_rem;
 
   assign room             = BUF_DEPTH - buf_cnt_r;
   assign beat_room_enough = room >= msg_rem;
 
   // Scalars available in current beat to write (min(16, remaining))
-  logic [5:0] first_prior_rem;
-  logic [5:0] prior_rem;
-  logic [4:0] msg_rem;
   assign first_prior_rem = (prior_total > 6'd16) ? 6'd16 : prior_total;
   assign prior_rem = (prior_total > 6'(prior_cnt_r))
                        ? ((prior_total - 6'(prior_cnt_r)) > 6'd16 ? 6'd16 : (prior_total - 6'(prior_cnt_r)))

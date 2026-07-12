@@ -19,7 +19,6 @@ static void reset_dut(Vphase_controller_top* dut, int cycles = 3) {
   dut->rst_n = 0;
   dut->no_schedulable_nodes_i = 0;
   dut->sched_valid_i = 0;
-  dut->sched_node_id_i = 0;
   dut->wb_done_i = 0;
   for (int i = 0; i < cycles; ++i) {
     tick(dut);
@@ -241,12 +240,6 @@ static int test_pulse_single_cycle_width(Vphase_controller_top* dut) {
   printf("  Test Case 6: phase_switch_pulse single-cycle width...");
   reset_dut(dut);
   int pass = 1;
-
-  // Let a node be visited first so the visited-mask logic is exercised.
-  dut->sched_valid_i = 1;
-  dut->sched_node_id_i = 3;
-  tick(dut);
-  dut->sched_valid_i = 0;
 
   // Assert no_sched for exactly one cycle
   dut->no_schedulable_nodes_i = 1;

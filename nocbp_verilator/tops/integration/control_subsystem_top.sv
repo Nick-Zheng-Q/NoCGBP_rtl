@@ -11,6 +11,10 @@ module control_subsystem_top #(
 
     // Mocked inputs
     input  logic [NUM_NODES-1:0] node_ready,
+    input  logic seed_valid,
+    output logic seed_ready,
+    input  logic [NODE_ID_W-1:0] seed_node_id,
+    input  logic seed_is_factor,
     input  logic wb_done,
     input  logic spm_rd_ready,
     input  logic [63:0] spm_rd_data,
@@ -35,7 +39,6 @@ module control_subsystem_top #(
     output logic [5:0] info_state_words,
     output logic phase_factor_first,
     output logic phase_switch_pulse,
-    output logic [NUM_NODES-1:0] visited_mask,
     output logic sched_valid,
     output logic [NODE_ID_W-1:0] sched_node_id,
     output logic sched_is_factor,
@@ -48,19 +51,31 @@ module control_subsystem_top #(
   // Internal signals
   logic sched_ready;
 
+  logic scheduler_has_any_pending;
+  logic phase_had_pending_r;
+  logic phase_no_schedulable;
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      phase_had_pending_r <= 1'b0;
+    end else if (phase_switch_pulse) begin
+      phase_had_pending_r <= 1'b0;
+    end else if (scheduler_has_any_pending) begin
+      phase_had_pending_r <= 1'b1;
+    end
+  end
+
+  assign phase_no_schedulable = no_schedulable_nodes && phase_had_pending_r;
+
   // Phase Controller
-  phase_controller #(
-    .NUM_NODES(NUM_NODES)
-  ) u_phase_controller (
+  phase_controller u_phase_controller (
     .clk_i(clk),
     .rst_n_i(rst_n),
     .sched_valid_i(sched_valid),
-    .sched_node_id_i(sched_node_id),
-    .no_schedulable_nodes_i(no_schedulable_nodes),
+    .no_schedulable_nodes_i(phase_no_schedulable),
     .wb_done_i(wb_done),
     .phase_factor_first_o(phase_factor_first),
-    .phase_switch_pulse_o(phase_switch_pulse),
-    .visited_mask_o(visited_mask)
+    .phase_switch_pulse_o(phase_switch_pulse)
   );
 
   // Node Scheduler
@@ -71,20 +86,29 @@ module control_subsystem_top #(
     .clk_i(clk),
     .rst_n_i(rst_n),
     .phase_factor_first_i(phase_factor_first),
-    .node_ready_i(node_ready),
-    .visited_mask_i(visited_mask),
-    .affected_valid_i(1'b0),
-    .affected_ready_o(),
-    .affected_local_id_i('0),
-    .affected_is_factor_i(1'b0),
-    .affected_force_legacy_i(1'b0),
+    .phase_switch_i(phase_switch_pulse),
+    .affected_valid_i(seed_valid),
+    .affected_ready_o(seed_ready),
+    .affected_local_id_i(seed_node_id),
+    .affected_is_factor_i(seed_is_factor),
+    .affected_force_fifo_i(1'b1),
+    .bitmap_wr_valid_i(1'b0),
+    .bitmap_wr_ready_o(),
+    .bitmap_wr_is_factor_i(1'b0),
+    .bitmap_wr_next_i(1'b0),
+    .bitmap_wr_chunk_idx_i('0),
+    .bitmap_wr_data_i('0),
+    .bitmap_wr_mask_i('0),
     .sched_ready_i(sched_ready),
     .sched_valid_o(sched_valid),
     .sched_node_id_o(sched_node_id),
     .sched_is_factor_o(sched_is_factor),
     .no_schedulable_nodes_o(no_schedulable_nodes),
+    .has_any_pending_o(scheduler_has_any_pending),
     .pending_q_overflow_o()
   );
+
+  wire unused_node_ready = ^node_ready;
 
   // Metadata Scanner
   metadata_scanner u_metadata_scanner (

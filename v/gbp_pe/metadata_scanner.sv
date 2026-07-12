@@ -103,6 +103,8 @@ module metadata_scanner
   logic [Y_CORD_W-1:0]  adj_neighbor_y_r;
   logic [DOF_W-1:0]     adj_neighbor_dof_r;
   logic [ADJ_COUNT_W-1:0] adj_msg_slot_r;
+  logic [X_CORD_W-1:0]  my_x_r;
+  logic [Y_CORD_W-1:0]  my_y_r;
 
   // SPM read request register
   logic                 spm_rd_pending_r;
@@ -116,7 +118,7 @@ module metadata_scanner
   wire [SPM_ADDR_W-1:0] adj_addr_w = hdr_adj_base_r + (SPM_ADDR_W'(adj_idx_r) << 1);
 
   // Local/remote classification
-  wire is_local_w = (adj_neighbor_x_r == my_x_i) && (adj_neighbor_y_r == my_y_i);
+  wire is_local_w = (adj_neighbor_x_r == my_x_r) && (adj_neighbor_y_r == my_y_r);
 
   // Output assignments
   assign cmd_ready_o = (state_r == S_IDLE);
@@ -158,7 +160,15 @@ module metadata_scanner
       adj_neighbor_y_r <= '0;
       adj_neighbor_dof_r <= '0;
       adj_msg_slot_r <= '0;
+      my_x_r <= '0;
+      my_y_r <= '0;
     end else begin
+      // The PE coordinates are configuration inputs.  Register them locally so
+      // local/remote classification does not create a direct input-to-output
+      // timing path through the adjacency stream.
+      my_x_r <= my_x_i;
+      my_y_r <= my_y_i;
+
       case (state_r)
         S_IDLE: begin
           if (cmd_valid_i) begin

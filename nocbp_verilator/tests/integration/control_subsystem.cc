@@ -18,6 +18,9 @@ static void tick(Vcontrol_subsystem_top* dut) {
 static void reset_dut(Vcontrol_subsystem_top* dut, int cycles = 5) {
   dut->rst_n = 0;
   dut->rootp->node_ready = 0;
+  dut->seed_valid = 0;
+  dut->seed_node_id = 0;
+  dut->seed_is_factor = 0;
   dut->wb_done = 0;
   dut->spm_rd_ready = 1;
   dut->spm_rd_data = 0;
@@ -29,26 +32,48 @@ static void reset_dut(Vcontrol_subsystem_top* dut, int cycles = 5) {
   dut->eval();  // propagate reset release, no clock edge
 }
 
+static void seed_node(Vcontrol_subsystem_top* dut, uint8_t node_id, bool is_factor) {
+  dut->seed_valid = 1;
+  dut->seed_node_id = node_id;
+  dut->seed_is_factor = is_factor ? 1 : 0;
+  tick(dut);
+  dut->seed_valid = 0;
+  dut->eval();
+}
+
+static void wait_for_sched(Vcontrol_subsystem_top* dut, int max_cycles = 8) {
+  for (int i = 0; i < max_cycles && !dut->sched_valid; ++i) tick(dut);
+}
+
 // Pack NodeHeader into 64-bit beat
 static uint64_t pack_header(uint16_t node_id, uint8_t dof, uint8_t adj_count,
-                            uint32_t adj_base, uint32_t state_base, uint8_t state_words) {
+                            uint32_t adj_base, uint32_t state_base, uint16_t state_words) {
+  constexpr int NODE_ID_W = 11;
+  constexpr int DOF_W = 4;
+  constexpr int ADJ_COUNT_W = 4;
+  constexpr int SPM_ADDR_W = 18;
   uint64_t h = 0;
-  h |= (uint64_t)(node_id & 0x3FF);
-  h |= (uint64_t)(dof & 0xF) << 10;
-  h |= (uint64_t)(adj_count & 0xF) << 14;
-  h |= (uint64_t)(adj_base & 0x3FFFF) << 18;
-  h |= (uint64_t)(state_base & 0x3FFFF) << 36;
-  h |= (uint64_t)(state_words & 0x3F) << 54;
+  h |= (uint64_t)(node_id & 0x7FF);
+  h |= (uint64_t)(dof & 0xF) << NODE_ID_W;
+  h |= (uint64_t)(adj_count & 0xF) << (NODE_ID_W + DOF_W);
+  h |= (uint64_t)(adj_base & 0x3FFFF) << (NODE_ID_W + DOF_W + ADJ_COUNT_W);
+  h |= (uint64_t)(state_base & 0x3FFFF) << (NODE_ID_W + DOF_W + ADJ_COUNT_W + SPM_ADDR_W);
+  h |= (uint64_t)(state_words & 0x1FF) << (NODE_ID_W + DOF_W + ADJ_COUNT_W + 2 * SPM_ADDR_W);
   return h;
 }
 
 // Pack AdjEntry into 64-bit beat
-static uint64_t pack_adj_entry(uint16_t neighbor_id, uint8_t nx, uint8_t ny, uint8_t is_local) {
+static uint64_t pack_adj_entry(uint16_t neighbor_id, uint8_t nx, uint8_t ny, uint8_t dof = 0, uint8_t msg_slot = 0) {
+  constexpr int NODE_ID_W = 11;
+  constexpr int X_CORD_W = 6;
+  constexpr int Y_CORD_W = 5;
+  constexpr int DOF_W = 4;
   uint64_t e = 0;
-  e |= (uint64_t)(neighbor_id & 0x3FF);
-  e |= (uint64_t)(nx & 0x3F) << 10;
-  e |= (uint64_t)(ny & 0x1F) << 16;
-  e |= (uint64_t)(is_local & 1) << 21;
+  e |= (uint64_t)(neighbor_id & 0x7FF);
+  e |= (uint64_t)(nx & 0x3F) << NODE_ID_W;
+  e |= (uint64_t)(ny & 0x1F) << (NODE_ID_W + X_CORD_W);
+  e |= (uint64_t)(dof & 0xF) << (NODE_ID_W + X_CORD_W + Y_CORD_W);
+  e |= (uint64_t)(msg_slot & 0xF) << (NODE_ID_W + X_CORD_W + Y_CORD_W + DOF_W);
   return e;
 }
 
@@ -58,11 +83,11 @@ static int test_full_pipeline(Vcontrol_subsystem_top* dut) {
   reset_dut(dut);
   int pass = 1;
 
-  // Node 16 ready in factor phase
-  dut->rootp->node_ready = (1ULL << 16);
-  tick(dut);
+  // Seed node 16 in factor phase through the explicit scheduler input.
+  seed_node(dut, 16, true);
+  wait_for_sched(dut);
 
-  // T+1: scheduler should select node 16
+  // Scheduler should select node 16
   if (!dut->sched_valid || dut->sched_node_id != 16 || !dut->phase_factor_first) {
     fprintf(stderr, "    FAIL T+1: sched_valid=%d id=%d factor=%d",
             dut->sched_valid, dut->sched_node_id, dut->phase_factor_first);
@@ -90,7 +115,7 @@ static int test_full_pipeline(Vcontrol_subsystem_top* dut) {
   }
 
   // Provide AdjEntry 0: neighbor=32, x=1, y=0, local=1
-  dut->spm_rd_data = pack_adj_entry(32, 1, 0, 1);
+  dut->spm_rd_data = pack_adj_entry(32, 1, 0);
   tick(dut);
 
   // T+4: scanner outputs adj 0 and requests adj 1 (addr=4)
@@ -119,7 +144,7 @@ static int test_full_pipeline(Vcontrol_subsystem_top* dut) {
   }
 
   // Provide AdjEntry 1: neighbor=48, x=2, y=1, local=0
-  dut->spm_rd_data = pack_adj_entry(48, 2, 1, 0);
+  dut->spm_rd_data = pack_adj_entry(48, 2, 1);
   tick(dut);
 
   // T+5: second adj entry
@@ -142,9 +167,9 @@ static int test_phase_switch(Vcontrol_subsystem_top* dut) {
   reset_dut(dut);
   int pass = 1;
 
-  // Set node 20 ready in factor phase
-  dut->rootp->node_ready = (1ULL << 20);
-  tick(dut);
+  // Seed node 20 in factor phase.
+  seed_node(dut, 20, true);
+  wait_for_sched(dut);
 
   // Scheduler should select node 20 in factor phase
   if (!dut->sched_valid || dut->sched_node_id != 20 || !dut->phase_factor_first) {
@@ -178,11 +203,11 @@ static int test_multiple_nodes(Vcontrol_subsystem_top* dut) {
   reset_dut(dut);
   int pass = 1;
 
-  // Three factor nodes ready: 16, 32, 48
-  dut->rootp->node_ready = (1ULL << 16) | (1ULL << 32) | (1ULL << 48);
+  // First factor node seeded: 16
+  seed_node(dut, 16, true);
 
-  // T+1: node 16 selected
-  tick(dut);
+  // Node 16 selected
+  wait_for_sched(dut);
   if (!dut->sched_valid || dut->sched_node_id != 16) {
     fprintf(stderr, "    FAIL first: expected node 16, got %d", dut->sched_node_id);
     pass = 0;
@@ -193,8 +218,8 @@ static int test_multiple_nodes(Vcontrol_subsystem_top* dut) {
   tick(dut);  // S_RD_HEADER -> S_PARSE_HDR -> S_DONE
   tick(dut);  // S_DONE -> S_IDLE, scheduler advances to 32
 
-  // Node 32 selected
-  tick(dut);
+  seed_node(dut, 32, true);
+  wait_for_sched(dut);
   if (!dut->sched_valid || dut->sched_node_id != 32) {
     fprintf(stderr, "\n    FAIL second: expected node 32, got %d", dut->sched_node_id);
     pass = 0;
@@ -205,8 +230,8 @@ static int test_multiple_nodes(Vcontrol_subsystem_top* dut) {
   tick(dut);
   tick(dut);
 
-  // Node 48 selected
-  tick(dut);
+  seed_node(dut, 48, true);
+  wait_for_sched(dut);
   if (!dut->sched_valid || dut->sched_node_id != 48) {
     fprintf(stderr, "\n    FAIL third: expected node 48, got %d", dut->sched_node_id);
     pass = 0;

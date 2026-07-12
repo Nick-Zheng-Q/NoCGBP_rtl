@@ -44,6 +44,26 @@ host / global control
 
 SPM 地址生成、adjacency scan、local/remote 判断、remote fetch、NoC mailbox 编解码都在 compute core 外面。
 
+当前 `compute_unit_wrapper` 的实际实现是一个 V1a 级别的 overlap 原型：
+
+```text
+SLOT_COUNT = 2
+MAX_SLOT_BEATS = 128
+一个 gbp_compute_core
+一个 slot 可以继续接收/read operand beats，另一个 slot 交给 core replay/compute
+```
+
+这只 overlap operand fill 和 core compute。它没有在不同 node 之间同时执行
+`CAVITY / LDLT / SCHUR / DAMP` 多个 compute stage，也没有复制第二套 compute core。
+当前 slot payload 保存在 `compute_unit_wrapper.sv` 的寄存器数组里：
+
+```text
+slot_beat_data_r[SLOT_COUNT][MAX_SLOT_BEATS][OPERAND_STREAM_WIDTH*32]
+```
+
+按当前参数，这个数组仅数据部分就是约 8KiB。它不是
+`10_COMPUTE_PIPELINE_SLOT_DESIGN.md` 里计划的 staging SRAM / SPM-reserved slot。
+
 ---
 
 ### 1.2 支持的计算类型
@@ -159,6 +179,8 @@ state_base + 3: residual
 ```text
 SCHUR 现在是 3 条 FMA lane，不是文档计划里的 6 或 8 条。
 当前也还不是 V1b 的多 slot stage-overlap pipeline。
+LDLT 当前由 gbp_compute_core 内部实例化；compute_unit_wrapper 使用 EXTERNAL_LDLT_P=0。
+relin/robust decode 端口存在，但当前 compute core 没有接 relinearization 或 robust scale datapath。
 ```
 
 ---
@@ -209,27 +231,28 @@ NOCBP_DATASET_ITERS=1 \
 make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node VERILATOR_WARNINGS=none run
 ```
 
-当前结果：
+当前大图一轮结果以 `docs/gbp_pe/15_A_STAGE_BRINGUP_STATUS.md` 的 A-stage run 为准。
+stride anchors、DMA load、GS DMA、directed pairwise 的 line1000 一轮结果是：
 
 ```text
 completed_cmds = 2998
-compute cycles = 48504
-throughput     = 0.061809 cmd/cycle
+compute cycles = 45958
+throughput     = 0.065233 cmd/cycle
 
 factor phase:
   directed factor-message nodes = 1998
-  bitmap waves                  = 32
-  cycles                        = 32597
-  cycles/node                   = 16.31
+  cycles                        = 33108
+  cycles/node                   = 16.57
 
 variable phase:
   variable nodes = 1000
-  bitmap waves   = 16
-  cycles         = 15867
-  cycles/node    = 15.87
+  cycles         = 12810
+  cycles/node    = 12.81
 
-compute_pipeline_busy_util avg = 99.62%
+compute_pipeline_busy_util avg = 99.10%
 remote_fetch tx_req/rx_req     = 1998 / 1998
+DMA load                       = 12 descriptors, 209824 words, 314761 cycles
+MAE                            = 9.99999998 -> 9.59344753
 ```
 
 这里每个 pairwise edge 被展开成两条 directed factor-message command：
@@ -260,22 +283,28 @@ line1000:    V=1000 F=999  directed factor nodes=1998  PASS
 lattice1000: V=992  F=1921 directed factor nodes=3842  PASS
 ```
 
-Observed SPM written footprint for lattice1000 one iteration after avoiding the runtime staging area:
+The current limiting count is no longer 10-bit node id space.  The current RTL package parameters are:
 
 ```text
-total_written_words=182676  // line1000
+TOTAL_SPM_BYTES   = 1 MiB total target SPM
+TARGET_NUM_PE     = 16
+SPM_BYTES_PER_PE  = 64 KiB
+SPM_WORDS_PER_PE  = 16K 32-bit words
+SPM_ADDR_W        = 14
 ```
 
-This is well below the 1 MiB/PE SPM capacity. The current limiting count is no longer 10-bit node id space. The synthetic SPM layout must not overlap:
+Runtime staging is placed at the top of the per-PE SPM address space:
 
 ```text
-STAGING_BASE_WORD   = 0x08000
 STAGING_ENTRY_WORDS = 64
 STAGING_ENTRIES     = 64
-staging range       = 0x08000 .. 0x08fff
+STAGING_REGION      = 4096 words
+STAGING_BASE_WORD   = SPM_WORDS_PER_PE - 4096 = 0x3000
+staging range       = 0x3000 .. 0x3fff
 ```
 
-Dataset sections may be compacted around that range, but state/adjacency sections must not use it because remote fetch responses write there during runtime.
+Dataset sections must not overlap this range because remote fetch responses write there during runtime.
+The C++ loader/DMA model can print aggregate section and DMA word counts across all PEs; those numbers should not be confused with the 14-bit per-PE RTL SPM word address space.
 
 #### Historical note: old one-neighbor synthetic convergence runs
 
@@ -483,15 +512,21 @@ DMA load 只负责把 host/DRAM 中已经排好的 SPM image 搬进每个 PE 的
 header_addr = node_id * 2
 ```
 
-header packed fields：
+header packed fields use the current `gbp_pkg.sv` widths:
 
 ```text
-node_id       [9:0]
-dof           [13:10]
-adj_count     [17:14]
-adj_base      [35:18]
-state_base    [53:36]
-state_words   [59:54]
+NODE_ID_W     = 11
+DOF_W         = 4
+ADJ_COUNT_W   = 4
+SPM_ADDR_W    = 14
+STATE_WORDS_W = 9
+
+node_id       [10:0]
+dof           [14:11]
+adj_count     [18:15]
+adj_base      [32:19]
+state_base    [46:33]
+state_words   [55:47]
 ```
 
 含义：
@@ -520,14 +555,20 @@ factor   node_id = 512 + local_factor_index_on_this_PE
 
 每条 adjacency entry 说明当前 node 的一个邻居在哪里，以及读这个邻居时需要什么信息。
 
-当前 packed fields：
+当前 packed fields use the current package widths:
 
 ```text
-neighbor_id      [9:0]
-neighbor_x       [15:10]
-neighbor_y       [20:16]
-neighbor_dof     [24:21]
-msg_slot         [28:25]
+NODE_ID_W   = 11
+X_CORD_W    = 6
+Y_CORD_W    = 5
+DOF_W       = 4
+ADJ_COUNT_W = 4
+
+neighbor_id      [10:0]
+neighbor_x       [16:11]
+neighbor_y       [21:17]
+neighbor_dof     [25:22]
+msg_slot         [29:26]
 ```
 
 含义：
@@ -790,16 +831,19 @@ eta + packed Lambda + optional mu/residual
 
 response collector 收到 data 后写入本地 STAGING。
 
-当前 `response_collector` 在收到 DONE 之后再把组装好的 64-bit write
-beat 写入 STAGING。因此内部 write-beat FIFO 必须能容纳一次完整 compact
-fetch payload。NodeHeader 里的 `state_words` 字段当前是 6 bit，最大 63
-个 FP32 word，对应 `ceil(63/2)=32` 个 64-bit write beat。FIFO 深度按
-32 配置；这覆盖 dim=6 compact Gaussian message：
+当前 `response_collector` 把 32-bit NoC flit 组装成 64-bit SPM write beat，
+然后写入 STAGING。`STATE_WORDS_W` 现在是 9 bit，但当前
+`response_collector` 的内部 write-beat FIFO 深度仍是 32。也就是说，当前
+fetch response 的实际安全 payload 应保持在最多 32 个 64-bit write beat 内。
+这覆盖 dim=6 compact Gaussian message：
 
 ```text
 E(6) = 6 + 6*7/2 = 27 FP32 words
 ceil(27/2) = 14 64-bit write beats
 ```
+
+如果以后真的要通过 fetch response 返回接近 `STATE_WORDS_W` 上限的 511-word
+state block，需要扩大 response collector FIFO 或改成流式写 STAGING。
 
 ---
 
@@ -1005,7 +1049,7 @@ DMA load:
   cycles      = 314761
 
 compute:
-  cycles      = 45746
+  cycles      = 45958
 ```
 
 lattice1000 dim=1 directed-pairwise 一轮观察到：
@@ -1017,7 +1061,7 @@ DMA load:
   cycles      = 557769
 
 compute:
-  cycles      = 80382
+  cycles      = 80580
 ```
 
 DMA descriptor 目前由 C++ testbench 下发。后续需要接到真正的 Global Scheduler。
@@ -1028,8 +1072,8 @@ The table below is the current practical baseline for speed work.  It uses the r
 
 | dataset | anchors | iters | initial MAE | final/best MAE | compute cycles/iter | factor cycles/iter | variable cycles/iter | DMA desc | DMA words | DMA cycles |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| line1000 | 1 | 1 | 9.99999998 | 9.99748186 | 45746 | 33108 | 12598 | 12 | 209824 | 314761 |
-| lattice1000 | 1 | 1 | 9.99999997 | 9.99488130 | 80382 | 63822 | 16520 | 16 | 371824 | 557769 |
+| line1000 | 17 stride64 | 1 | 9.99999998 | 9.59344753 | 45958 | 33108 | 12810 | 12 | 209824 | 314761 |
+| lattice1000 | 17 stride64 | 1 | 9.99999997 | 9.54859522 | 80580 | 63822 | 16718 | 16 | 371824 | 557769 |
 | line1000 | 17 stride64 | 5 | 9.99999998 | 8.28152058 | 46132 | 33039 | 13053 | 12 | 209824 | 314761 |
 | lattice1000 | 17 stride64 | 3 | 9.99999997 | 8.82220116 | 80653 | 63801 | 16812 | 16 | 371824 | 557769 |
 
@@ -1118,8 +1162,8 @@ So this path is only attractive if the DMA descriptor table and descriptor issue
    dim=1 directed-pairwise synthetic line1000/lattice1000 路径已经能跑一轮并用 C++ golden 检查 factor message 和 variable belief。加入 dataset anchor 后，一轮 MAE 已经开始下降：
 
    ```text
-   line1000:    initial MAE 9.99999998 -> iter1 MAE 9.99748186
-   lattice1000: initial MAE 9.99999997 -> iter1 MAE 9.99488130
+   line1000 stride64:    initial MAE 9.99999998 -> iter1 MAE 9.59344753
+   lattice1000 stride64: initial MAE 9.99999997 -> iter1 MAE 9.54859522
    ```
 
 line100 20 轮也已经验证 MAE 持续下降：

@@ -25,9 +25,6 @@ module gbp_pe_control_subsystem
     input  logic clk,
     input  logic rst_n,
 
-    // From fetch subsystem: node readiness
-    input  logic [NUM_NODES-1:0] node_ready_i,
-
     // External start instruction and reverse_index_lookup affected nodes
     input  logic                 start_valid_i,
     output logic                 start_ready_o,
@@ -96,6 +93,12 @@ module gbp_pe_control_subsystem
     input  logic [ADJ_COUNT_W-1:0] remote_base_edge_idx_i,
     input  logic [SPM_ADDR_W-1:0] remote_base_addr_i,
 
+    // From fetch scoreboard: bit is set after all remote fetch responses for
+    // that consumer node have been staged into SPM.  The staging address can
+    // arrive earlier than the data, so command issue must wait for this bit
+    // when the scanned node has at least one remote dependency.
+    input  logic [NUM_NODES-1:0] node_ready_i,
+
     // Scoreboard reset from writeback controller
     input  logic                 reset_valid_i,
     input  logic [NODE_ID_W-1:0] reset_node_id_i,
@@ -139,7 +142,6 @@ module gbp_pe_control_subsystem
   logic                 scheduler_has_any_pending;
   logic                 phase_factor_first;
   logic                 phase_switch_pulse;
-  logic [NUM_NODES-1:0] visited_mask;
   logic                 phase_no_schedulable;
   logic                 phase_had_pending_r;
 
@@ -147,12 +149,10 @@ module gbp_pe_control_subsystem
     .clk_i(clk)
     ,.rst_n_i(rst_n)
     ,.sched_valid_i(sched_valid)
-    ,.sched_node_id_i(sched_node_id)
     ,.no_schedulable_nodes_i(phase_no_schedulable)
     ,.wb_done_i(wb_done_i)
     ,.phase_factor_first_o(phase_factor_first)
     ,.phase_switch_pulse_o(phase_switch_pulse)
-    ,.visited_mask_o(visited_mask)
   );
 
   // ========================================================================
@@ -163,9 +163,7 @@ module gbp_pe_control_subsystem
   logic sched_affected_ready;
   logic [NODE_ID_W-1:0] sched_affected_id;
   logic sched_affected_is_factor;
-  logic sched_affected_force_legacy;
-
-  logic [NUM_NODES-1:0] sched_node_ready;
+  logic sched_affected_force_fifo;
 
   logic range_active_r;
   logic [NODE_ID_W-1:0] range_next_node_r;
@@ -176,7 +174,7 @@ module gbp_pe_control_subsystem
   wire range_issue_w = range_active_r && sched_affected_ready;
   wire range_accept_w = range_start_valid_i && range_start_ready_o;
 
-  assign range_start_ready_o = !range_active_r && !start_valid_i;
+  assign range_start_ready_o = !range_active_r;
   assign range_seed_busy_o   = range_active_r;
   assign range_seed_done_o   = range_seed_done_r;
 
@@ -211,13 +209,12 @@ module gbp_pe_control_subsystem
     end
   end
 
-  assign sched_node_ready = EXPLICIT_START_ONLY ? '0 : node_ready_i;
   assign sched_affected_valid = range_active_r || start_valid_i || (!EXPLICIT_START_ONLY && affected_valid_i);
   assign sched_affected_id    = range_active_r ? range_next_node_r
                                 : (start_valid_i ? start_node_id_i : affected_local_id_i);
   assign sched_affected_is_factor = range_active_r ? range_is_factor_r
                                       : (start_valid_i ? start_is_factor_i : 1'b0);
-  assign sched_affected_force_legacy = range_active_r || start_valid_i;
+  assign sched_affected_force_fifo = range_active_r || start_valid_i;
   assign start_ready_o        = !range_active_r && sched_affected_ready;
 
   node_scheduler u_node_scheduler (
@@ -225,13 +222,11 @@ module gbp_pe_control_subsystem
     ,.rst_n_i(rst_n)
     ,.phase_factor_first_i(phase_factor_first)
     ,.phase_switch_i(phase_switch_pulse)
-    ,.node_ready_i(sched_node_ready)
-    ,.visited_mask_i(visited_mask)
     ,.affected_valid_i(sched_affected_valid)
     ,.affected_ready_o(sched_affected_ready)
     ,.affected_local_id_i(sched_affected_id)
     ,.affected_is_factor_i(sched_affected_is_factor)
-    ,.affected_force_legacy_i(sched_affected_force_legacy)
+    ,.affected_force_fifo_i(sched_affected_force_fifo)
     ,.bitmap_wr_valid_i(bitmap_wr_valid_i)
     ,.bitmap_wr_ready_o(bitmap_wr_ready_o)
     ,.bitmap_wr_is_factor_i(bitmap_wr_is_factor_i)
@@ -407,6 +402,7 @@ module gbp_pe_control_subsystem
   logic [SPM_ADDR_W-1:0]  lr_state_base_r;
   logic [STATE_WORDS_W-1:0] lr_state_words_r;
   logic [STATE_WORDS_W-1:0] lr_state_cnt_r;
+  logic [SPM_ADDR_W-1:0]    lr_spm_rd_addr_r;
   logic                     lr_wait_resp_r;
   logic [BEAT_BITS-1:0]     lr_hdr_data_r;
 
@@ -419,9 +415,7 @@ module gbp_pe_control_subsystem
   // [+: STATE_WORDS_W]                 state_words
 
   wire [SPM_ADDR_W-1:0] lr_spm_rd_addr_w;
-  assign lr_spm_rd_addr_w = (lr_state_r == S_RD_HDR)
-                              ? (SPM_ADDR_W'(lr_neighbor_id_r) << 1)
-                              : lr_state_base_r + SPM_ADDR_W'(lr_state_cnt_r);
+  assign lr_spm_rd_addr_w = lr_spm_rd_addr_r;
 
   // The SPM read port returns data after the request cycle.  The shared port
   // therefore records which internal user owns the outstanding request, and
@@ -443,8 +437,14 @@ module gbp_pe_control_subsystem
   logic lr_spm_rd_ready;
   logic rd_take_lr_w;
   logic rd_take_ms_w;
+  logic [1:0] local_count_r;
+  logic [1:0][FP32_W-1:0] local_data_fifo_r;
+  logic [1:0] local_last_fifo_r;
+  wire  local_out_can_accept_w = (local_count_r != 2'd2);
+  wire  local_push_w = (lr_state_r == S_RD_STATE) && lr_spm_rd_ready;
 
-  assign lr_spm_req = (lr_state_r != S_PASS);
+  assign lr_spm_req = (lr_state_r != S_PASS)
+                    && ((lr_state_r != S_RD_STATE) || local_out_can_accept_w);
   assign rd_take_lr_w = !rd_busy_r && !rd_drain_r && lr_spm_req;
   assign rd_take_ms_w = !rd_busy_r && !rd_drain_r && !lr_spm_req && ms_spm_rd_valid;
 
@@ -491,13 +491,14 @@ module gbp_pe_control_subsystem
     end
   end
 
-  // adjacency backpressure: scanner stalls when we are reading local state.
-  // For every remote edge, also wait until the fetch subsystem accepts the
-  // edge so the scanner cannot advance past an unfetched remote dependency.
+  // adjacency backpressure: scanner stalls when the local reader is busy.
+  // Send every adjacency entry to the fetch scoreboard, including local
+  // entries.  The scoreboard uses adj_last_i to know that all dependencies for
+  // the selected node have been seen; if only remote entries are sent, a node
+  // whose final adjacency is local can wait forever with pending count zero.
   assign ms_adj_ready = (lr_state_r == S_PASS)
-                     && (ms_adj_is_local
-                         || !scan_ctx_valid_r
-                         || adj_ready_i);
+                     && scan_ctx_valid_r
+                     && adj_ready_i;
 
   function automatic logic [SPM_ADDR_W-1:0] compact_words_for_dof(input logic [DOF_W-1:0] dof);
     case (dof)
@@ -507,9 +508,9 @@ module gbp_pe_control_subsystem
     endcase
   endfunction
 
-  // Adjacency output to fetch subsystem: every remote adjacency must be
-  // registered so compute sees a staging address after the response arrives.
-  assign adj_valid_o       = ms_adj_valid && !ms_adj_is_local && scan_ctx_valid_r;
+  // Adjacency output to fetch subsystem: every entry is sent so the scoreboard
+  // sees adj_last_i.  Only remote entries allocate a fetch/staging address.
+  assign adj_valid_o       = ms_adj_valid && scan_ctx_valid_r;
   assign adj_neighbor_id_o = ms_adj_neighbor_id;
   assign adj_neighbor_x_o  = ms_adj_neighbor_x;
   assign adj_neighbor_y_o  = ms_adj_neighbor_y;
@@ -530,8 +531,26 @@ module gbp_pe_control_subsystem
   logic [MAX_ADJ_COUNT-1:0]                wb_adj_is_local_r;
   logic [ADJ_COUNT_W-1:0]                  wb_adj_count_r;
 
+  wire lr_local_base_valid_w = (lr_state_r == S_PARSE_HDR) && ctx_valid_r[lr_ctx_idx_r];
+  wire [SPM_ADDR_W-1:0] lr_local_base_addr_w =
+      lr_hdr_data_r[NODE_ID_W + DOF_W + ADJ_COUNT_W + SPM_ADDR_W +: SPM_ADDR_W]
+    + (SPM_ADDR_W'(lr_msg_slot_r) * compact_words_for_dof(ctx_neighbor_dofs_r[lr_ctx_idx_r][lr_edge_idx_r]));
+
   logic [CTX_IDX_W-1:0] cmd_pick_idx;
   logic                 cmd_pick_found;
+  logic                 cmd_valid_r;
+  logic [CTX_IDX_W-1:0] cmd_ctx_idx_r;
+  logic [NODE_ID_W-1:0] cmd_node_id_r;
+  logic                 cmd_is_factor_r;
+  logic [DOF_W-1:0]     cmd_dof_r;
+  logic [ADJ_COUNT_W-1:0] cmd_adj_count_r;
+  logic [STATE_WORDS_W-1:0] cmd_state_words_r;
+  logic [SPM_ADDR_W-1:0] cmd_state_base_r;
+  logic [MAX_ADJ_COUNT-1:0][DOF_W-1:0] cmd_neighbor_dofs_r;
+  logic [MAX_ADJ_COUNT-1:0][SPM_ADDR_W-1:0] cmd_msg_bases_r;
+  wire                  cmd_load_w = !cmd_valid_r && cmd_pick_found && (lr_state_r == S_PASS);
+  wire                  cmd_fire_w = cmd_valid_r && cmd_ready_i;
+
   always_comb begin
     cmd_pick_idx = '0;
     cmd_pick_found = 1'b0;
@@ -563,7 +582,21 @@ module gbp_pe_control_subsystem
       scan_ctx_idx_r <= '0;
       wb_adj_count_r <= '0;
       wb_adj_is_local_r <= '0;
+      cmd_valid_r <= 1'b0;
+      cmd_ctx_idx_r <= '0;
+      cmd_node_id_r <= '0;
+      cmd_is_factor_r <= 1'b0;
+      cmd_dof_r <= '0;
+      cmd_adj_count_r <= '0;
+      cmd_state_words_r <= '0;
+      cmd_state_base_r <= '0;
+      cmd_neighbor_dofs_r <= '0;
+      cmd_msg_bases_r <= '0;
     end else begin
+      if (cmd_fire_w) begin
+        cmd_valid_r <= 1'b0;
+      end
+
       if (ms_cmd_valid && ms_cmd_ready) begin
         ctx_valid_r[free_ctx_idx] <= 1'b1;
         ctx_meta_done_r[free_ctx_idx] <= 1'b0;
@@ -615,13 +648,23 @@ module gbp_pe_control_subsystem
         end
       end
 
-      if (cmd_valid_o && cmd_ready_i) begin
+      if (cmd_load_w) begin
         ctx_in_compute_r[cmd_pick_idx] <= 1'b1;
         wb_adj_count_r <= ctx_adj_count_r[cmd_pick_idx];
         wb_adj_neighbor_ids_r <= ctx_neighbor_ids_r[cmd_pick_idx];
         wb_adj_neighbor_xs_r <= ctx_neighbor_xs_r[cmd_pick_idx];
         wb_adj_neighbor_ys_r <= ctx_neighbor_ys_r[cmd_pick_idx];
         wb_adj_is_local_r <= ctx_is_local_r[cmd_pick_idx];
+        cmd_valid_r <= 1'b1;
+        cmd_ctx_idx_r <= cmd_pick_idx;
+        cmd_node_id_r <= ctx_node_id_r[cmd_pick_idx];
+        cmd_is_factor_r <= ctx_is_factor_r[cmd_pick_idx];
+        cmd_dof_r <= ctx_dof_r[cmd_pick_idx];
+        cmd_adj_count_r <= ctx_adj_count_r[cmd_pick_idx];
+        cmd_state_words_r <= ctx_state_words_r[cmd_pick_idx];
+        cmd_state_base_r <= ctx_state_base_r[cmd_pick_idx];
+        cmd_neighbor_dofs_r <= ctx_neighbor_dofs_r[cmd_pick_idx];
+        cmd_msg_bases_r <= ctx_msg_bases_r[cmd_pick_idx];
       end
 
       if (reset_valid_i) begin
@@ -634,6 +677,9 @@ module gbp_pe_control_subsystem
             ctx_scan_done_r[i] <= 1'b0;
             ctx_local_count_r[i] <= '0;
             ctx_local_base_count_r[i] <= '0;
+            if (cmd_valid_r && (cmd_ctx_idx_r == CTX_IDX_W'(i))) begin
+              cmd_valid_r <= 1'b0;
+            end
           end
         end
       end
@@ -649,6 +695,11 @@ module gbp_pe_control_subsystem
             ctx_remote_base_count_r[i] <= ctx_remote_base_count_r[i] + 1'b1;
           end
         end
+      end
+
+      if (lr_local_base_valid_w) begin
+        ctx_msg_bases_r[lr_ctx_idx_r][lr_edge_idx_r] <= lr_local_base_addr_w;
+        ctx_local_base_count_r[lr_ctx_idx_r] <= ctx_local_base_count_r[lr_ctx_idx_r] + 1'b1;
       end
     end
   end
@@ -671,9 +722,54 @@ module gbp_pe_control_subsystem
       lr_state_base_r <= '0;
       lr_state_words_r <= '0;
       lr_state_cnt_r <= '0;
+      lr_spm_rd_addr_r <= '0;
       lr_wait_resp_r <= 1'b0;
       lr_hdr_data_r <= '0;
+      local_count_r <= '0;
+      local_data_fifo_r <= '0;
+      local_last_fifo_r <= '0;
     end else begin
+      case ({local_push_w, (local_count_r != 0) && local_ready_i})
+        2'b01: begin
+          if (local_count_r == 2'd2) begin
+            local_data_fifo_r[0] <= local_data_fifo_r[1];
+            local_last_fifo_r[0] <= local_last_fifo_r[1];
+          end
+          local_count_r <= local_count_r - 1'b1;
+        end
+
+        2'b10: begin
+          if (local_count_r == 2'd0) begin
+            local_data_fifo_r[0] <= spm_rd_data_i[FP32_W-1:0];
+            local_last_fifo_r[0] <= (lr_state_cnt_r + 1 == lr_state_words_r);
+          end else begin
+            local_data_fifo_r[1] <= spm_rd_data_i[FP32_W-1:0];
+            local_last_fifo_r[1] <= (lr_state_cnt_r + 1 == lr_state_words_r);
+          end
+          local_count_r <= local_count_r + 1'b1;
+        end
+
+        2'b11: begin
+          if (local_count_r == 2'd1) begin
+            local_data_fifo_r[0] <= spm_rd_data_i[FP32_W-1:0];
+            local_last_fifo_r[0] <= (lr_state_cnt_r + 1 == lr_state_words_r);
+          end else begin
+            local_data_fifo_r[0] <= local_data_fifo_r[1];
+            local_last_fifo_r[0] <= local_last_fifo_r[1];
+            local_data_fifo_r[1] <= spm_rd_data_i[FP32_W-1:0];
+            local_last_fifo_r[1] <= (lr_state_cnt_r + 1 == lr_state_words_r);
+          end
+        end
+
+        default: begin
+        end
+      endcase
+
+      if (local_count_r == 2'd1 && local_ready_i && !local_push_w) begin
+        local_data_fifo_r[0] <= '0;
+        local_last_fifo_r[0] <= 1'b0;
+      end
+
       case (lr_state_r)
         S_PASS: begin
           if (wb_lr_valid_i) begin
@@ -681,6 +777,7 @@ module gbp_pe_control_subsystem
             lr_state_base_r  <= wb_lr_state_base_i;
             lr_state_words_r <= wb_lr_state_words_i;
             lr_state_cnt_r   <= '0;
+            lr_spm_rd_addr_r <= wb_lr_state_base_i;
             lr_state_r       <= (wb_lr_state_words_i == 0) ? S_PASS : S_RD_STATE;
           end else if (ms_adj_valid && ms_adj_ready && ms_adj_is_local) begin
             lr_neighbor_id_r <= ms_adj_neighbor_id;
@@ -689,6 +786,7 @@ module gbp_pe_control_subsystem
             lr_adj_last_r    <= ms_adj_last;
             lr_ctx_idx_r     <= scan_ctx_idx_r;
             lr_wait_resp_r  <= 1'b1;
+            lr_spm_rd_addr_r <= (SPM_ADDR_W'(ms_adj_neighbor_id) << 1);
             lr_state_r       <= S_RD_HDR;
           end
         end
@@ -705,13 +803,8 @@ module gbp_pe_control_subsystem
         S_PARSE_HDR: begin
           lr_state_base_r  <= lr_hdr_data_r[NODE_ID_W + DOF_W + ADJ_COUNT_W + SPM_ADDR_W +: SPM_ADDR_W];
           lr_state_words_r <= lr_hdr_data_r[NODE_ID_W + DOF_W + ADJ_COUNT_W + 2*SPM_ADDR_W +: STATE_WORDS_W];
-          if (ctx_valid_r[lr_ctx_idx_r]) begin
-            ctx_msg_bases_r[lr_ctx_idx_r][lr_edge_idx_r] <=
-                lr_hdr_data_r[NODE_ID_W + DOF_W + ADJ_COUNT_W + SPM_ADDR_W +: SPM_ADDR_W]
-              + (SPM_ADDR_W'(lr_msg_slot_r) * compact_words_for_dof(ctx_neighbor_dofs_r[lr_ctx_idx_r][lr_edge_idx_r]));
-            ctx_local_base_count_r[lr_ctx_idx_r] <= ctx_local_base_count_r[lr_ctx_idx_r] + 1'b1;
-          end
           lr_state_cnt_r   <= '0;
+          lr_spm_rd_addr_r <= lr_hdr_data_r[NODE_ID_W + DOF_W + ADJ_COUNT_W + SPM_ADDR_W +: SPM_ADDR_W];
           if (!READ_LOCAL_STATE_STREAM ||
               (lr_hdr_data_r[NODE_ID_W + DOF_W + ADJ_COUNT_W + 2*SPM_ADDR_W +: STATE_WORDS_W] == 0)) begin
             lr_state_r <= S_PASS;
@@ -721,12 +814,13 @@ module gbp_pe_control_subsystem
         end
 
         S_RD_STATE: begin
-          if (lr_spm_rd_ready && local_ready_i) begin
+          if (lr_spm_rd_ready) begin
             if (lr_state_cnt_r + 1 == lr_state_words_r) begin
               lr_state_cnt_r <= '0;
               lr_state_r <= S_PASS;
             end else begin
               lr_state_cnt_r <= lr_state_cnt_r + 1;
+              lr_spm_rd_addr_r <= lr_spm_rd_addr_r + SPM_ADDR_W'(1);
             end
           end
         end
@@ -737,23 +831,24 @@ module gbp_pe_control_subsystem
   end
 
   // Local state output to accumulator
-  // In S_RD_STATE, every cycle we have a new word available (1-cycle SPM read latency)
-  assign local_valid_o = (lr_state_r == S_RD_STATE) && lr_spm_rd_ready;
-  assign local_data_o  = spm_rd_data_i[FP32_W-1:0];  // lower 32b of 64b beat
-  assign local_last_o  = (lr_state_r == S_RD_STATE) && lr_spm_rd_ready &&
-                         (lr_state_cnt_r + 1 == lr_state_words_r);
+  // Register the SPM response before exposing it to the accumulator.  This
+  // removes the direct spm_rd_ready_i/spm_rd_data_i to local_*_o path and keeps
+  // payload stable while local_valid_o is asserted.
+  assign local_valid_o = (local_count_r != 0);
+  assign local_data_o  = local_data_fifo_r[0];
+  assign local_last_o  = local_last_fifo_r[0];
 
   // ========================================================================
   // Command issue to compute subsystem
   // ========================================================================
-  assign cmd_valid_o       = cmd_pick_found && (lr_state_r == S_PASS);
-  assign cmd_node_id_o     = ctx_node_id_r[cmd_pick_idx];
-  assign cmd_is_factor_o   = ctx_is_factor_r[cmd_pick_idx];
-  assign cmd_dof_o         = ctx_dof_r[cmd_pick_idx];
-  assign cmd_adj_count_o   = ctx_adj_count_r[cmd_pick_idx];
-  assign cmd_state_words_o = ctx_state_words_r[cmd_pick_idx];
-  assign cmd_state_base_o  = ctx_state_base_r[cmd_pick_idx];
-  assign cmd_neighbor_dofs_o = ctx_neighbor_dofs_r[cmd_pick_idx];
-  assign cmd_msg_bases_o     = ctx_msg_bases_r[cmd_pick_idx];
+  assign cmd_valid_o       = cmd_valid_r;
+  assign cmd_node_id_o     = cmd_node_id_r;
+  assign cmd_is_factor_o   = cmd_is_factor_r;
+  assign cmd_dof_o         = cmd_dof_r;
+  assign cmd_adj_count_o   = cmd_adj_count_r;
+  assign cmd_state_words_o = cmd_state_words_r;
+  assign cmd_state_base_o  = cmd_state_base_r;
+  assign cmd_neighbor_dofs_o = cmd_neighbor_dofs_r;
+  assign cmd_msg_bases_o     = cmd_msg_bases_r;
 
 endmodule

@@ -267,6 +267,8 @@ module gbp_pe_compute_subsystem
   logic                                   done_q_pop_w;
   logic                                   done_q_push_w;
 
+  logic wse_done_valid;
+
   // Reconstruct writeback_record_t for wb_to_wse_adapter
   always_comb begin
     wrapper_wb.addr        = wrapper_wb_addr;
@@ -448,7 +450,6 @@ module gbp_pe_compute_subsystem
   logic [          15:0] wse_desc_word_count;
   logic wse_word_valid, wse_word_ready;
   logic [FP32_W-1:0] wse_word_data;
-  logic wse_done_valid;
 
   wb_to_wse_adapter u_wb_adapter (
       .clk_i            (clk),

@@ -26,12 +26,12 @@ def encode_node_header(node_id: int, dof: int, adj_count: int,
                        adj_base: int, state_base: int, state_words: int) -> int:
     """Encode NodeHeader into 64-bit value matching RTL bit layout."""
     h = 0
-    h |= (node_id & 0x3FF)
-    h |= (dof & 0xF) << 10
-    h |= (adj_count & 0xF) << 14
-    h |= (adj_base & 0x3FFFF) << 18
-    h |= (state_base & 0x3FFFF) << 36
-    h |= (state_words & 0x1FF) << 54
+    h |= (node_id & 0x7FF)
+    h |= (dof & 0xF) << 11
+    h |= (adj_count & 0xF) << 15
+    h |= (adj_base & 0x3FFF) << 19
+    h |= (state_base & 0x3FFF) << 33
+    h |= (state_words & 0x1FF) << 47
     return h
 
 

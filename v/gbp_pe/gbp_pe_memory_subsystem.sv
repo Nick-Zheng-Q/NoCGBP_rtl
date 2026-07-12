@@ -43,6 +43,55 @@ module gbp_pe_memory_subsystem
   logic [NUM_BANKS-1:0][BEAT_BITS-1:0]  bank_wr_data;
   logic [NUM_BANKS-1:0][WSTRB_W-1:0]   bank_wr_wstrb;
 
+  // One-entry write request buffer per client.  When the buffer is empty, the
+  // current request still passes directly into the arbiter, so an uncongested
+  // write commits in the same cycle as before.  If the arbiter does not accept
+  // it, the request is saved and replayed from registers.  wr_ready_o is only a
+  // function of the buffer state, so the current cycle's wr_addr_i cannot feed
+  // back into wr_ready_o.
+  logic [NUM_CLIENTS-1:0]                    arb_wr_valid;
+  logic [NUM_CLIENTS-1:0]                    arb_wr_ready;
+  logic [NUM_CLIENTS-1:0][SPM_ADDR_W-1:0]    arb_wr_addr;
+  logic [NUM_CLIENTS-1:0][BEAT_BITS-1:0]     arb_wr_data;
+  logic [NUM_CLIENTS-1:0][WSTRB_W-1:0]       arb_wr_wstrb;
+
+  logic [NUM_CLIENTS-1:0]                    wr_buf_valid_r;
+  logic [NUM_CLIENTS-1:0][SPM_ADDR_W-1:0]    wr_buf_addr_r;
+  logic [NUM_CLIENTS-1:0][BEAT_BITS-1:0]     wr_buf_data_r;
+  logic [NUM_CLIENTS-1:0][WSTRB_W-1:0]       wr_buf_wstrb_r;
+
+  for (genvar c = 0; c < NUM_CLIENTS; c++) begin : gen_wr_input_buffer
+    wire arb_accept = arb_wr_valid[c] && arb_wr_ready[c];
+    wire input_fire = wr_valid_i[c] && wr_ready_o[c];
+
+    assign arb_wr_valid[c] = wr_buf_valid_r[c] || wr_valid_i[c];
+    assign arb_wr_addr[c]  = wr_buf_valid_r[c] ? wr_buf_addr_r[c]  : wr_addr_i[c];
+    assign arb_wr_data[c]  = wr_buf_valid_r[c] ? wr_buf_data_r[c]  : wr_data_i[c];
+    assign arb_wr_wstrb[c] = wr_buf_valid_r[c] ? wr_buf_wstrb_r[c] : wr_wstrb_i[c];
+
+    assign wr_ready_o[c] = !wr_buf_valid_r[c];
+
+    always_ff @(posedge clk) begin
+      if (!rst_n) begin
+        wr_buf_valid_r[c] <= 1'b0;
+        wr_buf_addr_r[c]  <= '0;
+        wr_buf_data_r[c]  <= '0;
+        wr_buf_wstrb_r[c] <= '0;
+      end else if (wr_buf_valid_r[c]) begin
+        if (arb_accept) begin
+          wr_buf_valid_r[c] <= 1'b0;
+        end
+      end else begin
+        if (input_fire && !arb_accept) begin
+          wr_buf_valid_r[c] <= 1'b1;
+          wr_buf_addr_r[c]  <= wr_addr_i[c];
+          wr_buf_data_r[c]  <= wr_data_i[c];
+          wr_buf_wstrb_r[c] <= wr_wstrb_i[c];
+        end
+      end
+    end
+  end
+
   spm_arbiter #(
     .NUM_BANKS(NUM_BANKS)
     ,.NUM_CLIENTS(NUM_CLIENTS)
@@ -57,11 +106,11 @@ module gbp_pe_memory_subsystem
     ,.rd_ready_o(rd_ready_o)
     ,.rd_addr_i(rd_addr_i)
     ,.rd_data_o(rd_data_o)
-    ,.wr_valid_i(wr_valid_i)
-    ,.wr_ready_o(wr_ready_o)
-    ,.wr_addr_i(wr_addr_i)
-    ,.wr_data_i(wr_data_i)
-    ,.wr_wstrb_i(wr_wstrb_i)
+    ,.wr_valid_i(arb_wr_valid)
+    ,.wr_ready_o(arb_wr_ready)
+    ,.wr_addr_i(arb_wr_addr)
+    ,.wr_data_i(arb_wr_data)
+    ,.wr_wstrb_i(arb_wr_wstrb)
     ,.bank_rd_en_o(bank_rd_en)
     ,.bank_rd_addr_o(bank_rd_addr)
     ,.bank_rd_data_i(bank_rd_data)

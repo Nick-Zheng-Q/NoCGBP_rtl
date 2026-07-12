@@ -128,7 +128,6 @@ module gbp_compute_core
 
   always_ff @(posedge clk_i) begin
     if (reset_i) begin
-      state_r   <= ST_IDLE;
       state_1d_r <= ST_IDLE;
     end else begin
       state_1d_r <= state_r;
@@ -242,6 +241,10 @@ module gbp_compute_core
   logic [GBP_MAX_VAR_DIM*GBP_MAX_RHS*32-1:0] int_ldlt_X_flat;
   logic        int_ldlt_fail, int_ldlt_regularized, int_ldlt_nan_guard;
   logic [31:0] int_ldlt_min_pivot;
+
+  logic [2:0]                                  bsa_req_nrhs_o;
+  logic [GBP_MAX_PACKED_VAR*32-1:0]            bsa_A_flat;
+  logic [GBP_MAX_VAR_DIM*GBP_MAX_RHS*32-1:0]   bsa_B_flat;
 
   // LDLT request muxing between message and belief paths
   gbp_dim_e                              ldlt_req_dim;
@@ -444,10 +447,6 @@ module gbp_compute_core
   // Belief solve adapter
   logic bsa_valid, bsa_ready;
   logic bsa_req_valid, bsa_req_ready;
-  logic [2:0]                                  bsa_req_nrhs_o;
-  logic [GBP_MAX_PACKED_VAR*32-1:0]            bsa_A_flat;
-  logic [GBP_MAX_VAR_DIM*GBP_MAX_RHS*32-1:0]   bsa_B_flat;
-
   belief_solve_adapter u_bsa (
       .clk_i                   (clk_i),
       .reset_i                 (reset_i),
