@@ -74,7 +74,7 @@ VFLAGS += --trace
 VFLAGS += -CFLAGS -DTRACE_VCD
 endif
 
-.PHONY: all build lint run clean show show-config list-tests clean-all
+.PHONY: all build lint run clean show show-config list-tests clean-all region-rtl-smoke region-rtl-large region-ba-export-probe
 
 all: build
 
@@ -144,8 +144,17 @@ clean-all:
 	rm -f tests/**/*.yaml.mk
 	rm -f .clangd
 
+region-rtl-smoke:
+	./tests/system/run_region_rtl_smoke.sh
+
+region-rtl-large:
+	./tests/system/run_region_rtl_large.sh
+
+region-ba-export-probe:
+	./tests/system/run_region_ba_export_probe.sh
+
 # ── Regression suite: all verified tests ──
-REGRESSION_UNIT_TESTS := agu belief_operand_unpacker belief_result_builder belief_solve_adapter cavity_builder compute_unit compute_unit_wrapper damping_unit dma_engine dma_memory_tile global_scheduler_dma_v0 gbp_compute_core gbp_compute_engine_test gbp_pe gbp_pe_compute_subsystem gbp_pe_control_subsystem gbp_pe_fetch_subsystem gbp_pe_memory_subsystem ldlt_solve_core metadata_scanner noc_adapter node_scheduler op_decoder operand_window packed_accumulator phase_controller pull_client pull_server read_stream_engine_top response_collector rhs_builder_for_message scoreboard_prefetcher schur_update_unit spm_arbiter spm_bank spm_bank_array writeback_controller writeback_packer write_stream_engine_top
+REGRESSION_UNIT_TESTS := agu belief_operand_unpacker belief_result_builder belief_solve_adapter cavity_builder compute_unit compute_unit_wrapper damping_unit dma_engine dma_memory_tile global_region_controller_v0 global_region_descriptor_reader_v0 global_region_descriptor_walker_v0 global_region_read_arbiter_v0 global_region_run_list_controller_v0 global_region_scheduler_v0 global_scheduler_dma_v0 gbp_compute_core gbp_compute_engine_test gbp_pe gbp_pe_compute_subsystem gbp_pe_control_subsystem gbp_pe_fetch_subsystem gbp_pe_memory_subsystem ldlt_solve_core metadata_scanner noc_adapter node_scheduler op_decoder operand_window packed_accumulator phase_controller pull_client pull_server read_stream_engine_top response_collector rhs_builder_for_message scoreboard_prefetcher schur_update_unit spm_arbiter spm_bank spm_bank_array writeback_controller writeback_packer write_stream_engine_top
 REGRESSION_INTEG_TESTS := control_subsystem fetch_request_flow fetch_response_flow fetch_subsystem full_pull_cycle multi_node_concurrent notification_flow phase_scheduling
 REGRESSION_SYSTEM_TESTS := mesh_2x2_gbp_interconnect mesh_small_gbp_10node mesh_small_gbp_40node
 

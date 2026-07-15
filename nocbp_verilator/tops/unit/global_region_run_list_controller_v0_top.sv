@@ -1,0 +1,73 @@
+module global_region_run_list_controller_v0_top (
+    input  logic clk,
+    input  logic rst_n,
+    input  logic clear_i,
+
+    input  logic        host_region_valid_i,
+    output logic        host_region_ready_o,
+    input  logic [31:0] host_region_header_addr_i,
+
+    input  logic        start_valid_i,
+    output logic        start_ready_o,
+    input  logic [7:0]  start_region_count_i,
+
+    output logic        busy_o,
+    output logic        done_valid_o,
+    output logic        overflow_o,
+    output logic        reader_error_o,
+    output logic [7:0]  loaded_region_count_o,
+    output logic [7:0]  issued_region_count_o,
+    output logic        reader_overflow_seen_o,
+    output logic        walker_error_seen_o,
+    output logic [7:0]  error_region_index_o,
+
+    output logic        grdr_clear_o,
+    output logic        grdr_start_valid_o,
+    input  logic        grdr_start_ready_i,
+    output logic        grdr_use_header_o,
+    output logic [31:0] grdr_desc_base_addr_o,
+    output logic [15:0] grdr_desc_count_o,
+    output logic [3:0]  grdr_start_pe_mask_o,
+    output logic [7:0]  grdr_start_k_local_o,
+    input  logic        grdr_done_valid_i,
+    input  logic        grdr_overflow_i,
+    input  logic        grdr_walker_error_i
+);
+  global_region_run_list_controller_v0 #(
+    .MAX_REGIONS(16),
+    .REGION_W(8),
+    .AXI_ADDR_W(32),
+    .NUM_PE(4),
+    .K_LOCAL_W(8)
+  ) dut (
+    .clk_i(clk),
+    .rst_n_i(rst_n),
+    .clear_i(clear_i),
+    .host_region_valid_i(host_region_valid_i),
+    .host_region_ready_o(host_region_ready_o),
+    .host_region_header_addr_i(host_region_header_addr_i),
+    .start_valid_i(start_valid_i),
+    .start_ready_o(start_ready_o),
+    .start_region_count_i(start_region_count_i),
+    .busy_o(busy_o),
+    .done_valid_o(done_valid_o),
+    .overflow_o(overflow_o),
+    .reader_error_o(reader_error_o),
+    .loaded_region_count_o(loaded_region_count_o),
+    .issued_region_count_o(issued_region_count_o),
+    .reader_overflow_seen_o(reader_overflow_seen_o),
+    .walker_error_seen_o(walker_error_seen_o),
+    .error_region_index_o(error_region_index_o),
+    .grdr_clear_o(grdr_clear_o),
+    .grdr_start_valid_o(grdr_start_valid_o),
+    .grdr_start_ready_i(grdr_start_ready_i),
+    .grdr_use_header_o(grdr_use_header_o),
+    .grdr_desc_base_addr_o(grdr_desc_base_addr_o),
+    .grdr_desc_count_o(grdr_desc_count_o),
+    .grdr_start_pe_mask_o(grdr_start_pe_mask_o),
+    .grdr_start_k_local_o(grdr_start_k_local_o),
+    .grdr_done_valid_i(grdr_done_valid_i),
+    .grdr_overflow_i(grdr_overflow_i),
+    .grdr_walker_error_i(grdr_walker_error_i)
+  );
+endmodule

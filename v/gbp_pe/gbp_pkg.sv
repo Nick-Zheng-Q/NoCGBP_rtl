@@ -29,8 +29,13 @@ package gbp_pkg;
   parameter int unsigned FAC_NODE_BASE    = 512;
   parameter int unsigned LOCAL_VAR_CAP    = FAC_NODE_BASE - VAR_NODE_BASE;
   parameter int unsigned LOCAL_FAC_CAP    = NUM_NODES_PER_PE - FAC_NODE_BASE;
+  // Compatibility limit for the old command ports that still carry an array
+  // of neighbors.  Do not increase this value to support high-degree nodes;
+  // those paths must consume the adjacency stream instead.
   parameter int unsigned MAX_ADJ_COUNT    = 8;
-  parameter int unsigned ADJ_COUNT_W      = 4;  // >= $clog2(MAX_ADJ_COUNT)
+  parameter int unsigned ADJ_COUNT_W      = 4;
+  // Node headers and streaming adjacency counters support degrees up to 2047.
+  parameter int unsigned NODE_ADJ_COUNT_W = 11;
   parameter int unsigned DOF_W            = 4;
   parameter int unsigned STATE_WORDS_W    = 9;  // max 512 words per state block
 
@@ -43,19 +48,73 @@ package gbp_pkg;
   parameter int unsigned REV_ID_W    = NODE_ID_W;  // max unique neighbors = NUM_NODES
   parameter int unsigned REV_LEN_W   = NODE_ID_W;  // max affected nodes per neighbor
   parameter int unsigned EDGE_IDX_W  = NODE_ID_W;  // max edges in FwdEdgeArray
-  parameter int unsigned REV_KEY_ENTRIES = 2048;   // hash table size (power of 2)
+  parameter int unsigned REV_KEY_ENTRIES = 1024;   // hash table size (power of 2)
+  parameter int unsigned REV_MAX_KEYS    = 512;    // <= 50 percent occupancy
   parameter int unsigned REV_MAX_PROBE   = 32;     // max linear probes
 
   // -- Fetch / scoreboard parameters --
   parameter int unsigned SCOREBOARD_DEPTH = 64;
   parameter int unsigned TXN_ID_W         = $clog2(SCOREBOARD_DEPTH); // 6
   parameter int unsigned FETCH_SERVER_MAX_PER_CYCLE = 1;
-  parameter int unsigned STAGING_ENTRY_WORDS = 64;
-  parameter int unsigned STAGING_ENTRIES     = 64;
+  parameter int unsigned STAGING_ENTRY_WORDS = 36;
+  parameter int unsigned STAGING_ENTRIES     = 32;
   parameter int unsigned STAGING_REGION_WORDS = STAGING_ENTRY_WORDS * STAGING_ENTRIES;
   // Place staging at the top of the per-PE SPM address space.
   parameter int unsigned STAGING_BASE_WORD   = SPM_WORDS_PER_PE - STAGING_REGION_WORDS;
   parameter int unsigned STAGING_ENTRY_ID_W  = $clog2(STAGING_ENTRIES);
+
+  // -- BA record sizes (32-bit words, including beat-alignment padding) --
+  parameter int unsigned BA_CAMERA_STATE_WORDS   = 60;
+  parameter int unsigned BA_LANDMARK_STATE_WORDS = 22;
+  parameter int unsigned BA_FACTOR_STATE_WORDS   = 72;
+
+  // -- 64-bit node-header bit positions --
+  // Bits [55:0] preserve the original four-bit adjacency-count layout.
+  // The seven high count bits and BA-factor marker use the previously unused
+  // high byte.
+  parameter int unsigned HDR_NODE_ID_LSB       = 0;
+  parameter int unsigned HDR_DOF_LSB           = HDR_NODE_ID_LSB + NODE_ID_W;
+  parameter int unsigned HDR_ADJ_COUNT_LO_LSB  = HDR_DOF_LSB + DOF_W;
+  parameter int unsigned HDR_ADJ_BASE_LSB      = HDR_ADJ_COUNT_LO_LSB + ADJ_COUNT_W;
+  parameter int unsigned HDR_STATE_BASE_LSB    = HDR_ADJ_BASE_LSB + SPM_ADDR_W;
+  parameter int unsigned HDR_STATE_WORDS_LSB   = HDR_STATE_BASE_LSB + SPM_ADDR_W;
+  parameter int unsigned HDR_ADJ_COUNT_HI_LSB  = 56;
+  parameter int unsigned HDR_IS_BA_FACTOR_BIT  = 63;
+
+  function automatic logic [BEAT_BITS-1:0] pack_node_header(
+      input logic [NODE_ID_W-1:0]        node_id,
+      input logic [DOF_W-1:0]            dof,
+      input logic [NODE_ADJ_COUNT_W-1:0] adj_count,
+      input logic [SPM_ADDR_W-1:0]       adj_base,
+      input logic [SPM_ADDR_W-1:0]       state_base,
+      input logic [STATE_WORDS_W-1:0]    state_words,
+      input logic                        is_ba_factor
+  );
+    logic [BEAT_BITS-1:0] header;
+    begin
+      header = '0;
+      header[HDR_NODE_ID_LSB +: NODE_ID_W] = node_id;
+      header[HDR_DOF_LSB +: DOF_W] = dof;
+      header[HDR_ADJ_COUNT_LO_LSB +: ADJ_COUNT_W] =
+          adj_count[ADJ_COUNT_W-1:0];
+      header[HDR_ADJ_BASE_LSB +: SPM_ADDR_W] = adj_base;
+      header[HDR_STATE_BASE_LSB +: SPM_ADDR_W] = state_base;
+      header[HDR_STATE_WORDS_LSB +: STATE_WORDS_W] = state_words;
+      header[HDR_ADJ_COUNT_HI_LSB +: NODE_ADJ_COUNT_W-ADJ_COUNT_W] =
+          adj_count[NODE_ADJ_COUNT_W-1:ADJ_COUNT_W];
+      header[HDR_IS_BA_FACTOR_BIT] = is_ba_factor;
+      return header;
+    end
+  endfunction
+
+  function automatic logic [NODE_ADJ_COUNT_W-1:0] node_header_adj_count(
+      input logic [BEAT_BITS-1:0] header
+  );
+    return {
+      header[HDR_ADJ_COUNT_HI_LSB +: NODE_ADJ_COUNT_W-ADJ_COUNT_W],
+      header[HDR_ADJ_COUNT_LO_LSB +: ADJ_COUNT_W]
+    };
+  endfunction
 
   // -- NoC coordinate parameters (overridden at top level) --
   parameter int unsigned X_CORD_W = 6;

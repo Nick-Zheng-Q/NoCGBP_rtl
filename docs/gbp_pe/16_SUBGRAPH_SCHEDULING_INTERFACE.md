@@ -1,6 +1,10 @@
 # Subgraph scheduling interface plan
 
-This document defines the first interface target for running graphs that are too large or too irregular to keep as one fixed PE-local image.  It is intentionally an interface document, not a final partitioning algorithm.  The subgraph selection policy still needs user guidance.
+Status: interface background.  The current RTL-facing V0 descriptor format,
+implemented modules, environment variables, and validation results are tracked in
+`docs/gbp_pe/17_REGION_IMAGE_FORMAT.md`.
+
+This document defines the first interface target for running graphs that are too large or too irregular to keep as one fixed PE-local image.  It is intentionally an interface document, not a final partitioning algorithm.  The subgraph selection policy still runs in software for V0.
 
 ## 1. Goal
 
@@ -218,6 +222,24 @@ for each global iteration:
     update global status / convergence summary
 ```
 
+The current RTL implementation follows this sequence through four small
+controllers:
+
+```text
+global_region_run_list_controller_v0
+  -> global_region_descriptor_reader_v0
+  -> global_region_descriptor_walker_v0
+  -> global_region_controller_v0
+```
+
+The run-list controller can either run one region per host start or preload a
+list of run-header addresses and run the full list from one start.  The full
+descriptor word layout is defined in
+`docs/gbp_pe/17_REGION_IMAGE_FORMAT.md`.
+
+For synthesis, `global_region_scheduler_v0` wraps this same controller chain
+without the Verilator whitebox debug ports from `mesh_2x2_gbp_system_top`.
+
 This is intentionally synchronous.  It avoids partially updated asynchronous semantics for nonlinear problems.
 
 Later optimizations can overlap:
@@ -265,3 +287,13 @@ These should not be guessed in RTL:
 5. Which data must be stored after every subgraph and which can remain local.
 6. Whether relinearization happens every global iteration or only on selected subgraphs.
 ```
+
+## 13. V0 decisions now defined
+
+The concrete V0 region image format, PE-visible bitmap/counter semantics, quiesce rule, and descriptor fields are defined in:
+
+```text
+docs/gbp_pe/17_REGION_IMAGE_FORMAT.md
+```
+
+In short, V0 uses software-built region images, round-robin region order, per-node committed-writeback counts for `k_local`, halo-variable read-only bits, explicit PE/DMA/NoC quiesce before switching, and DRAM store/load for boundary messages.

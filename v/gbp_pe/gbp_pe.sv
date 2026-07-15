@@ -67,6 +67,14 @@ module gbp_pe
     , input  logic [7:0] sys_bitmap_wr_chunk_idx_i
     , input  logic [63:0] sys_bitmap_wr_data_i
     , input  logic [63:0] sys_bitmap_wr_mask_i
+    , input  logic sys_region_start_i
+    , input  logic sys_region_clear_i
+    , input  logic [7:0] sys_region_k_local_i
+    , output logic sys_region_active_o
+    , output logic sys_region_factor_done_o
+    , output logic sys_region_variable_done_o
+    , output logic sys_region_done_o
+    , output logic sys_region_quiescent_o
     , output logic sys_done_valid_o
     , output logic [NODE_ID_W-1:0] sys_done_node_id_o
     , output logic sys_done_is_factor_o
@@ -412,6 +420,14 @@ module gbp_pe
     ,.bitmap_wr_chunk_idx_i(sys_bitmap_wr_chunk_idx_i)
     ,.bitmap_wr_data_i(sys_bitmap_wr_data_i)
     ,.bitmap_wr_mask_i(sys_bitmap_wr_mask_i)
+    ,.region_start_i(sys_region_start_i)
+    ,.region_clear_i(sys_region_clear_i)
+    ,.region_k_local_i(sys_region_k_local_i)
+    ,.region_active_o(sys_region_active_o)
+    ,.region_factor_done_o(sys_region_factor_done_o)
+    ,.region_variable_done_o(sys_region_variable_done_o)
+    ,.region_done_o(sys_region_done_o)
+    ,.region_quiescent_o(sys_region_quiescent_o)
     ,.affected_valid_i(ri_affected_valid | local_affected_valid)
     ,.affected_local_id_i(local_affected_valid ? local_affected_node_id : ri_affected_local_id)
     ,.wb_done_i(ctrl_wb_done)

@@ -38,10 +38,10 @@ if {[info exists ::env(USE_SRAM8KB)] && $::env(USE_SRAM8KB) ne ""} {
 }
 
 # Default gbp_pe parameter values match nocbp_verilator/tops/unit/gbp_pe_top.sv.
-# Override by setting TOP_PARAMS to a Tcl list of name=value entries.
+# For any other top, TOP_PARAMS is optional and is passed to elaborate when set.
 if {[info exists ::env(TOP_PARAMS)] && $::env(TOP_PARAMS) ne ""} {
   set top_params [split $::env(TOP_PARAMS)]
-} else {
+} elseif {$top_module == "gbp_pe"} {
   set top_params [list \
     x_cord_width_p=6 \
     y_cord_width_p=5 \
@@ -58,6 +58,8 @@ if {[info exists ::env(TOP_PARAMS)] && $::env(TOP_PARAMS) ne ""} {
     barrier_dirs_p=4 \
     ipoly_hashing_p=0 \
   ]
+} else {
+  set top_params [list]
 }
 
 set run_compile false
@@ -224,7 +226,7 @@ foreach leaf_design $preelab_leaf_designs {
 # -----------------------------------------------------------------------------
 # Elaborate and link
 # -----------------------------------------------------------------------------
-if {$top_module == "gbp_pe"} {
+if {[llength $top_params] > 0} {
   if {[catch {elaborate $top_module -parameters $top_param_string} elaborate_msg]} {
     puts "ERROR: elaborate failed for $top_module"
     puts $elaborate_msg

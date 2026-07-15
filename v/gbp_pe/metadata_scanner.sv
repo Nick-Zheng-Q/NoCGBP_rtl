@@ -64,6 +64,13 @@ module metadata_scanner
   // [+: SPM_ADDR_W]                    state_base
   // [+: STATE_WORDS_W]                 state_words
   localparam int HEADER_WORDS = 2;  // 2 words per header (1 beat = 64 bits)
+  // Keep parameterized unit-test instances valid.  These positions match the
+  // package header layout when the package's default widths are used.
+  localparam int LOCAL_HDR_DOF_LSB = NODE_ID_W;
+  localparam int LOCAL_HDR_ADJ_COUNT_LSB = LOCAL_HDR_DOF_LSB + DOF_W;
+  localparam int LOCAL_HDR_ADJ_BASE_LSB = LOCAL_HDR_ADJ_COUNT_LSB + ADJ_COUNT_W;
+  localparam int LOCAL_HDR_STATE_BASE_LSB = LOCAL_HDR_ADJ_BASE_LSB + SPM_ADDR_W;
+  localparam int LOCAL_HDR_STATE_WORDS_LSB = LOCAL_HDR_STATE_BASE_LSB + SPM_ADDR_W;
 
   // AdjEntry layout (packed in lower 32 bits of 64-bit beat):
   // [NODE_ID_W-1:0]                    neighbor_id
@@ -136,7 +143,9 @@ module metadata_scanner
   assign adj_last_o        = (adj_idx_r == hdr_adj_count_r - 1);
   assign adj_edge_idx_o    = adj_idx_r;
 
-  assign info_valid_o        = (state_r == S_OUTPUT_ADJ) && (adj_idx_r == 0);
+  // Node information is a separate one-cycle transaction.  This also makes a
+  // zero-degree node observable without inventing an adjacency entry.
+  assign info_valid_o        = (state_r == S_PARSE_HDR);
   assign info_dof_o          = hdr_dof_r;
   assign info_adj_count_o    = hdr_adj_count_r;
   assign info_state_base_o   = hdr_state_base_r;
@@ -183,11 +192,11 @@ module metadata_scanner
         S_RD_HEADER: begin
           if (spm_rd_ready_i) begin
             spm_rd_pending_r <= 1'b0;
-            hdr_dof_r          <= spm_rd_data_i[NODE_ID_W +: DOF_W];
-            hdr_adj_count_r    <= spm_rd_data_i[NODE_ID_W + DOF_W +: ADJ_COUNT_W];
-            hdr_adj_base_r     <= spm_rd_data_i[NODE_ID_W + DOF_W + ADJ_COUNT_W +: SPM_ADDR_W];
-            hdr_state_base_r   <= spm_rd_data_i[NODE_ID_W + DOF_W + ADJ_COUNT_W + SPM_ADDR_W +: SPM_ADDR_W];
-            hdr_state_words_r  <= spm_rd_data_i[NODE_ID_W + DOF_W + ADJ_COUNT_W + 2*SPM_ADDR_W +: STATE_WORDS_W];
+            hdr_dof_r          <= spm_rd_data_i[LOCAL_HDR_DOF_LSB +: DOF_W];
+            hdr_adj_count_r    <= spm_rd_data_i[LOCAL_HDR_ADJ_COUNT_LSB +: ADJ_COUNT_W];
+            hdr_adj_base_r     <= spm_rd_data_i[LOCAL_HDR_ADJ_BASE_LSB +: SPM_ADDR_W];
+            hdr_state_base_r   <= spm_rd_data_i[LOCAL_HDR_STATE_BASE_LSB +: SPM_ADDR_W];
+            hdr_state_words_r  <= spm_rd_data_i[LOCAL_HDR_STATE_WORDS_LSB +: STATE_WORDS_W];
             state_r <= S_PARSE_HDR;
           end
         end

@@ -1,256 +1,264 @@
-# BA and nonlinear factor processing plan
+# BA nonlinear factor and region-image implementation specification
 
-This document describes how bundle adjustment style nonlinear factors should enter the current GBP accelerator flow.  It does not choose the final hardware implementation yet.  That decision should use both system-level statistics and DC PPA results.
+## 1. Target and acceptance criteria
 
-## 1. Current accelerator boundary
-
-The current PE compute path consumes linear Gaussian information-form data:
-
-```text
-variable belief: eta, Lambda, mu
-factor/message: eta block, Lambda block, cross block, old message
-GBP update: cavity, solve, Schur update, damping, belief update
-```
-
-This is enough for synthetic line/lattice after the graph has already been represented as linear pairwise Gaussian factors.
-
-BA introduces a nonlinear step before this linear GBP update:
+The first RTL BA target is the existing `fr1desk_small` workload and the
+configuration in `../simulator/config/_ba_region_fr1desk_small.yml`:
 
 ```text
-camera state / point state
-observation residual
-Jacobian
-robust weight
-linearized Gaussian factor
-GBP message update
+20 camera variables, dimension 6
+1216 landmark variables, dimension 3
+3917 camera-landmark observation factors
+3 resident regions, camera groups 7/7/6, halo_hops=1, k_local=1
+FP32 RTL arithmetic
+Huber loss, noise standard deviation 2.0, threshold 3.0
+eta damping 0.4, beta 0.01, minimum linear iterations 8
+relinearization reset epochs 3 and 8, displacement cap 1.5
+region commit alpha 0.7
+64 KiB SPM per PE, 16 PEs, 8 physical SRAM banks per PE
 ```
 
-Therefore BA support is not only a new graph format.  It requires a choice about where nonlinear linearization and robustness are computed.
+The existing simulator remains the system-level reference.  Small C++ golden
+functions are used only for projection, Jacobian, robust weighting, canonical
+block construction, and directed-message comparison.
 
-## 2. First implementation choice
+Success requires:
 
-Use host-side or C++-model linearization first:
+1. Every resident image fits the 64 KiB/PE SPM and local node-ID ranges.
+2. A factor computes both camera and landmark messages from the same input
+   snapshot and commits both outputs once.
+3. High-degree camera variables are processed by streaming adjacency entries;
+   no degree-sized RTL arrays or degree-sized combinational muxes are allowed.
+4. Remote source keys include source PE coordinates, source local node ID, and
+   node type.
+5. Unit tests cover 6-to-3 and 3-to-6 factor directions, robust weighting,
+   high-degree scanning, backpressure, reset, and region quiescence.
+6. The system test reaches the simulator convergence threshold under the same
+   region schedule.  Exact cycle equality is not required.
+7. DC meets the existing 500 MHz target, or reports a concrete failing path.
+
+The old mapping file named by the simulator configuration is absent from the
+local repository and server search.  A deterministic exported mapping must be
+checked into the generated test artifacts before it can become a reproducible
+gate.  Until then, mapping results must state which deterministic fallback was
+used.
+
+## 2. System behavior
+
+Each region activation performs these operations:
 
 ```text
-Host/C++ linearizes BA factors
-Host/C++ writes linearized Gaussian factors into DRAM subgraph image
-DMA loads subgraph image into PE SPM
-PE runs the existing linear GBP update
+load region descriptors and PE-local image from DRAM
+initialize scheduler valid/computed state
+run factor and variable phases for k_local=1
+drain completed-node notification walkers, fetch transactions, and NoC traffic
+store modified variable and factor records to their global DRAM records
+commit region results with commit_alpha
+activate the next region
 ```
 
-Reasons:
+An observation can be present in more than one region.  It still has one
+global DRAM factor record.  Region replicas load and store that record
+sequentially; they are not independent factors.
+
+Region completion is legal only when all of the following are empty or idle:
 
 ```text
-1. It reuses the current PE compute path.
-2. It exercises subgraph scheduling, DMA, remote messages, and convergence before adding new datapaths.
-3. It avoids committing RTL area to projection/Jacobian/robust units before DC PPA is known.
-4. It gives a golden model for later PE-side linearization.
+compute command and result paths
+completed-node FIFO and its adjacency notification walker
+remote-fetch scoreboard and staging transactions
+SPM read/write streams
+NoC injection/ejection queues relevant to the PE
 ```
 
-PE-side nonlinear linearization should be a later option, not the first BA path.
+## 3. Node-header and adjacency interface
 
-## 3. BA data model
-
-A minimal BA graph contains:
+Node headers remain one 64-bit beat.  Existing low fields retain their current
+positions.  The four low adjacency-count bits remain at bits `[18:15]`; seven
+new high bits occupy `[62:56]`, producing an 11-bit count.  Bit 63 marks a BA
+observation factor.
 
 ```text
-camera variables
-point variables
-observation factors
-optional priors
+bit  63       is_ba_observation
+bits 62:56    adj_count[10:4]
+existing      node_id, dof, adj_count[3:0], adj_base,
+              state_base, and state_words fields
 ```
 
-Typical variable dimensions:
+Header packing and unpacking must use package constants/functions rather than
+repeating concatenation offsets in several modules.
+
+The metadata scanner issues one adjacency entry at a time with ready/valid
+backpressure.  `adj_edge_idx` and `adj_msg_slot` are 11 bits.  A zero-degree
+node still produces one node-info transaction and no adjacency transaction.
+
+`MAX_ADJ_COUNT=8` must not be increased to 2048.  All fixed arrays that use it
+are temporary compatibility interfaces and must be removed from high-degree
+paths.
+
+## 4. Compute command interface
+
+The compute command carries explicit input and output dimensions.  The generic
+linear Gaussian core must not infer them from `factor_type` or `state_words`.
+It also carries an explicit solve-mode field because the reference BA run uses
+PartialPivLU behavior rather than the optional LDLT path.
+
+For a variable command, messages are streamed and accumulated one at a time.
+The command does not contain one descriptor per neighbor.
+
+For a BA observation command:
 
 ```text
-camera: 6 or more parameters depending on model
-point:  3 parameters
+camera side dimension   6
+landmark side dimension 3
+one factor invocation produces both directed messages
+both cavity inputs and old messages are captured before either output commits
 ```
 
-The current compute path supports dim=1/3/6 packed Gaussian operations.  A first BA prototype should use:
+## 5. BA state records
+
+All sizes below count 32-bit words and are rounded to a whole 64-bit beat.
+
+### Camera variable: 60 words
 
 ```text
-point dim=3
-camera dim=6
+fixed prior canonical eta/Lambda   27
+current belief canonical eta/Lambda 27
+current mean mu                     6
 ```
 
-If camera state needs more than 6 parameters, split the first prototype or keep extra intrinsics fixed on the host side.
-
-## 4. Host-linearized factor format
-
-For each observation factor after linearization, the loader should produce the same data that the PE factor update already expects:
+### Landmark variable: 22 words
 
 ```text
-self variable block: eta_i, Lambda_ii
-other variable belief/cavity input: eta_o, Lambda_oo
-cross block: Lambda_io
-old directed message: eta_old, Lambda_old
-metadata/adjoining entries: target variable, eliminated variable, owner/consumer mapping
+fixed prior canonical eta/Lambda    9
+current belief canonical eta/Lambda 9
+current mean mu                      3
+padding                              1
 ```
 
-For a camera-point observation, one physical observation may produce two directed factor-message commands:
+The prior and current belief are separate storage.  A variable update starts
+from the fixed prior, adds every incoming message, solves for `mu`, and writes
+only the current belief and mean.
+
+### BA observation factor: 72 words
 
 ```text
-observation -> camera message
-observation -> point message
+0..1    measured pixel
+2       adaptive variance
+3       eta damping
+4       relinearization counter
+5       relinearization generation
+6..14   linearization point: camera6 + landmark3
+15..16  predicted pixel
+17..34  Jacobian, row-major 2x9
+35..61  old/output camera message, 27 words
+62..70  old/output landmark message, 9 words
+71      padding
 ```
 
-Each directed command owns one output message.  This matches the current directed pairwise message model.
+The factor stores the Jacobian and rebuilds canonical blocks during compute.
+This avoids storing a 54-word canonical matrix but changes FP32 rounding versus
+repeatedly rescaling stored canonical blocks.  The system convergence test is
+therefore mandatory.
 
-## 5. Robustness computation
+## 6. Nonlinear BA datapath
 
-Robust kernel support should start outside RTL:
+The supported factor model is the one used by the existing simulator.  The
+datapath is explicitly staged:
 
 ```text
-residual r
-robust weight w(r)
-weighted Jacobian and residual
-linearized information contribution
+read camera/landmark means and observation
+project landmark and calculate residual
+calculate 2x9 Jacobian
+calculate squared Mahalanobis residual and Huber weight
+construct weighted canonical blocks
+form both cavities from beliefs and old messages
+solve eliminated landmark block for the camera message
+solve eliminated camera block for the landmark message
+apply damping/beta rules
+write both messages and updated factor bookkeeping
 ```
 
-The host/C++ reference computes these and writes already-weighted linearized Gaussian factors into the subgraph image.
+The first implementation may share floating-point operators and take multiple
+cycles.  It must use valid/ready interfaces and registered stage boundaries;
+it must not form projection, robust weight, two matrix solves, and both message
+updates in one combinational path.
 
-Later PE-side options:
+## 7. Remote fetch and reverse lookup
+
+A variable source returns current belief plus mean, at most 33 words.  A factor
+source returns only the requested directed message, at most 27 words.
+
+The staging allocation is:
 
 ```text
-Option A: PE has no nonlinear unit; host always linearizes.
-Option B: PE has a residual/Jacobian unit for a fixed camera model, robust weight remains host-side.
-Option C: PE has residual/Jacobian/robust weight units for selected factor types.
+36 words per entry
+32 entries
+1152 total words
+base word address 0x3b80 in a 16K-word PE SPM
 ```
 
-Do not choose B/C until DC PPA and BA workload statistics are available.
+These word addresses are interleaved over all eight SRAM banks.  Staging is not
+a dedicated physical bank.
 
-## 6. Storage implications
-
-BA has higher pressure than line/lattice:
+The reverse-index key is:
 
 ```text
-more variables
-higher degree variables
-more directed messages
-larger factor state
-relinearization data
+source_x, source_y, source_local_node_id, source_is_factor
 ```
 
-The subgraph image must include enough information to rebuild or load linearized factors:
+The table has 1024 buckets, supports at most 512 active remote source keys, and
+stops after 32 probes.  An insertion or lookup that exceeds those limits is an
+image-build or runtime error; it must not silently alias another source.
+
+## 8. Completed-node notification path
+
+Writeback does not latch all adjacency entries.  It enqueues a completed-node
+record into a 16-entry FIFO.  An independent walker rereads that node's header
+and adjacency list and emits one notification per cycle when the consumer is
+ready.  Writeback backpressures compute completion when the FIFO is full.
+
+The completed-node record contains node ID, node type, and any generation/phase
+tag required to reject stale notifications.  It does not contain a degree-sized
+neighbor array.
+
+## 9. SPM image placement
+
+The image builder allocates actual records rather than reserving every possible
+header slot.  Local IDs remain:
 
 ```text
-variable state section
-observation/factor state section
-linearized Gaussian section
-message section
-adjacency and reverse index section
-mapping table
+variables 128..511
+factors   512..2047
 ```
 
-If host linearization is used, raw observation data can stay in DRAM and only linearized Gaussian factors need to be loaded into PE SPM for compute.
+Only active header beats are protected.  State, adjacency, reverse-index, and
+staging records may use gaps left by inactive local IDs.  Every allocated
+record is 64-bit aligned and cannot overlap an active header or staging record.
 
-If PE linearization is used later, raw observation data and variable states must also be loaded into SPM or streamed to the PE.
-
-## 7. High-degree variables
-
-BA graphs can have variables connected to many observations.  The current max-degree-style local message layout is not enough for extreme degree cases.
-
-Short-term path:
+The image builder must report per PE and per region:
 
 ```text
-subgraph partitioning limits the active degree per loaded image
-boundary messages are stored in DRAM between subgraphs
-variable belief accumulation streams messages rather than storing a full fixed max-degree array where possible
+active camera/landmark/factor counts
+maximum variable degree
+header, state, adjacency, reverse-index, and staging word counts
+highest used word address and all free intervals
+remote source-key count and maximum reverse-hash probe length
 ```
 
-Long-term path:
+## 10. Verification order
 
-```text
-store aggregate belief/accumulation and old directed messages separately
-avoid duplicating every message in every consumer variable state
-stream high-degree adjacency/message lists from SPM/DRAM sections
-```
+1. Reproduce/export deterministic three-region mapping and record region/PE
+   counts.
+2. Run the image-capacity checker against 64 KiB/PE.
+3. Test header pack/unpack and scanner counts 0, 8, 287, and 2047.
+4. Test the streaming variable accumulator with more than eight messages.
+5. Compare BA projection/Jacobian/Huber/canonical operations against C++ golden
+   functions.
+6. Test one BA factor locally in both directions, then with one remote side.
+7. Test notification FIFO/walker backpressure and region drain.
+8. Run small RTL region smoke tests, then `fr1desk_small` convergence.
+9. Run subsystem DC followed by full PE DC at 500 MHz.
 
-This connects directly to the high-degree streaming plan.
-
-## 8. Relinearization policy
-
-For nonlinear BA, factor linearization may be refreshed periodically rather than every message update.
-
-First prototype:
-
-```text
-for each global iteration:
-  host/C++ linearizes all active BA factors for the selected subgraph
-  DMA loads linearized subgraph image
-  PE runs one or more GBP rounds inside the subgraph
-  DMA stores variable updates/messages needed globally
-```
-
-Open choices:
-
-```text
-1. linearize every global iteration or every K iterations
-2. linearize only subgraphs whose state changed enough
-3. run one GBP round per linearization or multiple rounds
-4. convergence metric uses residual, MAE, or energy decrease
-```
-
-## 9. Hardware work that can wait for DC
-
-Wait for DC PPA before implementing:
-
-```text
-projection residual datapath
-Jacobian datapath
-robust kernel datapath
-extra transcendental/div/sqrt approximations
-larger dim support beyond 6
-additional SPM ports only for nonlinear units
-```
-
-The non-DC work is:
-
-```text
-BA dataset parser / converter
-host-side linearization golden model
-DRAM subgraph image builder
-subgraph scheduler interface
-linearized BA system smoke test
-```
-
-## 10. Suggested BA bring-up order
-
-```text
-B0: Host/C++ linearizes a tiny BA graph into dim=3/6 Gaussian factors.
-B1: One PE local BA smoke: one camera, one point, one observation, no remote fetch.
-B2: Two PE remote BA smoke: camera on PE0, point on PE1, one observation factor.
-B3: Small BA subgraph: several cameras/points, DMA load, bitmap start, DMA result check.
-B4: Multi-subgraph BA: boundary messages through DRAM store/load.
-B5: Decide whether PE-side linearization is worth RTL area after DC PPA and workload profiling.
-```
-
-## 11. Required C++ infrastructure
-
-Before changing RTL, add or reuse C++ code for:
-
-```text
-BA input parser
-camera/point state storage
-projection residual calculation
-Jacobian calculation
-robust weight calculation
-linearized Gaussian factor emitter
-comparison against reference nonlinear cost
-subgraph image builder
-```
-
-This gives a stable golden path before adding any nonlinear RTL.
-
-## 12. Open decisions requiring user guidance
-
-```text
-1. Which BA camera model is the first target.
-2. Whether intrinsics are fixed or optimized.
-3. Which robust kernel is required.
-4. Whether first BA runs should optimize camera only, point only, or both.
-5. Subgraph partitioning rule for cameras/points/observations.
-6. Relinearization frequency.
-7. Whether PE-side nonlinear units are required for the first hardware milestone.
-```
+Any functional disagreement with the simulator stops RTL expansion until the
+state layout, arithmetic convention, or schedule difference is understood.

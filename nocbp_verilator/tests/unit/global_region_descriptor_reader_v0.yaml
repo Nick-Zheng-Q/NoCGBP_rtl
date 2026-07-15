@@ -1,0 +1,4 @@
+top: global_region_descriptor_reader_v0_top
+top_sv: tops/unit/global_region_descriptor_reader_v0_top.sv
+rtl_f: tests/unit/global_region_descriptor_reader_v0.f
+cpp: tests/unit/global_region_descriptor_reader_v0.cc

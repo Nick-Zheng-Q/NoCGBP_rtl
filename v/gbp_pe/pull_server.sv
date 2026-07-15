@@ -157,10 +157,8 @@ module pull_server
             // [+: SPM_ADDR_W]                    adj_base
             // [+: SPM_ADDR_W]                    state_base
             // [+: STATE_WORDS_W]                 state_words
-            localparam int HDR_STATE_BASE_OFF  = NODE_ID_W + DOF_W + ADJ_COUNT_W + SPM_ADDR_W;
-            localparam int HDR_STATE_WORDS_OFF = HDR_STATE_BASE_OFF + SPM_ADDR_W;
-            state_base_r  <= spm_rd_data_i[HDR_STATE_BASE_OFF +: SPM_ADDR_W];
-            state_words_r <= spm_rd_data_i[HDR_STATE_WORDS_OFF +: STATE_WORDS_W];
+            state_base_r  <= spm_rd_data_i[HDR_STATE_BASE_LSB +: SPM_ADDR_W];
+            state_words_r <= spm_rd_data_i[HDR_STATE_WORDS_LSB +: STATE_WORDS_W];
             data_cnt_r <= '0;
             if (spm_rd_data_i[HDR_STATE_WORDS_OFF +: STATE_WORDS_W] == 0) begin
               // No state words, go directly to DONE

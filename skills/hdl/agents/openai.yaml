@@ -1,0 +1,4 @@
+interface:
+  display_name: "Verilog RTL Engineer"
+  short_description: "Verilog/SystemVerilog RTL with Verilator."
+  default_prompt: "Use $hdl to implement, review, or debug a Verilog/SystemVerilog module with Verilator-based validation."

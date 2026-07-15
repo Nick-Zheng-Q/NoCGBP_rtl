@@ -42,6 +42,17 @@ module mesh_2x2_gbp_system_top (
   , input  logic [63:0] sys_bitmap_wr_mask_pe1_i
   , input  logic [63:0] sys_bitmap_wr_mask_pe2_i
   , input  logic [63:0] sys_bitmap_wr_mask_pe3_i
+  , input  logic [3:0] sys_region_start_i
+  , input  logic [3:0] sys_region_clear_i
+  , input  logic [7:0] sys_region_k_local_pe0_i
+  , input  logic [7:0] sys_region_k_local_pe1_i
+  , input  logic [7:0] sys_region_k_local_pe2_i
+  , input  logic [7:0] sys_region_k_local_pe3_i
+  , output logic [3:0] sys_region_active_o
+  , output logic [3:0] sys_region_factor_done_o
+  , output logic [3:0] sys_region_variable_done_o
+  , output logic [3:0] sys_region_done_o
+  , output logic [3:0] sys_region_quiescent_o
   , output logic [3:0] sys_done_valid_o
   , output logic [gbp_pkg::NODE_ID_W-1:0] sys_done_node_id_pe0_o
   , output logic [gbp_pkg::NODE_ID_W-1:0] sys_done_node_id_pe1_o
@@ -71,6 +82,95 @@ module mesh_2x2_gbp_system_top (
   , output logic [15:0] gs_issued_desc_count_o
   , output logic        gs_overflow_o
   , output logic        gs_mismatch_o
+
+  // Optional RTL region controller. When grc_enable_i is 1, the controller
+  // drives PE region clear/start and bitmap writes, and starts the GS DMA
+  // sequencer for load/store. The host still preloads GS DMA descriptors and
+  // bitmap chunks.
+  , input  logic        grc_enable_i
+  , input  logic        grc_clear_i
+  , input  logic        grc_chunk_valid_i
+  , output logic        grc_chunk_ready_o
+  , input  logic        grc_chunk_is_factor_i
+  , input  logic [1:0]  grc_chunk_pe_i
+  , input  logic [7:0]  grc_chunk_idx_i
+  , input  logic [63:0] grc_chunk_data_i
+  , input  logic [63:0] grc_chunk_mask_i
+  , input  logic        grc_start_valid_i
+  , output logic        grc_start_ready_o
+  , input  logic [3:0]  grc_start_pe_mask_i
+  , input  logic [7:0]  grc_start_k_local_i
+  , input  logic        grc_start_do_dma_load_i
+  , input  logic        grc_start_do_dma_store_i
+  , output logic        grc_busy_o
+  , output logic        grc_done_valid_o
+  , output logic        grc_overflow_o
+  , output logic        grc_dma_error_o
+
+  // Optional RTL region descriptor walker. When grdw_enable_i is 1, the
+  // walker fills the GS DMA descriptor table and region-controller bitmap
+  // table, then starts the region controller.
+  , input  logic        grdw_enable_i
+  , input  logic        grdw_clear_i
+  , input  logic        grdw_entry_valid_i
+  , output logic        grdw_entry_ready_o
+  , input  logic [1:0]  grdw_entry_kind_i
+  , input  logic [1:0]  grdw_entry_pe_i
+  , input  logic [31:0] grdw_entry_dram_addr_i
+  , input  logic [gbp_pkg::SPM_ADDR_W-1:0] grdw_entry_spm_addr_i
+  , input  logic [15:0] grdw_entry_length_words_i
+  , input  logic [7:0]  grdw_entry_tag_i
+  , input  logic [7:0]  grdw_entry_chunk_idx_i
+  , input  logic [63:0] grdw_entry_chunk_data_i
+  , input  logic [63:0] grdw_entry_chunk_mask_i
+  , input  logic        grdw_start_valid_i
+  , output logic        grdw_start_ready_o
+  , input  logic [3:0]  grdw_start_pe_mask_i
+  , input  logic [7:0]  grdw_start_k_local_i
+  , output logic        grdw_busy_o
+  , output logic        grdw_done_valid_o
+  , output logic        grdw_overflow_o
+  , output logic        grdw_region_error_o
+  , output logic [15:0] grdw_loaded_entry_count_o
+
+  // Optional RTL DRAM descriptor reader. When grdr_enable_i is 1, it reads a
+  // flat descriptor table from the shared AXI read channel, writes decoded
+  // entries into the descriptor walker, and starts the walker.
+  , input  logic        grdr_enable_i
+  , input  logic        grdr_clear_i
+  , input  logic        grdr_start_valid_i
+  , output logic        grdr_start_ready_o
+  , input  logic        grdr_use_header_i
+  , input  logic [31:0] grdr_desc_base_addr_i
+  , input  logic [15:0] grdr_desc_count_i
+  , input  logic [3:0]  grdr_start_pe_mask_i
+  , input  logic [7:0]  grdr_start_k_local_i
+  , output logic        grdr_busy_o
+  , output logic        grdr_done_valid_o
+  , output logic        grdr_overflow_o
+  , output logic        grdr_walker_error_o
+  , output logic [15:0] grdr_issued_entry_count_o
+
+  // Optional RTL run-list controller. When grrl_enable_i is 1, the host writes
+  // one DRAM run-header address per region and starts this controller once. The
+  // controller starts the descriptor reader once per region.
+  , input  logic        grrl_enable_i
+  , input  logic        grrl_clear_i
+  , input  logic        grrl_region_valid_i
+  , output logic        grrl_region_ready_o
+  , input  logic [31:0] grrl_region_header_addr_i
+  , input  logic        grrl_start_valid_i
+  , output logic        grrl_start_ready_o
+  , input  logic [15:0] grrl_start_region_count_i
+  , output logic        grrl_busy_o
+  , output logic        grrl_done_valid_o
+  , output logic        grrl_overflow_o
+  , output logic        grrl_reader_error_o
+  , output logic [15:0] grrl_loaded_region_count_o
+  , output logic [15:0] grrl_issued_region_count_o
+  , output logic        grrl_reader_overflow_seen_o
+  , output logic        grrl_walker_error_seen_o
+  , output logic [15:0] grrl_error_region_index_o
 
   // Shared 4PE DMA descriptor and AXI BFM interface.
   , input  logic        dma_desc_valid_i
@@ -211,6 +311,16 @@ module mesh_2x2_gbp_system_top (
   logic [3:0][7:0] sys_bitmap_wr_chunk_idx_i;
   logic [3:0][63:0] sys_bitmap_wr_data_i;
   logic [3:0][63:0] sys_bitmap_wr_mask_i;
+  logic [3:0][7:0] sys_region_k_local_i;
+  logic [3:0] sys_bitmap_wr_valid_mux;
+  logic [3:0] sys_bitmap_wr_is_factor_mux;
+  logic [3:0] sys_bitmap_wr_next_mux;
+  logic [3:0][7:0] sys_bitmap_wr_chunk_idx_mux;
+  logic [3:0][63:0] sys_bitmap_wr_data_mux;
+  logic [3:0][63:0] sys_bitmap_wr_mask_mux;
+  logic [3:0] sys_region_start_mux;
+  logic [3:0] sys_region_clear_mux;
+  logic [3:0][7:0] sys_region_k_local_mux;
   logic [3:0][gbp_pkg::NODE_ID_W-1:0] sys_done_node_id_o;
 
   logic [3:0] dma_spm_rd_valid;
@@ -231,6 +341,120 @@ module mesh_2x2_gbp_system_top (
   logic [gbp_pkg::SPM_ADDR_W-1:0] gs_dma_desc_spm_addr;
   logic [15:0] gs_dma_desc_length_words;
   logic [7:0]  gs_dma_desc_tag;
+  logic        gs_start_ready_int;
+  logic        grc_gs_start_valid;
+  logic        grc_gs_start_direction;
+  logic [3:0] grc_bitmap_wr_valid;
+  logic [3:0] grc_bitmap_wr_is_factor;
+  logic [3:0] grc_bitmap_wr_next;
+  logic [3:0][7:0] grc_bitmap_wr_chunk_idx;
+  logic [3:0][63:0] grc_bitmap_wr_data;
+  logic [3:0][63:0] grc_bitmap_wr_mask;
+  logic [3:0] grc_region_clear;
+  logic [3:0] grc_region_start;
+  logic [3:0][7:0] grc_region_k_local;
+  logic        region_controller_enable;
+
+  logic        gs_desc_ready_int;
+  logic        gs_dma_clear_mux;
+  logic        gs_desc_valid_mux;
+  logic        gs_desc_direction_mux;
+  logic [1:0]  gs_desc_pe_id_mux;
+  logic [31:0] gs_desc_dram_addr_mux;
+  logic [gbp_pkg::SPM_ADDR_W-1:0] gs_desc_spm_addr_mux;
+  logic [15:0] gs_desc_length_words_mux;
+  logic [7:0]  gs_desc_tag_mux;
+
+  logic        grc_clear_mux;
+  logic        grc_chunk_valid_mux;
+  logic        grc_chunk_ready_int;
+  logic        grc_chunk_is_factor_mux;
+  logic [1:0]  grc_chunk_pe_mux;
+  logic [7:0]  grc_chunk_idx_mux;
+  logic [63:0] grc_chunk_data_mux;
+  logic [63:0] grc_chunk_mask_mux;
+  logic        grc_start_valid_mux;
+  logic        grc_start_ready_int;
+  logic [3:0]  grc_start_pe_mask_mux;
+  logic [7:0]  grc_start_k_local_mux;
+  logic        grc_start_do_dma_load_mux;
+  logic        grc_start_do_dma_store_mux;
+
+  logic        grdw_gs_dma_clear;
+  logic        grdw_gs_desc_valid;
+  logic        grdw_gs_desc_direction;
+  logic [1:0]  grdw_gs_desc_pe_id;
+  logic [31:0] grdw_gs_desc_dram_addr;
+  logic [gbp_pkg::SPM_ADDR_W-1:0] grdw_gs_desc_spm_addr;
+  logic [15:0] grdw_gs_desc_length_words;
+  logic [7:0]  grdw_gs_desc_tag;
+  logic        grdw_grc_clear;
+  logic        grdw_grc_chunk_valid;
+  logic        grdw_grc_chunk_is_factor;
+  logic [1:0]  grdw_grc_chunk_pe;
+  logic [7:0]  grdw_grc_chunk_idx;
+  logic [63:0] grdw_grc_chunk_data;
+  logic [63:0] grdw_grc_chunk_mask;
+  logic        grdw_grc_start_valid;
+  logic [3:0]  grdw_grc_start_pe_mask;
+  logic [7:0]  grdw_grc_start_k_local;
+  logic        grdw_grc_start_do_dma_load;
+  logic        grdw_grc_start_do_dma_store;
+  logic        descriptor_walker_enable;
+
+  logic        grdr_entry_valid;
+  logic        grdr_entry_ready;
+  logic [1:0]  grdr_entry_kind;
+  logic [1:0]  grdr_entry_pe;
+  logic [31:0] grdr_entry_dram_addr;
+  logic [gbp_pkg::SPM_ADDR_W-1:0] grdr_entry_spm_addr;
+  logic [15:0] grdr_entry_length_words;
+  logic [7:0]  grdr_entry_tag;
+  logic [7:0]  grdr_entry_chunk_idx;
+  logic [63:0] grdr_entry_chunk_data;
+  logic [63:0] grdr_entry_chunk_mask;
+  logic        grdr_walker_start_valid;
+  logic        grdr_walker_start_ready;
+  logic [3:0]  grdr_walker_start_pe_mask;
+  logic [7:0]  grdr_walker_start_k_local;
+
+  logic        grrl_grdr_clear;
+  logic        grrl_grdr_start_valid;
+  logic        grrl_grdr_start_ready;
+  logic        grrl_grdr_use_header;
+  logic [31:0] grrl_grdr_desc_base_addr;
+  logic [15:0] grrl_grdr_desc_count;
+  logic [3:0]  grrl_grdr_start_pe_mask;
+  logic [7:0]  grrl_grdr_start_k_local;
+  logic        descriptor_reader_enable;
+  logic        grrl_region_ready_int;
+  logic        grrl_start_ready_int;
+  logic        grrl_busy_int;
+  logic        grrl_done_valid_int;
+  logic        grrl_overflow_int;
+  logic        grrl_reader_error_int;
+  logic [15:0] grrl_loaded_region_count_int;
+  logic [15:0] grrl_issued_region_count_int;
+  logic        grrl_reader_overflow_seen_int;
+  logic        grrl_walker_error_seen_int;
+  logic [15:0] grrl_error_region_index_int;
+
+  logic [31:0] reader_axi_araddr;
+  logic        reader_axi_arvalid;
+  logic        reader_axi_arready;
+  logic [63:0] reader_axi_rdata;
+  logic        reader_axi_rvalid;
+  logic        reader_axi_rready;
+
+  logic [31:0] dma_axi_araddr_int;
+  logic [7:0]  dma_axi_arlen_int;
+  logic [2:0]  dma_axi_arsize_int;
+  logic        dma_axi_arvalid_int;
+  logic        dma_axi_arready_int;
+  logic [63:0] dma_axi_rdata_int;
+  logic        dma_axi_rvalid_int;
+  logic        dma_axi_rready_int;
+  logic        dma_axi_rlast_int;
 
   logic        dma_desc_valid_mux;
   logic        dma_desc_direction_mux;
@@ -265,6 +489,49 @@ module mesh_2x2_gbp_system_top (
   assign sys_bitmap_wr_mask_i[1] = sys_bitmap_wr_mask_pe1_i;
   assign sys_bitmap_wr_mask_i[2] = sys_bitmap_wr_mask_pe2_i;
   assign sys_bitmap_wr_mask_i[3] = sys_bitmap_wr_mask_pe3_i;
+  assign sys_region_k_local_i[0] = sys_region_k_local_pe0_i;
+  assign sys_region_k_local_i[1] = sys_region_k_local_pe1_i;
+  assign sys_region_k_local_i[2] = sys_region_k_local_pe2_i;
+  assign sys_region_k_local_i[3] = sys_region_k_local_pe3_i;
+
+  assign descriptor_reader_enable = grdr_enable_i || grrl_enable_i;
+  assign descriptor_walker_enable = grdw_enable_i || descriptor_reader_enable;
+  assign region_controller_enable = grc_enable_i || descriptor_walker_enable;
+
+  assign sys_bitmap_wr_valid_mux      = region_controller_enable ? grc_bitmap_wr_valid      : sys_bitmap_wr_valid_i;
+  assign sys_bitmap_wr_is_factor_mux  = region_controller_enable ? grc_bitmap_wr_is_factor  : sys_bitmap_wr_is_factor_i;
+  assign sys_bitmap_wr_next_mux       = region_controller_enable ? grc_bitmap_wr_next       : sys_bitmap_wr_next_i;
+  assign sys_bitmap_wr_chunk_idx_mux  = region_controller_enable ? grc_bitmap_wr_chunk_idx  : sys_bitmap_wr_chunk_idx_i;
+  assign sys_bitmap_wr_data_mux       = region_controller_enable ? grc_bitmap_wr_data       : sys_bitmap_wr_data_i;
+  assign sys_bitmap_wr_mask_mux       = region_controller_enable ? grc_bitmap_wr_mask       : sys_bitmap_wr_mask_i;
+  assign sys_region_start_mux         = region_controller_enable ? grc_region_start         : sys_region_start_i;
+  assign sys_region_clear_mux         = region_controller_enable ? grc_region_clear         : sys_region_clear_i;
+  assign sys_region_k_local_mux       = region_controller_enable ? grc_region_k_local       : sys_region_k_local_i;
+
+  assign gs_dma_clear_mux        = descriptor_walker_enable ? grdw_gs_dma_clear        : gs_dma_clear_i;
+  assign gs_desc_valid_mux       = descriptor_walker_enable ? grdw_gs_desc_valid       : gs_desc_valid_i;
+  assign gs_desc_direction_mux   = descriptor_walker_enable ? grdw_gs_desc_direction   : gs_desc_direction_i;
+  assign gs_desc_pe_id_mux       = descriptor_walker_enable ? grdw_gs_desc_pe_id       : gs_desc_pe_id_i;
+  assign gs_desc_dram_addr_mux   = descriptor_walker_enable ? grdw_gs_desc_dram_addr   : gs_desc_dram_addr_i;
+  assign gs_desc_spm_addr_mux    = descriptor_walker_enable ? grdw_gs_desc_spm_addr    : gs_desc_spm_addr_i;
+  assign gs_desc_length_words_mux= descriptor_walker_enable ? grdw_gs_desc_length_words: gs_desc_length_words_i;
+  assign gs_desc_tag_mux         = descriptor_walker_enable ? grdw_gs_desc_tag         : gs_desc_tag_i;
+  assign gs_desc_ready_o         = descriptor_walker_enable ? 1'b0 : gs_desc_ready_int;
+
+  assign grc_clear_mux                = descriptor_walker_enable ? grdw_grc_clear                : grc_clear_i;
+  assign grc_chunk_valid_mux          = descriptor_walker_enable ? grdw_grc_chunk_valid          : grc_chunk_valid_i;
+  assign grc_chunk_is_factor_mux      = descriptor_walker_enable ? grdw_grc_chunk_is_factor      : grc_chunk_is_factor_i;
+  assign grc_chunk_pe_mux             = descriptor_walker_enable ? grdw_grc_chunk_pe             : grc_chunk_pe_i;
+  assign grc_chunk_idx_mux            = descriptor_walker_enable ? grdw_grc_chunk_idx            : grc_chunk_idx_i;
+  assign grc_chunk_data_mux           = descriptor_walker_enable ? grdw_grc_chunk_data           : grc_chunk_data_i;
+  assign grc_chunk_mask_mux           = descriptor_walker_enable ? grdw_grc_chunk_mask           : grc_chunk_mask_i;
+  assign grc_start_valid_mux          = descriptor_walker_enable ? grdw_grc_start_valid          : grc_start_valid_i;
+  assign grc_start_pe_mask_mux        = descriptor_walker_enable ? grdw_grc_start_pe_mask        : grc_start_pe_mask_i;
+  assign grc_start_k_local_mux        = descriptor_walker_enable ? grdw_grc_start_k_local        : grc_start_k_local_i;
+  assign grc_start_do_dma_load_mux    = descriptor_walker_enable ? grdw_grc_start_do_dma_load    : grc_start_do_dma_load_i;
+  assign grc_start_do_dma_store_mux   = descriptor_walker_enable ? grdw_grc_start_do_dma_store   : grc_start_do_dma_store_i;
+  assign grc_chunk_ready_o            = descriptor_walker_enable ? 1'b0 : grc_chunk_ready_int;
+  assign grc_start_ready_o            = descriptor_walker_enable ? 1'b0 : grc_start_ready_int;
 
   assign sys_done_node_id_pe0_o = sys_done_node_id_o[0];
   assign sys_done_node_id_pe1_o = sys_done_node_id_o[1];
@@ -315,13 +582,21 @@ module mesh_2x2_gbp_system_top (
         ,.sys_range_start_is_factor_i(sys_range_start_is_factor_i[pe_idx])
         ,.sys_range_seed_busy_o(sys_range_seed_busy_o[pe_idx])
         ,.sys_range_seed_done_o(sys_range_seed_done_o[pe_idx])
-        ,.sys_bitmap_wr_valid_i(sys_bitmap_wr_valid_i[pe_idx])
+        ,.sys_bitmap_wr_valid_i(sys_bitmap_wr_valid_mux[pe_idx])
         ,.sys_bitmap_wr_ready_o(sys_bitmap_wr_ready_o[pe_idx])
-        ,.sys_bitmap_wr_is_factor_i(sys_bitmap_wr_is_factor_i[pe_idx])
-        ,.sys_bitmap_wr_next_i(sys_bitmap_wr_next_i[pe_idx])
-        ,.sys_bitmap_wr_chunk_idx_i(sys_bitmap_wr_chunk_idx_i[pe_idx])
-        ,.sys_bitmap_wr_data_i(sys_bitmap_wr_data_i[pe_idx])
-        ,.sys_bitmap_wr_mask_i(sys_bitmap_wr_mask_i[pe_idx])
+        ,.sys_bitmap_wr_is_factor_i(sys_bitmap_wr_is_factor_mux[pe_idx])
+        ,.sys_bitmap_wr_next_i(sys_bitmap_wr_next_mux[pe_idx])
+        ,.sys_bitmap_wr_chunk_idx_i(sys_bitmap_wr_chunk_idx_mux[pe_idx])
+        ,.sys_bitmap_wr_data_i(sys_bitmap_wr_data_mux[pe_idx])
+        ,.sys_bitmap_wr_mask_i(sys_bitmap_wr_mask_mux[pe_idx])
+        ,.sys_region_start_i(sys_region_start_mux[pe_idx])
+        ,.sys_region_clear_i(sys_region_clear_mux[pe_idx])
+        ,.sys_region_k_local_i(sys_region_k_local_mux[pe_idx])
+        ,.sys_region_active_o(sys_region_active_o[pe_idx])
+        ,.sys_region_factor_done_o(sys_region_factor_done_o[pe_idx])
+        ,.sys_region_variable_done_o(sys_region_variable_done_o[pe_idx])
+        ,.sys_region_done_o(sys_region_done_o[pe_idx])
+        ,.sys_region_quiescent_o(sys_region_quiescent_o[pe_idx])
         ,.sys_done_valid_o(sys_done_valid_o[pe_idx])
         ,.sys_done_node_id_o(sys_done_node_id_o[pe_idx])
         ,.sys_done_is_factor_o(sys_done_is_factor_o[pe_idx])
@@ -490,18 +765,18 @@ module mesh_2x2_gbp_system_top (
   ) u_gs_dma (
     .clk_i(clk),
     .rst_n_i(rst_n),
-    .clear_i(gs_dma_clear_i),
-    .host_desc_valid_i(gs_desc_valid_i),
-    .host_desc_ready_o(gs_desc_ready_o),
-    .host_desc_direction_i(gs_desc_direction_i),
-    .host_desc_pe_id_i(gs_desc_pe_id_i),
-    .host_desc_dram_addr_i(gs_desc_dram_addr_i),
-    .host_desc_spm_addr_i(gs_desc_spm_addr_i),
-    .host_desc_length_words_i(gs_desc_length_words_i),
-    .host_desc_tag_i(gs_desc_tag_i),
-    .start_valid_i(gs_start_valid_i),
-    .start_ready_o(gs_start_ready_o),
-    .start_direction_i(gs_start_direction_i),
+    .clear_i(gs_dma_clear_mux),
+    .host_desc_valid_i(gs_desc_valid_mux),
+    .host_desc_ready_o(gs_desc_ready_int),
+    .host_desc_direction_i(gs_desc_direction_mux),
+    .host_desc_pe_id_i(gs_desc_pe_id_mux),
+    .host_desc_dram_addr_i(gs_desc_dram_addr_mux),
+    .host_desc_spm_addr_i(gs_desc_spm_addr_mux),
+    .host_desc_length_words_i(gs_desc_length_words_mux),
+    .host_desc_tag_i(gs_desc_tag_mux),
+    .start_valid_i(region_controller_enable ? grc_gs_start_valid : gs_start_valid_i),
+    .start_ready_o(gs_start_ready_int),
+    .start_direction_i(region_controller_enable ? grc_gs_start_direction : gs_start_direction_i),
     .busy_o(gs_busy_o),
     .done_valid_o(gs_done_valid_o),
     .loaded_desc_count_o(gs_loaded_desc_count_o),
@@ -520,6 +795,252 @@ module mesh_2x2_gbp_system_top (
     .dma_done_tag_i(dma_done_tag_o),
     .dma_done_pe_id_i(dma_done_pe_id_o),
     .dma_error_i(dma_error_o)
+  );
+
+  assign gs_start_ready_o = region_controller_enable ? 1'b0 : gs_start_ready_int;
+
+  global_region_descriptor_reader_v0 #(
+    .NUM_PE(4),
+    .AXI_ADDR_W(32),
+    .SPM_ADDR_W(gbp_pkg::SPM_ADDR_W),
+    .TAG_W(8),
+    .CHUNK_IDX_W(8),
+    .K_LOCAL_W(8),
+    .COUNT_W(16)
+  ) u_region_descriptor_reader (
+    .clk_i(clk),
+    .rst_n_i(rst_n),
+    .clear_i(grdr_clear_i || grrl_clear_i || grrl_grdr_clear),
+    .start_valid_i(grrl_enable_i ? grrl_grdr_start_valid : grdr_start_valid_i),
+    .start_ready_o(grrl_grdr_start_ready),
+    .use_header_i(grrl_enable_i ? grrl_grdr_use_header : grdr_use_header_i),
+    .desc_base_addr_i(grrl_enable_i ? grrl_grdr_desc_base_addr : grdr_desc_base_addr_i),
+    .desc_count_i(grrl_enable_i ? grrl_grdr_desc_count : grdr_desc_count_i),
+    .start_pe_mask_i(grrl_enable_i ? grrl_grdr_start_pe_mask : grdr_start_pe_mask_i),
+    .start_k_local_i(grrl_enable_i ? grrl_grdr_start_k_local : grdr_start_k_local_i),
+    .busy_o(grdr_busy_o),
+    .done_valid_o(grdr_done_valid_o),
+    .overflow_o(grdr_overflow_o),
+    .walker_error_o(grdr_walker_error_o),
+    .issued_entry_count_o(grdr_issued_entry_count_o),
+    .axi_araddr_o(reader_axi_araddr),
+    .axi_arvalid_o(reader_axi_arvalid),
+    .axi_arready_i(reader_axi_arready),
+    .axi_rdata_i(reader_axi_rdata),
+    .axi_rvalid_i(reader_axi_rvalid),
+    .axi_rready_o(reader_axi_rready),
+    .walker_entry_valid_o(grdr_entry_valid),
+    .walker_entry_ready_i(descriptor_reader_enable ? grdr_entry_ready : 1'b0),
+    .walker_entry_kind_o(grdr_entry_kind),
+    .walker_entry_pe_o(grdr_entry_pe),
+    .walker_entry_dram_addr_o(grdr_entry_dram_addr),
+    .walker_entry_spm_addr_o(grdr_entry_spm_addr),
+    .walker_entry_length_words_o(grdr_entry_length_words),
+    .walker_entry_tag_o(grdr_entry_tag),
+    .walker_entry_chunk_idx_o(grdr_entry_chunk_idx),
+    .walker_entry_chunk_data_o(grdr_entry_chunk_data),
+    .walker_entry_chunk_mask_o(grdr_entry_chunk_mask),
+    .walker_start_valid_o(grdr_walker_start_valid),
+    .walker_start_ready_i(descriptor_reader_enable ? grdr_walker_start_ready : 1'b0),
+    .walker_start_pe_mask_o(grdr_walker_start_pe_mask),
+    .walker_start_k_local_o(grdr_walker_start_k_local),
+    .walker_done_valid_i(descriptor_reader_enable ? grdw_done_valid_o : 1'b0),
+    .walker_overflow_i(grdw_overflow_o),
+    .walker_region_error_i(grdw_region_error_o)
+  );
+
+  assign grdr_start_ready_o = grrl_enable_i ? 1'b0 : grrl_grdr_start_ready;
+
+  global_region_descriptor_walker_v0 #(
+    .NUM_PE(4),
+    .MAX_ENTRIES(4096),
+    .SPM_ADDR_W(gbp_pkg::SPM_ADDR_W),
+    .AXI_ADDR_W(32),
+    .TAG_W(8),
+    .CHUNK_IDX_W(8),
+    .K_LOCAL_W(8)
+  ) u_region_descriptor_walker (
+    .clk_i(clk),
+    .rst_n_i(rst_n),
+    .clear_i(grdw_clear_i || grdr_clear_i || grrl_clear_i || grrl_grdr_clear),
+    .host_entry_valid_i(descriptor_reader_enable ? grdr_entry_valid : grdw_entry_valid_i),
+    .host_entry_ready_o(grdr_entry_ready),
+    .host_entry_kind_i(descriptor_reader_enable ? grdr_entry_kind : grdw_entry_kind_i),
+    .host_entry_pe_i(descriptor_reader_enable ? grdr_entry_pe : grdw_entry_pe_i),
+    .host_entry_dram_addr_i(descriptor_reader_enable ? grdr_entry_dram_addr : grdw_entry_dram_addr_i),
+    .host_entry_spm_addr_i(descriptor_reader_enable ? grdr_entry_spm_addr : grdw_entry_spm_addr_i),
+    .host_entry_length_words_i(descriptor_reader_enable ? grdr_entry_length_words : grdw_entry_length_words_i),
+    .host_entry_tag_i(descriptor_reader_enable ? grdr_entry_tag : grdw_entry_tag_i),
+    .host_entry_chunk_idx_i(descriptor_reader_enable ? grdr_entry_chunk_idx : grdw_entry_chunk_idx_i),
+    .host_entry_chunk_data_i(descriptor_reader_enable ? grdr_entry_chunk_data : grdw_entry_chunk_data_i),
+    .host_entry_chunk_mask_i(descriptor_reader_enable ? grdr_entry_chunk_mask : grdw_entry_chunk_mask_i),
+    .start_valid_i(descriptor_reader_enable ? grdr_walker_start_valid : grdw_start_valid_i),
+    .start_ready_o(grdr_walker_start_ready),
+    .start_pe_mask_i(descriptor_reader_enable ? grdr_walker_start_pe_mask : grdw_start_pe_mask_i),
+    .start_k_local_i(descriptor_reader_enable ? grdr_walker_start_k_local : grdw_start_k_local_i),
+    .busy_o(grdw_busy_o),
+    .done_valid_o(grdw_done_valid_o),
+    .overflow_o(grdw_overflow_o),
+    .region_error_o(grdw_region_error_o),
+    .loaded_entry_count_o(grdw_loaded_entry_count_o),
+    .gs_dma_clear_o(grdw_gs_dma_clear),
+    .gs_desc_valid_o(grdw_gs_desc_valid),
+    .gs_desc_ready_i(descriptor_walker_enable ? gs_desc_ready_int : 1'b0),
+    .gs_desc_direction_o(grdw_gs_desc_direction),
+    .gs_desc_pe_id_o(grdw_gs_desc_pe_id),
+    .gs_desc_dram_addr_o(grdw_gs_desc_dram_addr),
+    .gs_desc_spm_addr_o(grdw_gs_desc_spm_addr),
+    .gs_desc_length_words_o(grdw_gs_desc_length_words),
+    .gs_desc_tag_o(grdw_gs_desc_tag),
+    .grc_clear_o(grdw_grc_clear),
+    .grc_chunk_valid_o(grdw_grc_chunk_valid),
+    .grc_chunk_ready_i(descriptor_walker_enable ? grc_chunk_ready_int : 1'b0),
+    .grc_chunk_is_factor_o(grdw_grc_chunk_is_factor),
+    .grc_chunk_pe_o(grdw_grc_chunk_pe),
+    .grc_chunk_idx_o(grdw_grc_chunk_idx),
+    .grc_chunk_data_o(grdw_grc_chunk_data),
+    .grc_chunk_mask_o(grdw_grc_chunk_mask),
+    .grc_start_valid_o(grdw_grc_start_valid),
+    .grc_start_ready_i(descriptor_walker_enable ? grc_start_ready_int : 1'b0),
+    .grc_start_pe_mask_o(grdw_grc_start_pe_mask),
+    .grc_start_k_local_o(grdw_grc_start_k_local),
+    .grc_start_do_dma_load_o(grdw_grc_start_do_dma_load),
+    .grc_start_do_dma_store_o(grdw_grc_start_do_dma_store),
+    .grc_done_valid_i(descriptor_walker_enable ? grc_done_valid_o : 1'b0),
+    .grc_overflow_i(grc_overflow_o),
+    .grc_dma_error_i(grc_dma_error_o)
+  );
+
+  assign grdw_entry_ready_o = descriptor_reader_enable ? 1'b0 : grdr_entry_ready;
+  assign grdw_start_ready_o = descriptor_reader_enable ? 1'b0 : grdr_walker_start_ready;
+
+  assign grrl_region_ready_o = grrl_enable_i ? grrl_region_ready_int : 1'b0;
+  assign grrl_start_ready_o = grrl_enable_i ? grrl_start_ready_int : 1'b0;
+  assign grrl_busy_o = grrl_enable_i ? grrl_busy_int : 1'b0;
+  assign grrl_done_valid_o = grrl_enable_i ? grrl_done_valid_int : 1'b0;
+  assign grrl_overflow_o = grrl_enable_i ? grrl_overflow_int : 1'b0;
+  assign grrl_reader_error_o = grrl_enable_i ? grrl_reader_error_int : 1'b0;
+  assign grrl_loaded_region_count_o = grrl_enable_i ? grrl_loaded_region_count_int : '0;
+  assign grrl_issued_region_count_o = grrl_enable_i ? grrl_issued_region_count_int : '0;
+  assign grrl_reader_overflow_seen_o = grrl_enable_i ? grrl_reader_overflow_seen_int : 1'b0;
+  assign grrl_walker_error_seen_o = grrl_enable_i ? grrl_walker_error_seen_int : 1'b0;
+  assign grrl_error_region_index_o = grrl_enable_i ? grrl_error_region_index_int : '0;
+
+  global_region_run_list_controller_v0 #(
+    .MAX_REGIONS(1024),
+    .REGION_W(16),
+    .AXI_ADDR_W(32),
+    .NUM_PE(4),
+    .K_LOCAL_W(8)
+  ) u_region_run_list_controller (
+    .clk_i(clk),
+    .rst_n_i(rst_n),
+    .clear_i(grrl_clear_i),
+    .host_region_valid_i(grrl_enable_i ? grrl_region_valid_i : 1'b0),
+    .host_region_ready_o(grrl_region_ready_int),
+    .host_region_header_addr_i(grrl_region_header_addr_i),
+    .start_valid_i(grrl_enable_i ? grrl_start_valid_i : 1'b0),
+    .start_ready_o(grrl_start_ready_int),
+    .start_region_count_i(grrl_start_region_count_i),
+    .busy_o(grrl_busy_int),
+    .done_valid_o(grrl_done_valid_int),
+    .overflow_o(grrl_overflow_int),
+    .reader_error_o(grrl_reader_error_int),
+    .loaded_region_count_o(grrl_loaded_region_count_int),
+    .issued_region_count_o(grrl_issued_region_count_int),
+    .reader_overflow_seen_o(grrl_reader_overflow_seen_int),
+    .walker_error_seen_o(grrl_walker_error_seen_int),
+    .error_region_index_o(grrl_error_region_index_int),
+    .grdr_clear_o(grrl_grdr_clear),
+    .grdr_start_valid_o(grrl_grdr_start_valid),
+    .grdr_start_ready_i(grrl_enable_i ? grrl_grdr_start_ready : 1'b0),
+    .grdr_use_header_o(grrl_grdr_use_header),
+    .grdr_desc_base_addr_o(grrl_grdr_desc_base_addr),
+    .grdr_desc_count_o(grrl_grdr_desc_count),
+    .grdr_start_pe_mask_o(grrl_grdr_start_pe_mask),
+    .grdr_start_k_local_o(grrl_grdr_start_k_local),
+    .grdr_done_valid_i(grrl_enable_i ? grdr_done_valid_o : 1'b0),
+    .grdr_overflow_i(grdr_overflow_o),
+    .grdr_walker_error_i(grdr_walker_error_o)
+  );
+
+  global_region_controller_v0 #(
+    .NUM_PE(4),
+    .MAX_BITMAP_CHUNKS(4096),
+    .CHUNK_IDX_W(8),
+    .K_LOCAL_W(8)
+  ) u_region_controller (
+    .clk_i(clk),
+    .rst_n_i(rst_n),
+    .clear_i(grc_clear_mux),
+    .host_chunk_valid_i(grc_chunk_valid_mux),
+    .host_chunk_ready_o(grc_chunk_ready_int),
+    .host_chunk_is_factor_i(grc_chunk_is_factor_mux),
+    .host_chunk_pe_i(grc_chunk_pe_mux),
+    .host_chunk_idx_i(grc_chunk_idx_mux),
+    .host_chunk_data_i(grc_chunk_data_mux),
+    .host_chunk_mask_i(grc_chunk_mask_mux),
+    .start_valid_i(grc_start_valid_mux),
+    .start_ready_o(grc_start_ready_int),
+    .start_pe_mask_i(grc_start_pe_mask_mux),
+    .start_k_local_i(grc_start_k_local_mux),
+    .start_do_dma_load_i(grc_start_do_dma_load_mux),
+    .start_do_dma_store_i(grc_start_do_dma_store_mux),
+    .busy_o(grc_busy_o),
+    .done_valid_o(grc_done_valid_o),
+    .overflow_o(grc_overflow_o),
+    .dma_error_o(grc_dma_error_o),
+    .gs_start_valid_o(grc_gs_start_valid),
+    .gs_start_ready_i(region_controller_enable ? gs_start_ready_int : 1'b0),
+    .gs_start_direction_o(grc_gs_start_direction),
+    .gs_done_valid_i(region_controller_enable ? gs_done_valid_o : 1'b0),
+    .gs_mismatch_i(gs_mismatch_o),
+    .gs_overflow_i(gs_overflow_o),
+    .sys_bitmap_wr_valid_o(grc_bitmap_wr_valid),
+    .sys_bitmap_wr_ready_i(sys_bitmap_wr_ready_o),
+    .sys_bitmap_wr_is_factor_o(grc_bitmap_wr_is_factor),
+    .sys_bitmap_wr_next_o(grc_bitmap_wr_next),
+    .sys_bitmap_wr_chunk_idx_o(grc_bitmap_wr_chunk_idx),
+    .sys_bitmap_wr_data_o(grc_bitmap_wr_data),
+    .sys_bitmap_wr_mask_o(grc_bitmap_wr_mask),
+    .sys_region_clear_o(grc_region_clear),
+    .sys_region_start_o(grc_region_start),
+    .sys_region_k_local_o(grc_region_k_local),
+    .sys_region_done_i(sys_region_done_o),
+    .sys_region_quiescent_i(sys_region_quiescent_o)
+  );
+
+  global_region_read_arbiter_v0 #(
+    .AXI_ADDR_W(32),
+    .AXI_DATA_W(64)
+  ) u_region_read_arbiter (
+    .clk_i(clk),
+    .rst_n_i(rst_n),
+    .reader_enable_i(descriptor_reader_enable),
+    .reader_araddr_i(reader_axi_araddr),
+    .reader_arvalid_i(reader_axi_arvalid),
+    .reader_arready_o(reader_axi_arready),
+    .reader_rdata_o(reader_axi_rdata),
+    .reader_rvalid_o(reader_axi_rvalid),
+    .reader_rready_i(reader_axi_rready),
+    .dma_araddr_i(dma_axi_araddr_int),
+    .dma_arlen_i(dma_axi_arlen_int),
+    .dma_arsize_i(dma_axi_arsize_int),
+    .dma_arvalid_i(dma_axi_arvalid_int),
+    .dma_arready_o(dma_axi_arready_int),
+    .dma_rdata_o(dma_axi_rdata_int),
+    .dma_rvalid_o(dma_axi_rvalid_int),
+    .dma_rready_i(dma_axi_rready_int),
+    .dma_rlast_o(dma_axi_rlast_int),
+    .mem_araddr_o(dma_axi_araddr_o),
+    .mem_arlen_o(dma_axi_arlen_o),
+    .mem_arsize_o(dma_axi_arsize_o),
+    .mem_arvalid_o(dma_axi_arvalid_o),
+    .mem_arready_i(dma_axi_arready_i),
+    .mem_rdata_i(dma_axi_rdata_i),
+    .mem_rvalid_i(dma_axi_rvalid_i),
+    .mem_rready_o(dma_axi_rready_o),
+    .mem_rlast_i(dma_axi_rlast_i)
   );
 
   assign dma_desc_valid_mux        = gs_dma_enable_i ? gs_dma_desc_valid        : dma_desc_valid_i;
@@ -554,15 +1075,15 @@ module mesh_2x2_gbp_system_top (
     .done_tag_o(dma_done_tag_o),
     .done_pe_id_o(dma_done_pe_id_o),
     .error_o(dma_error_o),
-    .axi_araddr_o(dma_axi_araddr_o),
-    .axi_arlen_o(dma_axi_arlen_o),
-    .axi_arsize_o(dma_axi_arsize_o),
-    .axi_arvalid_o(dma_axi_arvalid_o),
-    .axi_arready_i(dma_axi_arready_i),
-    .axi_rdata_i(dma_axi_rdata_i),
-    .axi_rvalid_i(dma_axi_rvalid_i),
-    .axi_rready_o(dma_axi_rready_o),
-    .axi_rlast_i(dma_axi_rlast_i),
+    .axi_araddr_o(dma_axi_araddr_int),
+    .axi_arlen_o(dma_axi_arlen_int),
+    .axi_arsize_o(dma_axi_arsize_int),
+    .axi_arvalid_o(dma_axi_arvalid_int),
+    .axi_arready_i(dma_axi_arready_int),
+    .axi_rdata_i(dma_axi_rdata_int),
+    .axi_rvalid_i(dma_axi_rvalid_int),
+    .axi_rready_o(dma_axi_rready_int),
+    .axi_rlast_i(dma_axi_rlast_int),
     .axi_awaddr_o(dma_axi_awaddr_o),
     .axi_awlen_o(dma_axi_awlen_o),
     .axi_awsize_o(dma_axi_awsize_o),

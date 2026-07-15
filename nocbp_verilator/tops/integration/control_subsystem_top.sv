@@ -87,6 +87,8 @@ module control_subsystem_top #(
     .rst_n_i(rst_n),
     .phase_factor_first_i(phase_factor_first),
     .phase_switch_i(phase_switch_pulse),
+    .clear_i(1'b0),
+    .enable_i(1'b1),
     .affected_valid_i(seed_valid),
     .affected_ready_o(seed_ready),
     .affected_local_id_i(seed_node_id),

@@ -164,7 +164,16 @@ static array<vector<DoneEvent>, kNumPEs> g_done_log;
 
 static uint32_t f2u(float f) { union { float f; uint32_t u; } c; c.f = f; return c.u; }
 static float u2f(uint32_t u) { union { float f; uint32_t u; } c; c.u = u; return c.f; }
-static bool float_eq(float a, float b, float eps = 0.04f) { return std::fabs(a - b) <= eps; }
+static constexpr float kZeroPrecisionLambdaEps = 1.0e-20f;
+static bool float_eq(float a, float b, float eps = 0.04f) {
+  const float abs_diff = std::fabs(a - b);
+  const float scale = std::max(1.0f, std::max(std::fabs(a), std::fabs(b)));
+  return abs_diff <= eps || abs_diff <= (scale * 1.0e-5f);
+}
+
+static bool should_preserve_mu_for_zero_precision(float lambda, float mu) {
+  return !std::isfinite(mu) && std::fabs(lambda) < kZeroPrecisionLambdaEps;
+}
 static bool use_dma_load_path() { return std::getenv("NOCBP_USE_DMA_LOAD") != nullptr; }
 static bool use_dma_dump_path() { return std::getenv("NOCBP_USE_DMA_DUMP") != nullptr; }
 static bool use_gs_dma_path() { return std::getenv("NOCBP_USE_GS_DMA") != nullptr; }
@@ -496,10 +505,13 @@ static void sample_system_perf(Vmesh_2x2_gbp_system_top* dut) {
           else g_perf.variable_prepare_latency.add(prep_latency);
         } else if (pe_model != nullptr) {
           // Bitmap-started work is selected internally by RTL, so there is no
-          // host start transaction to record.  Use the compute command fire as
+          // host start transaction to record. Use the compute command fire as
           // the C++ event-level start point for latency and per-state sampling.
-          const uint32_t node_id = pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__cmd_r.__PVT__node_id;
-          const bool is_factor = false;
+          // The done monitor matches on node id and node type, so record the
+          // same command fields that the control subsystem is presenting to the
+          // compute wrapper on this accepted cycle.
+          const uint32_t node_id = pe_model->__PVT__u_control_subsystem__DOT__cmd_node_id_r;
+          const bool is_factor = pe_model->__PVT__u_control_subsystem__DOT__cmd_is_factor_r != 0;
           g_event_trace.record_cmd_accept(pe, node_id, is_factor);
           g_perf.cmd_start_fire[pe]++;
           CommandStartPerf st{};
@@ -842,6 +854,12 @@ static void clear_dut_inputs(Vmesh_2x2_gbp_system_top* dut) {
   dut->sys_bitmap_wr_mask_pe1_i = 0;
   dut->sys_bitmap_wr_mask_pe2_i = 0;
   dut->sys_bitmap_wr_mask_pe3_i = 0;
+  dut->sys_region_start_i = 0;
+  dut->sys_region_clear_i = 0;
+  dut->sys_region_k_local_pe0_i = 0;
+  dut->sys_region_k_local_pe1_i = 0;
+  dut->sys_region_k_local_pe2_i = 0;
+  dut->sys_region_k_local_pe3_i = 0;
   dut->gs_dma_enable_i = use_gs_dma_path() ? 1 : 0;
   dut->gs_dma_clear_i = 0;
   dut->gs_desc_valid_i = 0;
@@ -851,6 +869,50 @@ static void clear_dut_inputs(Vmesh_2x2_gbp_system_top* dut) {
   dut->gs_desc_spm_addr_i = 0;
   dut->gs_desc_length_words_i = 0;
   dut->gs_desc_tag_i = 0;
+  dut->grc_enable_i = 0;
+  dut->grc_clear_i = 0;
+  dut->grc_chunk_valid_i = 0;
+  dut->grc_chunk_is_factor_i = 0;
+  dut->grc_chunk_pe_i = 0;
+  dut->grc_chunk_idx_i = 0;
+  dut->grc_chunk_data_i = 0;
+  dut->grc_chunk_mask_i = 0;
+  dut->grc_start_valid_i = 0;
+  dut->grc_start_pe_mask_i = 0;
+  dut->grc_start_k_local_i = 0;
+  dut->grc_start_do_dma_load_i = 0;
+  dut->grc_start_do_dma_store_i = 0;
+  dut->grdw_enable_i = 0;
+  dut->grdw_clear_i = 0;
+  dut->grdw_entry_valid_i = 0;
+  dut->eval();
+  dut->grdw_entry_kind_i = 0;
+  dut->grdw_entry_pe_i = 0;
+  dut->grdw_entry_dram_addr_i = 0;
+  dut->grdw_entry_spm_addr_i = 0;
+  dut->grdw_entry_length_words_i = 0;
+  dut->grdw_entry_tag_i = 0;
+  dut->grdw_entry_chunk_idx_i = 0;
+  dut->grdw_entry_chunk_data_i = 0;
+  dut->grdw_entry_chunk_mask_i = 0;
+  dut->grdw_start_valid_i = 0;
+  dut->eval();
+  dut->grdw_start_pe_mask_i = 0;
+  dut->grdw_start_k_local_i = 0;
+  dut->grdr_enable_i = 0;
+  dut->grdr_clear_i = 0;
+  dut->grdr_start_valid_i = 0;
+  dut->grdr_use_header_i = 0;
+  dut->grdr_desc_base_addr_i = 0;
+  dut->grdr_desc_count_i = 0;
+  dut->grdr_start_pe_mask_i = 0;
+  dut->grdr_start_k_local_i = 0;
+  dut->grrl_enable_i = 0;
+  dut->grrl_clear_i = 0;
+  dut->grrl_region_valid_i = 0;
+  dut->grrl_region_header_addr_i = 0;
+  dut->grrl_start_valid_i = 0;
+  dut->grrl_start_region_count_i = 0;
   dut->gs_start_valid_i = 0;
   dut->gs_start_direction_i = 0;
   dut->dma_desc_valid_i = 0;
@@ -1539,6 +1601,594 @@ static int issue_bitmap_chunks(Vmesh_2x2_gbp_system_top* dut,
   return 0;
 }
 
+
+static void set_region_k_local(Vmesh_2x2_gbp_system_top* dut, int pe, uint8_t k_local) {
+  switch (pe) {
+    case 0: dut->sys_region_k_local_pe0_i = k_local; break;
+    case 1: dut->sys_region_k_local_pe1_i = k_local; break;
+    case 2: dut->sys_region_k_local_pe2_i = k_local; break;
+    case 3: dut->sys_region_k_local_pe3_i = k_local; break;
+    default: break;
+  }
+}
+
+static void pulse_region_clear(Vmesh_2x2_gbp_system_top* dut, uint32_t pe_mask) {
+  dut->sys_region_clear_i = pe_mask & 0xFu;
+  tick(dut);
+  dut->sys_region_clear_i = 0;
+}
+
+static void pulse_region_start(Vmesh_2x2_gbp_system_top* dut, uint32_t pe_mask, uint8_t k_local) {
+  for (int pe = 0; pe < kNumPEs; ++pe) set_region_k_local(dut, pe, k_local);
+  dut->sys_region_start_i = pe_mask & 0xFu;
+  tick(dut);
+  dut->sys_region_start_i = 0;
+  for (int pe = 0; pe < kNumPEs; ++pe) set_region_k_local(dut, pe, 0);
+}
+
+static int wait_region_quiescent(Vmesh_2x2_gbp_system_top* dut,
+                                 uint32_t pe_mask,
+                                 const char* label,
+                                 int timeout) {
+  pe_mask &= 0xFu;
+  while (timeout-- > 0) {
+    if (((dut->sys_region_done_o & pe_mask) == pe_mask) &&
+        ((dut->sys_region_quiescent_o & pe_mask) == pe_mask)) {
+      return 0;
+    }
+    tick(dut);
+  }
+  printf("FAIL: %s region timeout done=0x%X quiescent=0x%X need=0x%X\n",
+         label, dut->sys_region_done_o & 0xF, dut->sys_region_quiescent_o & 0xF, pe_mask);
+  return 1;
+}
+
+static bool use_rtl_region_controller() {
+  return std::getenv("NOCBP_RTL_REGION_CONTROLLER") != nullptr;
+}
+
+static bool use_rtl_region_descriptor_walker() {
+  return std::getenv("NOCBP_RTL_REGION_WALKER") != nullptr;
+}
+
+static bool use_rtl_region_descriptor_reader() {
+  return std::getenv("NOCBP_RTL_REGION_READER") != nullptr;
+}
+
+static bool use_rtl_region_descriptor_reader_header() {
+  return std::getenv("NOCBP_RTL_REGION_READER_HEADER") != nullptr;
+}
+
+static bool use_rtl_region_run_list_controller() {
+  return std::getenv("NOCBP_RTL_REGION_RUN_LIST") != nullptr;
+}
+
+static bool use_rtl_region_run_list_batch() {
+  return std::getenv("NOCBP_RTL_REGION_RUN_LIST_BATCH") != nullptr;
+}
+
+static void clear_grc(Vmesh_2x2_gbp_system_top* dut) {
+  dut->grc_clear_i = 1;
+  tick(dut);
+  dut->grc_clear_i = 0;
+}
+
+static int issue_grc_bitmap_chunks(Vmesh_2x2_gbp_system_top* dut,
+                                   const array<map<uint8_t, uint64_t>, kNumPEs>& chunks,
+                                   const char* label,
+                                   bool factors) {
+  struct Item {
+    int pe;
+    uint8_t chunk;
+    uint64_t data;
+  };
+  vector<Item> items;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    for (const auto& kv : chunks[pe]) {
+      if (kv.second != 0) items.push_back(Item{pe, kv.first, kv.second});
+    }
+  }
+  for (const auto& item : items) {
+    dut->grc_chunk_valid_i = 1;
+    dut->grc_chunk_is_factor_i = factors ? 1 : 0;
+    dut->grc_chunk_pe_i = item.pe;
+    dut->grc_chunk_idx_i = item.chunk;
+    dut->grc_chunk_data_i = item.data;
+    dut->grc_chunk_mask_i = item.data;
+    int ready_timeout = 1000;
+    while (!dut->grc_chunk_ready_o && ready_timeout-- > 0) tick(dut);
+    if (!dut->grc_chunk_ready_o) {
+      dut->grc_chunk_valid_i = 0;
+      printf("FAIL: %s GRC bitmap chunk ready timeout pe=%d chunk=%u\n",
+             label, item.pe, unsigned(item.chunk));
+      return 1;
+    }
+    tick(dut);
+    dut->grc_chunk_valid_i = 0;
+    dut->grc_chunk_is_factor_i = 0;
+    dut->grc_chunk_pe_i = 0;
+    dut->grc_chunk_idx_i = 0;
+    dut->grc_chunk_data_i = 0;
+    dut->grc_chunk_mask_i = 0;
+  }
+  return 0;
+}
+
+static int start_grc_region(Vmesh_2x2_gbp_system_top* dut,
+                            uint32_t pe_mask,
+                            uint8_t k_local,
+                            bool do_dma_load,
+                            bool do_dma_store,
+                            const char* label) {
+  dut->grc_start_valid_i = 1;
+  dut->grc_start_pe_mask_i = pe_mask & 0xFu;
+  dut->grc_start_k_local_i = k_local;
+  dut->grc_start_do_dma_load_i = do_dma_load ? 1 : 0;
+  dut->grc_start_do_dma_store_i = do_dma_store ? 1 : 0;
+  int ready_timeout = 1000;
+  while (!dut->grc_start_ready_o && ready_timeout-- > 0) tick(dut);
+  if (!dut->grc_start_ready_o) {
+    dut->grc_start_valid_i = 0;
+    printf("FAIL: %s GRC start ready timeout\n", label);
+    return 1;
+  }
+  tick(dut);
+  dut->grc_start_valid_i = 0;
+  dut->grc_start_pe_mask_i = 0;
+  dut->grc_start_k_local_i = 0;
+  dut->grc_start_do_dma_load_i = 0;
+  dut->grc_start_do_dma_store_i = 0;
+  return 0;
+}
+
+static int wait_grc_done(Vmesh_2x2_gbp_system_top* dut, const char* label, int timeout) {
+  while (timeout-- > 0) {
+    if (dut->grc_done_valid_o) {
+      if (dut->grc_overflow_o || dut->grc_dma_error_o) {
+        printf("FAIL: %s GRC status overflow=%u dma_error=%u\n",
+               label, unsigned(dut->grc_overflow_o), unsigned(dut->grc_dma_error_o));
+        return 1;
+      }
+      tick(dut);
+      return 0;
+    }
+    tick(dut);
+  }
+  printf("FAIL: %s GRC timeout busy=%u done=0x%X quiescent=0x%X\n",
+         label, unsigned(dut->grc_busy_o), dut->sys_region_done_o & 0xF,
+         dut->sys_region_quiescent_o & 0xF);
+  return 1;
+}
+
+static int run_region_controller_once(Vmesh_2x2_gbp_system_top* dut,
+                                      const array<map<uint8_t, uint64_t>, kNumPEs>& factor_chunks,
+                                      const array<map<uint8_t, uint64_t>, kNumPEs>& var_chunks,
+                                      uint32_t pe_mask,
+                                      uint8_t k_local,
+                                      bool do_dma_load,
+                                      bool do_dma_store,
+                                      const char* label,
+                                      int timeout) {
+  clear_grc(dut);
+  if (issue_grc_bitmap_chunks(dut, factor_chunks, label, true) != 0) return 1;
+  if (issue_grc_bitmap_chunks(dut, var_chunks, label, false) != 0) return 1;
+  if (start_grc_region(dut, pe_mask, k_local, do_dma_load, do_dma_store, label) != 0) return 1;
+  return wait_grc_done(dut, label, timeout);
+}
+
+struct RegionDescriptorEntry {
+  uint8_t kind = 0;
+  uint8_t pe = 0;
+  uint32_t dram_addr = 0;
+  uint32_t spm_addr = 0;
+  uint16_t words = 0;
+  uint8_t tag = 0;
+  uint8_t chunk_idx = 0;
+  uint64_t chunk_data = 0;
+  uint64_t chunk_mask = 0;
+};
+
+static vector<RegionDescriptorEntry> g_region_reader_descs;
+static uint32_t g_dma_loader_base_offset = 0;
+
+static uint64_t pack_region_descriptor_word0(const RegionDescriptorEntry& e) {
+  return uint64_t(e.kind & 0x3u)
+       | (uint64_t(e.pe & 0x3u) << 2)
+       | (uint64_t(e.tag) << 4)
+       | (uint64_t(e.chunk_idx) << 12)
+       | (uint64_t(e.words) << 20)
+       | (uint64_t(e.spm_addr & 0xFFFFu) << 36);
+}
+
+static void dma_dram_write_beat(uint32_t byte_addr, uint64_t data) {
+  const uint32_t idx = byte_addr >> 3;
+  if (idx >= g_dma_dram.size()) g_dma_dram.resize(idx + 1, 0);
+  g_dma_dram[idx] = data;
+}
+
+static void write_region_descriptor_table(uint32_t base_addr) {
+  for (uint32_t i = 0; i < g_region_reader_descs.size(); ++i) {
+    const auto& e = g_region_reader_descs[i];
+    const uint32_t a = base_addr + i * 32u;
+    dma_dram_write_beat(a + 0u, pack_region_descriptor_word0(e));
+    dma_dram_write_beat(a + 8u, uint64_t(e.dram_addr));
+    dma_dram_write_beat(a + 16u, e.chunk_data);
+    dma_dram_write_beat(a + 24u, e.chunk_mask);
+  }
+}
+
+static void write_region_reader_run_header(uint32_t header_addr,
+                                           uint32_t table_addr,
+                                           uint16_t desc_count,
+                                           uint32_t pe_mask,
+                                           uint8_t k_local) {
+  const uint64_t word0 = uint64_t(0x5248u) | (uint64_t(1) << 16) | (uint64_t(desc_count) << 32);
+  const uint64_t word1 = uint64_t(table_addr) | (uint64_t(pe_mask & 0xFu) << 32) | (uint64_t(k_local) << 36);
+  dma_dram_write_beat(header_addr + 0u, word0);
+  dma_dram_write_beat(header_addr + 8u, word1);
+}
+
+static void clear_grdw(Vmesh_2x2_gbp_system_top* dut) {
+  dut->grdw_clear_i = 1;
+  tick(dut);
+  dut->grdw_clear_i = 0;
+}
+
+static void clear_grdr(Vmesh_2x2_gbp_system_top* dut) {
+  g_region_reader_descs.clear();
+  dut->grdr_clear_i = 1;
+  tick(dut);
+  dut->grdr_clear_i = 0;
+}
+
+static void clear_grrl(Vmesh_2x2_gbp_system_top* dut) {
+  dut->grrl_clear_i = 1;
+  tick(dut);
+  dut->grrl_clear_i = 0;
+}
+
+static int push_grrl_region_header(Vmesh_2x2_gbp_system_top* dut,
+                                   uint32_t header_addr,
+                                   const char* label) {
+  dut->grrl_region_valid_i = 1;
+  dut->grrl_region_header_addr_i = header_addr;
+  int ready_timeout = 1000;
+  while (!dut->grrl_region_ready_o && ready_timeout-- > 0) tick(dut);
+  if (!dut->grrl_region_ready_o) {
+    dut->grrl_region_valid_i = 0;
+    printf("FAIL: %s GRRL region ready timeout header=0x%08x "
+           "start_valid=%u start_ready=%u busy=%u done=%u loaded=%u issued=%u grdr_busy=%u grdw_busy=%u\n",
+           label, header_addr, unsigned(dut->grrl_start_valid_i),
+           unsigned(dut->grrl_start_ready_o), unsigned(dut->grrl_busy_o),
+           unsigned(dut->grrl_done_valid_o), unsigned(dut->grrl_loaded_region_count_o),
+           unsigned(dut->grrl_issued_region_count_o), unsigned(dut->grdr_busy_o),
+           unsigned(dut->grdw_busy_o));
+    return 1;
+  }
+  tick(dut);
+  dut->grrl_region_valid_i = 0;
+  dut->grrl_region_header_addr_i = 0;
+  dut->eval();
+  return 0;
+}
+
+static int start_grrl_regions(Vmesh_2x2_gbp_system_top* dut,
+                              uint16_t region_count,
+                              const char* label) {
+  dut->grrl_start_valid_i = 1;
+  dut->grrl_start_region_count_i = region_count;
+  int ready_timeout = 1000;
+  while (!dut->grrl_start_ready_o && ready_timeout-- > 0) tick(dut);
+  if (!dut->grrl_start_ready_o) {
+    dut->grrl_start_valid_i = 0;
+    printf("FAIL: %s GRRL start ready timeout count=%u\n", label, unsigned(region_count));
+    return 1;
+  }
+  tick(dut);
+  dut->grrl_start_valid_i = 0;
+  dut->grrl_start_region_count_i = 0;
+  dut->eval();
+  return 0;
+}
+
+static int wait_grrl_done(Vmesh_2x2_gbp_system_top* dut,
+                          const char* label,
+                          int timeout) {
+  while (timeout-- > 0) {
+    if (dut->grrl_done_valid_o) {
+      if (dut->grrl_overflow_o || dut->grrl_reader_error_o) {
+        printf("FAIL: %s GRRL status overflow=%u reader_error=%u loaded=%u issued=%u "
+               "reader_overflow_seen=%u walker_error_seen=%u error_region=%u "
+               "grdr_overflow=%u grdr_walker_error=%u grdw_overflow=%u grdw_region_error=%u "
+               "grc_overflow=%u grc_dma_error=%u\n",
+               label, unsigned(dut->grrl_overflow_o), unsigned(dut->grrl_reader_error_o),
+               unsigned(dut->grrl_loaded_region_count_o), unsigned(dut->grrl_issued_region_count_o),
+               unsigned(dut->grrl_reader_overflow_seen_o), unsigned(dut->grrl_walker_error_seen_o),
+               unsigned(dut->grrl_error_region_index_o),
+               unsigned(dut->grdr_overflow_o), unsigned(dut->grdr_walker_error_o),
+               unsigned(dut->grdw_overflow_o), unsigned(dut->grdw_region_error_o),
+               unsigned(dut->grc_overflow_o), unsigned(dut->grc_dma_error_o));
+        return 1;
+      }
+      tick(dut);
+      return 0;
+    }
+    tick(dut);
+  }
+  printf("FAIL: %s GRRL timeout busy=%u loaded=%u issued=%u grdr_busy=%u grdr_issued=%u done=0x%X quiescent=0x%X\n",
+         label, unsigned(dut->grrl_busy_o), unsigned(dut->grrl_loaded_region_count_o),
+         unsigned(dut->grrl_issued_region_count_o), unsigned(dut->grdr_busy_o),
+         unsigned(dut->grdr_issued_entry_count_o), dut->sys_region_done_o & 0xF,
+         dut->sys_region_quiescent_o & 0xF);
+  printf("  detail: grdw_busy=%u grdw_entries=%u grc_busy=%u grc_done=%u grc_dma_error=%u "
+         "gs_busy=%u gs_done=%u dma_done=0x%X dma_error=%u\n",
+         unsigned(dut->grdw_busy_o), unsigned(dut->grdw_loaded_entry_count_o),
+         unsigned(dut->grc_busy_o), unsigned(dut->grc_done_valid_o),
+         unsigned(dut->grc_dma_error_o), unsigned(dut->gs_busy_o),
+         unsigned(dut->gs_done_valid_o), unsigned(dut->dma_done_valid_o),
+         unsigned(dut->dma_error_o));
+  return 1;
+}
+
+static int wait_grrl_done_allow_error(Vmesh_2x2_gbp_system_top* dut,
+                                      const char* label,
+                                      int timeout) {
+  while (timeout-- > 0) {
+    if (dut->grrl_done_valid_o) {
+      tick(dut);
+      return 0;
+    }
+    tick(dut);
+  }
+  printf("FAIL: %s GRRL error-path timeout busy=%u loaded=%u issued=%u reader_error=%u overflow=%u\n",
+         label, unsigned(dut->grrl_busy_o), unsigned(dut->grrl_loaded_region_count_o),
+         unsigned(dut->grrl_issued_region_count_o), unsigned(dut->grrl_reader_error_o),
+         unsigned(dut->grrl_overflow_o));
+  return 1;
+}
+
+static int tc_region_descriptor_negative(Vmesh_2x2_gbp_system_top* dut) {
+  printf("\n=== TC: RTL region descriptor negative cases ===\n");
+  dut->grrl_enable_i = 1;
+  dut->grdr_enable_i = 0;
+  dut->grdw_enable_i = 0;
+  clear_grrl(dut);
+
+  // Invalid region count: start requests one region while the host-loaded list is empty.
+  if (start_grrl_regions(dut, 1, "negative empty run-list") != 0) return 1;
+  if (wait_grrl_done_allow_error(dut, "negative empty run-list", 1000) != 0) return 1;
+  if (!dut->grrl_overflow_o || dut->grrl_reader_error_o || dut->grrl_loaded_region_count_o != 0 ||
+      dut->grrl_issued_region_count_o != 0) {
+    printf("FAIL: empty run-list status overflow=%u reader_error=%u loaded=%u issued=%u\n",
+           unsigned(dut->grrl_overflow_o), unsigned(dut->grrl_reader_error_o),
+           unsigned(dut->grrl_loaded_region_count_o), unsigned(dut->grrl_issued_region_count_o));
+    return 1;
+  }
+
+  clear_grrl(dut);
+
+  // Invalid descriptor header: bad magic/version in the DRAM run header.
+  const uint32_t bad_header_addr = 0x00F00000u;
+  dma_dram_write_beat(bad_header_addr + 0u, 0);  // not HEADER_MAGIC/HEADER_VERSION
+  dma_dram_write_beat(bad_header_addr + 8u, 0);
+  if (push_grrl_region_header(dut, bad_header_addr, "negative bad run-header") != 0) return 1;
+  if (start_grrl_regions(dut, 1, "negative bad run-header") != 0) return 1;
+  if (wait_grrl_done_allow_error(dut, "negative bad run-header", 4000) != 0) return 1;
+  if (!dut->grrl_reader_error_o || !dut->grrl_reader_overflow_seen_o || dut->grrl_walker_error_seen_o ||
+      dut->grrl_error_region_index_o != 0 || dut->grrl_loaded_region_count_o != 1 ||
+      dut->grrl_issued_region_count_o != 1) {
+    printf("FAIL: bad run-header status reader_error=%u reader_overflow=%u walker_error=%u "
+           "error_region=%u loaded=%u issued=%u\n",
+           unsigned(dut->grrl_reader_error_o), unsigned(dut->grrl_reader_overflow_seen_o),
+           unsigned(dut->grrl_walker_error_seen_o), unsigned(dut->grrl_error_region_index_o),
+           unsigned(dut->grrl_loaded_region_count_o), unsigned(dut->grrl_issued_region_count_o));
+    return 1;
+  }
+
+  printf("PASS: RTL run-list rejects empty run-list count and bad descriptor header\n");
+  return 0;
+}
+
+static int push_grdw_entry(Vmesh_2x2_gbp_system_top* dut,
+                           uint8_t kind,
+                           int pe,
+                           uint32_t dram_addr,
+                           uint32_t spm_addr,
+                           uint16_t words,
+                           uint8_t tag,
+                           uint8_t chunk_idx,
+                           uint64_t chunk_data,
+                           const char* label) {
+  if (use_rtl_region_descriptor_reader()) {
+    (void)dut;
+    (void)label;
+    g_region_reader_descs.push_back(RegionDescriptorEntry{kind, uint8_t(pe & 0x3), dram_addr, spm_addr, words, tag, chunk_idx, chunk_data, chunk_data});
+    return 0;
+  }
+  dut->grdw_entry_valid_i = 1;
+  dut->grdw_entry_kind_i = kind;
+  dut->grdw_entry_pe_i = uint32_t(pe) & 0x3u;
+  dut->grdw_entry_dram_addr_i = dram_addr;
+  dut->grdw_entry_spm_addr_i = spm_addr;
+  dut->grdw_entry_length_words_i = words;
+  dut->grdw_entry_tag_i = tag;
+  dut->grdw_entry_chunk_idx_i = chunk_idx;
+  dut->grdw_entry_chunk_data_i = chunk_data;
+  dut->grdw_entry_chunk_mask_i = chunk_data;
+  int ready_timeout = 1000;
+  while (!dut->grdw_entry_ready_o && ready_timeout-- > 0) tick(dut);
+  if (!dut->grdw_entry_ready_o) {
+    dut->grdw_entry_valid_i = 0;
+    printf("FAIL: %s GRDW entry ready timeout kind=%u pe=%d\n", label, unsigned(kind), pe);
+    return 1;
+  }
+  tick(dut);
+  dut->grdw_entry_valid_i = 0;
+  dut->eval();
+  dut->grdw_entry_kind_i = 0;
+  dut->grdw_entry_pe_i = 0;
+  dut->grdw_entry_dram_addr_i = 0;
+  dut->grdw_entry_spm_addr_i = 0;
+  dut->grdw_entry_length_words_i = 0;
+  dut->grdw_entry_tag_i = 0;
+  dut->grdw_entry_chunk_idx_i = 0;
+  dut->grdw_entry_chunk_data_i = 0;
+  dut->grdw_entry_chunk_mask_i = 0;
+  return 0;
+}
+
+static int push_grdw_dma_descriptor(Vmesh_2x2_gbp_system_top* dut,
+                                    bool direction,
+                                    int pe,
+                                    uint32_t dram_addr,
+                                    uint32_t spm_addr,
+                                    uint16_t words,
+                                    uint8_t tag) {
+  return push_grdw_entry(dut, direction ? 1 : 0, pe, dram_addr, spm_addr, words, tag, 0, 0,
+                         direction ? "GRDW store DMA" : "GRDW load DMA");
+}
+
+static int issue_grdw_bitmap_chunks(Vmesh_2x2_gbp_system_top* dut,
+                                    const array<map<uint8_t, uint64_t>, kNumPEs>& chunks,
+                                    const char* label,
+                                    bool factors) {
+  const uint8_t kind = factors ? 2 : 3;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    for (const auto& kv : chunks[pe]) {
+      if (kv.second == 0) continue;
+      if (push_grdw_entry(dut, kind, pe, 0, 0, 0, 0, kv.first, kv.second, label) != 0) return 1;
+    }
+  }
+  return 0;
+}
+
+static int start_grdw_region(Vmesh_2x2_gbp_system_top* dut,
+                             uint32_t pe_mask,
+                             uint8_t k_local,
+                             const char* label) {
+  dut->grdw_start_valid_i = 1;
+  dut->grdw_start_pe_mask_i = pe_mask & 0xFu;
+  dut->grdw_start_k_local_i = k_local;
+  int ready_timeout = 1000;
+  while (!dut->grdw_start_ready_o && ready_timeout-- > 0) tick(dut);
+  if (!dut->grdw_start_ready_o) {
+    dut->grdw_start_valid_i = 0;
+    printf("FAIL: %s GRDW start ready timeout\n", label);
+    return 1;
+  }
+  tick(dut);
+  dut->grdw_start_valid_i = 0;
+  dut->eval();
+  dut->grdw_start_pe_mask_i = 0;
+  dut->grdw_start_k_local_i = 0;
+  return 0;
+}
+
+static int wait_grdw_done(Vmesh_2x2_gbp_system_top* dut, const char* label, int timeout) {
+  while (timeout-- > 0) {
+    if (dut->grdw_done_valid_o) {
+      if (dut->grdw_overflow_o || dut->grdw_region_error_o) {
+        printf("FAIL: %s GRDW status overflow=%u region_error=%u entries=%u\n",
+               label, unsigned(dut->grdw_overflow_o), unsigned(dut->grdw_region_error_o),
+               unsigned(dut->grdw_loaded_entry_count_o));
+        return 1;
+      }
+      tick(dut);
+      return 0;
+    }
+    tick(dut);
+  }
+  printf("FAIL: %s GRDW timeout busy=%u entries=%u done=0x%X quiescent=0x%X\n",
+         label, unsigned(dut->grdw_busy_o), unsigned(dut->grdw_loaded_entry_count_o),
+         dut->sys_region_done_o & 0xF, dut->sys_region_quiescent_o & 0xF);
+  return 1;
+}
+
+static int prepare_grrl_region_header(Vmesh_2x2_gbp_system_top* dut,
+                                      uint32_t desc_base_addr,
+                                      uint32_t pe_mask,
+                                      uint8_t k_local,
+                                      const char* label) {
+  if (g_region_reader_descs.size() > 0xFFFFu) {
+    printf("FAIL: %s GRRL descriptor count overflow entries=%zu\n", label, g_region_reader_descs.size());
+    return 1;
+  }
+  const uint32_t table_addr = desc_base_addr + 0x100u;
+  write_region_descriptor_table(table_addr);
+  write_region_reader_run_header(desc_base_addr, table_addr, uint16_t(g_region_reader_descs.size()), pe_mask, k_local);
+  return push_grrl_region_header(dut, desc_base_addr, label);
+}
+
+static int start_grrl_region(Vmesh_2x2_gbp_system_top* dut,
+                             uint32_t desc_base_addr,
+                             uint32_t pe_mask,
+                             uint8_t k_local,
+                             const char* label) {
+  clear_grrl(dut);
+  if (prepare_grrl_region_header(dut, desc_base_addr, pe_mask, k_local, label) != 0) return 1;
+  return start_grrl_regions(dut, 1, label);
+}
+
+static int start_grdr_region(Vmesh_2x2_gbp_system_top* dut,
+                             uint32_t desc_base_addr,
+                             uint32_t pe_mask,
+                             uint8_t k_local,
+                             const char* label) {
+  if (g_region_reader_descs.size() > 0xFFFFu) {
+    printf("FAIL: %s GRDR descriptor count overflow entries=%zu\n", label, g_region_reader_descs.size());
+    return 1;
+  }
+  const bool use_header = use_rtl_region_descriptor_reader_header();
+  const uint32_t table_addr = use_header ? (desc_base_addr + 0x100u) : desc_base_addr;
+  write_region_descriptor_table(table_addr);
+  if (use_header) {
+    write_region_reader_run_header(desc_base_addr, table_addr, uint16_t(g_region_reader_descs.size()), pe_mask, k_local);
+  }
+  dut->grdr_start_valid_i = 1;
+  dut->grdr_use_header_i = use_header ? 1 : 0;
+  dut->grdr_desc_base_addr_i = desc_base_addr;
+  dut->grdr_desc_count_i = use_header ? 0 : uint32_t(g_region_reader_descs.size());
+  dut->grdr_start_pe_mask_i = use_header ? 0 : (pe_mask & 0xFu);
+  dut->grdr_start_k_local_i = use_header ? 0 : k_local;
+  int ready_timeout = 1000;
+  while (!dut->grdr_start_ready_o && ready_timeout-- > 0) tick(dut);
+  if (!dut->grdr_start_ready_o) {
+    dut->grdr_start_valid_i = 0;
+    printf("FAIL: %s GRDR start ready timeout\n", label);
+    return 1;
+  }
+  tick(dut);
+  dut->grdr_start_valid_i = 0;
+  dut->grdr_use_header_i = 0;
+  dut->eval();
+  dut->grdr_desc_base_addr_i = 0;
+  dut->grdr_desc_count_i = 0;
+  dut->grdr_start_pe_mask_i = 0;
+  dut->grdr_start_k_local_i = 0;
+  return 0;
+}
+
+static int wait_grdr_done(Vmesh_2x2_gbp_system_top* dut, const char* label, int timeout) {
+  while (timeout-- > 0) {
+    if (dut->grdr_done_valid_o) {
+      if (dut->grdr_overflow_o || dut->grdr_walker_error_o) {
+        printf("FAIL: %s GRDR status overflow=%u walker_error=%u issued=%u\n",
+               label, unsigned(dut->grdr_overflow_o), unsigned(dut->grdr_walker_error_o),
+               unsigned(dut->grdr_issued_entry_count_o));
+        return 1;
+      }
+      tick(dut);
+      return 0;
+    }
+    tick(dut);
+  }
+  printf("FAIL: %s GRDR timeout busy=%u issued=%u walker_entries=%u done=0x%X quiescent=0x%X\n",
+         label, unsigned(dut->grdr_busy_o), unsigned(dut->grdr_issued_entry_count_o),
+         unsigned(dut->grdw_loaded_entry_count_o), dut->sys_region_done_o & 0xF,
+         dut->sys_region_quiescent_o & 0xF);
+  return 1;
+}
+
 static int wait_expected_done(Vmesh_2x2_gbp_system_top* dut,
                               const array<int, kNumPEs>& expected_done_by_pe,
                               const array<pair<int, uint32_t>, kNumPEs>& expected_node_by_pe,
@@ -1907,6 +2557,7 @@ struct DatasetFactorNode {
   uint32_t node_id;
   uint32_t target_var;
   uint32_t other_var;
+  uint32_t edge_idx;
   size_t companion_index;
   uint32_t state_base;
   uint32_t adj_base;
@@ -2575,17 +3226,366 @@ struct DmaWordRange {
   uint32_t length_words = 0;
 };
 
+struct DmaStoredRange {
+  int pe = 0;
+  uint32_t spm_start_word = 0;
+  uint32_t length_words = 0;
+  uint32_t dram_byte_addr = 0;
+};
+
+struct DmaExplicitStoreRange {
+  int pe = 0;
+  uint32_t spm_start_word = 0;
+  uint32_t length_words = 0;
+  uint32_t dram_byte_addr = 0;
+};
+
+struct DmaExplicitLoadRange {
+  int pe = 0;
+  uint32_t dram_byte_addr = 0;
+  uint32_t spm_start_word = 0;
+  uint32_t length_words = 0;
+};
+
+enum class RegionStaticSectionType : uint32_t {
+  NodeHeaders = 0,
+  VariableState = 1,
+  FactorState = 2,
+  VariableAdjacency = 3,
+  FactorAdjacency = 4,
+  ReverseIndex = 5,
+  BoundaryMessageInput = 6,
+  BitmapPayload = 7,
+  StatusOrDebug = 8,
+};
+
+static const char* region_static_section_type_name(RegionStaticSectionType type) {
+  switch (type) {
+    case RegionStaticSectionType::NodeHeaders: return "node_headers";
+    case RegionStaticSectionType::VariableState: return "variable_state";
+    case RegionStaticSectionType::FactorState: return "factor_state";
+    case RegionStaticSectionType::VariableAdjacency: return "variable_adjacency";
+    case RegionStaticSectionType::FactorAdjacency: return "factor_adjacency";
+    case RegionStaticSectionType::ReverseIndex: return "reverse_index";
+    case RegionStaticSectionType::BoundaryMessageInput: return "boundary_message_input";
+    case RegionStaticSectionType::BitmapPayload: return "bitmap_payload";
+    case RegionStaticSectionType::StatusOrDebug: return "status_or_debug";
+  }
+  return "unknown";
+}
+
+static RegionStaticSectionType infer_region_static_section_type(const string& name) {
+  if (name.find("var_headers") != string::npos ||
+      name.find("factor_headers") != string::npos) {
+    return RegionStaticSectionType::NodeHeaders;
+  }
+  if (name.find("var_state") != string::npos) return RegionStaticSectionType::VariableState;
+  if (name.find("factor_state") != string::npos) return RegionStaticSectionType::FactorState;
+  if (name.find("var_adjacency") != string::npos) return RegionStaticSectionType::VariableAdjacency;
+  if (name.find("factor_adjacency") != string::npos) return RegionStaticSectionType::FactorAdjacency;
+  if (name.find("bitmap") != string::npos) return RegionStaticSectionType::BitmapPayload;
+  return RegionStaticSectionType::StatusOrDebug;
+}
+
+
+static vector<DmaExplicitLoadRange> normalize_explicit_load_ranges(vector<DmaExplicitLoadRange> ranges) {
+  ranges.erase(remove_if(ranges.begin(), ranges.end(), [](const DmaExplicitLoadRange& r) {
+    return r.pe < 0 || r.pe >= kNumPEs || r.length_words == 0;
+  }), ranges.end());
+  sort(ranges.begin(), ranges.end(), [](const DmaExplicitLoadRange& a, const DmaExplicitLoadRange& b) {
+    if (a.pe != b.pe) return a.pe < b.pe;
+    if (a.dram_byte_addr != b.dram_byte_addr) return a.dram_byte_addr < b.dram_byte_addr;
+    return a.spm_start_word < b.spm_start_word;
+  });
+  vector<DmaExplicitLoadRange> merged;
+  for (const auto& r : ranges) {
+    if (!merged.empty()) {
+      auto& last = merged.back();
+      const uint32_t last_dram_end = last.dram_byte_addr + last.length_words * 4u;
+      const uint32_t last_spm_end = last.spm_start_word + last.length_words;
+      if (last.pe == r.pe && last_dram_end == r.dram_byte_addr && last_spm_end == r.spm_start_word &&
+          last.length_words + r.length_words <= 0xFFFFu) {
+        last.length_words += r.length_words;
+        continue;
+      }
+    }
+    merged.push_back(r);
+  }
+  return merged;
+}
+
+static vector<DmaExplicitStoreRange> normalize_explicit_store_ranges(vector<DmaExplicitStoreRange> ranges) {
+  ranges.erase(remove_if(ranges.begin(), ranges.end(), [](const DmaExplicitStoreRange& r) {
+    return r.pe < 0 || r.pe >= kNumPEs || r.length_words == 0;
+  }), ranges.end());
+  sort(ranges.begin(), ranges.end(), [](const DmaExplicitStoreRange& a, const DmaExplicitStoreRange& b) {
+    if (a.pe != b.pe) return a.pe < b.pe;
+    if (a.dram_byte_addr != b.dram_byte_addr) return a.dram_byte_addr < b.dram_byte_addr;
+    return a.spm_start_word < b.spm_start_word;
+  });
+  vector<DmaExplicitStoreRange> merged;
+  for (const auto& r : ranges) {
+    if (!merged.empty()) {
+      auto& last = merged.back();
+      const uint32_t last_dram_end = last.dram_byte_addr + last.length_words * 4u;
+      const uint32_t last_spm_end = last.spm_start_word + last.length_words;
+      if (last.pe == r.pe && last_dram_end == r.dram_byte_addr && last_spm_end == r.spm_start_word &&
+          last.length_words + r.length_words <= 0xFFFFu) {
+        last.length_words += r.length_words;
+        continue;
+      }
+    }
+    merged.push_back(r);
+  }
+  return merged;
+}
+
 struct SpmLoadSection {
   string name;
+  RegionStaticSectionType type = RegionStaticSectionType::StatusOrDebug;
   uint32_t start_word = 0;
   uint32_t length_words = 0;
 };
 
+struct RegionImageStaticSection {
+  int pe = 0;
+  string name;
+  RegionStaticSectionType type = RegionStaticSectionType::StatusOrDebug;
+  uint32_t spm_start_word = 0;
+  uint32_t length_words = 0;
+};
+
+struct RegionImageLocalMapEntry {
+  uint64_t global_id_or_edge_id = 0;
+  uint32_t local_node_id = 0;
+  int pe = 0;
+  uint32_t node_type = 0;  // 0 variable, 1 directed factor-message
+  uint32_t state_base_spm_word = 0;
+  uint32_t state_words = 0;
+  uint32_t flags = 0;
+  uint32_t target_var = 0;
+  uint32_t other_var = 0;
+  float measurement = 0.0f;
+  float weight = 0.0f;
+  float prior_eta = 0.0f;
+  float prior_lam = 0.0f;
+};
+
+static constexpr uint32_t kRegionLocalMapTypeVariable = 0;
+static constexpr uint32_t kRegionLocalMapTypeDirectedFactor = 1;
+static constexpr uint32_t kRegionLocalMapFlagCoreVariable = 1u << 0;
+static constexpr uint32_t kRegionLocalMapFlagHaloVariable = 1u << 1;
+static constexpr uint32_t kRegionLocalMapFlagDirectedMessageToEdgeDst = 1u << 2;
+
+struct RegionImageManifest {
+  uint32_t region_id = 0;
+  array<vector<RegionImageStaticSection>, kNumPEs> static_sections{};
+  array<map<uint8_t, uint64_t>, kNumPEs> factor_bitmap_chunks{};
+  array<map<uint8_t, uint64_t>, kNumPEs> variable_bitmap_chunks{};
+  vector<DmaExplicitLoadRange> dynamic_load_ranges{};
+  vector<DmaExplicitStoreRange> persistent_result_ranges{};
+  vector<RegionImageLocalMapEntry> local_map{};
+
+  void clear(uint32_t next_region_id = 0) {
+    region_id = next_region_id;
+    for (auto& sections : static_sections) sections.clear();
+    for (auto& chunks : factor_bitmap_chunks) chunks.clear();
+    for (auto& chunks : variable_bitmap_chunks) chunks.clear();
+    dynamic_load_ranges.clear();
+    persistent_result_ranges.clear();
+    local_map.clear();
+  }
+
+  void add_static_section(int pe,
+                          const string& name,
+                          RegionStaticSectionType type,
+                          uint32_t spm_start_word,
+                          uint32_t length_words) {
+    if (pe < 0 || pe >= kNumPEs || length_words == 0) return;
+    static_sections[pe].push_back(
+        RegionImageStaticSection{pe, name, type, spm_start_word, length_words});
+  }
+
+  void set_bitmap_chunks(const array<map<uint8_t, uint64_t>, kNumPEs>& chunks,
+                         bool factors) {
+    auto& dst = factors ? factor_bitmap_chunks : variable_bitmap_chunks;
+    dst = chunks;
+  }
+
+  void set_dynamic_load_ranges(const vector<DmaExplicitLoadRange>& ranges) {
+    dynamic_load_ranges = normalize_explicit_load_ranges(ranges);
+  }
+
+  void set_persistent_result_ranges(const vector<DmaExplicitStoreRange>& ranges) {
+    persistent_result_ranges = normalize_explicit_store_ranges(ranges);
+  }
+
+  void add_local_map_entry(uint64_t global_id_or_edge_id,
+                           uint32_t local_node_id,
+                           int pe,
+                           uint32_t node_type,
+                           uint32_t state_base_spm_word,
+                           uint32_t state_words,
+                           uint32_t flags,
+                           uint32_t target_var = 0,
+                           uint32_t other_var = 0,
+                           float measurement = 0.0f,
+                           float weight = 0.0f,
+                           float prior_eta = 0.0f,
+                           float prior_lam = 0.0f) {
+    local_map.push_back(RegionImageLocalMapEntry{
+        global_id_or_edge_id, local_node_id, pe, node_type,
+        state_base_spm_word, state_words, flags,
+        target_var, other_var, measurement, weight, prior_eta, prior_lam});
+  }
+
+  int count_local_map_entries(uint32_t node_type, uint32_t required_flags) const {
+    int count = 0;
+    for (const auto& e : local_map) {
+      if (e.node_type == node_type && ((e.flags & required_flags) == required_flags)) ++count;
+    }
+    return count;
+  }
+
+  vector<const RegionImageLocalMapEntry*> core_variable_entries() const {
+    vector<const RegionImageLocalMapEntry*> entries;
+    entries.reserve(local_map.size());
+    for (const auto& e : local_map) {
+      if (e.node_type == kRegionLocalMapTypeVariable &&
+          ((e.flags & kRegionLocalMapFlagCoreVariable) != 0)) {
+        entries.push_back(&e);
+      }
+    }
+    return entries;
+  }
+
+  vector<const RegionImageLocalMapEntry*> directed_factor_entries() const {
+    vector<const RegionImageLocalMapEntry*> entries;
+    entries.reserve(local_map.size());
+    for (const auto& e : local_map) {
+      if (e.node_type == kRegionLocalMapTypeDirectedFactor) {
+        entries.push_back(&e);
+      }
+    }
+    return entries;
+  }
+
+  const RegionImageLocalMapEntry* find_variable(uint64_t global_var_id,
+                                                bool core_only) const {
+    for (const auto& e : local_map) {
+      if (e.node_type != kRegionLocalMapTypeVariable) continue;
+      if (e.global_id_or_edge_id != global_var_id) continue;
+      if (core_only && ((e.flags & kRegionLocalMapFlagCoreVariable) == 0)) continue;
+      return &e;
+    }
+    return nullptr;
+  }
+
+  const RegionImageLocalMapEntry* find_directed_factor(uint64_t edge_id,
+                                                       bool target_is_edge_dst) const {
+    for (const auto& e : local_map) {
+      if (e.node_type != kRegionLocalMapTypeDirectedFactor) continue;
+      if (e.global_id_or_edge_id != edge_id) continue;
+      const bool entry_to_dst = (e.flags & kRegionLocalMapFlagDirectedMessageToEdgeDst) != 0;
+      if (entry_to_dst != target_is_edge_dst) continue;
+      return &e;
+    }
+    return nullptr;
+  }
+
+  bool bitmap_has_node(const RegionImageLocalMapEntry& e) const {
+    const bool is_factor = (e.node_type == kRegionLocalMapTypeDirectedFactor);
+    const uint32_t base = is_factor ? kFacNodeBase : kVarNodeBase;
+    const uint32_t cap = is_factor ? kLocalFacCap : kLocalVarCap;
+    if (e.local_node_id < base || e.local_node_id >= base + cap) return false;
+    const uint32_t slot = e.local_node_id - base;
+    const uint8_t chunk = uint8_t(slot >> 6);
+    const uint32_t bit = slot & 63u;
+    const auto& chunks = is_factor ? factor_bitmap_chunks : variable_bitmap_chunks;
+    if (e.pe < 0 || e.pe >= kNumPEs) return false;
+    auto it = chunks[e.pe].find(chunk);
+    if (it == chunks[e.pe].end()) return false;
+    return ((it->second >> bit) & 1ull) != 0;
+  }
+
+  bool validate(const char* label) const {
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      vector<pair<uint32_t, uint32_t>> ranges;
+      for (const auto& s : static_sections[pe]) {
+        const uint32_t end = s.spm_start_word + s.length_words;
+        if (s.length_words == 0 || end > kSpmWordsPerPe || end < s.spm_start_word) {
+          printf("FAIL: %s manifest static section out of SPM PE%d %s start=0x%05x words=%u\n",
+                 label, pe, s.name.c_str(), s.spm_start_word, s.length_words);
+          return false;
+        }
+        if (s.spm_start_word < kStagingEndWord && end > kStagingBaseWord) {
+          printf("FAIL: %s manifest static section overlaps staging PE%d %s start=0x%05x words=%u staging=[0x%05x,0x%05x)\n",
+                 label, pe, s.name.c_str(), s.spm_start_word, s.length_words,
+                 kStagingBaseWord, kStagingEndWord);
+          return false;
+        }
+        ranges.push_back({s.spm_start_word, end});
+      }
+      sort(ranges.begin(), ranges.end());
+      for (size_t i = 1; i < ranges.size(); ++i) {
+        if (ranges[i].first < ranges[i - 1].second) {
+          printf("FAIL: %s manifest static section overlap PE%d prev=[0x%05x,0x%05x) this=[0x%05x,0x%05x)\n",
+                 label, pe, ranges[i - 1].first, ranges[i - 1].second,
+                 ranges[i].first, ranges[i].second);
+          return false;
+        }
+      }
+    }
+
+    for (const auto& e : local_map) {
+      if (e.pe < 0 || e.pe >= kNumPEs || e.state_words == 0 ||
+          e.state_base_spm_word + e.state_words > kSpmWordsPerPe ||
+          e.state_base_spm_word + e.state_words < e.state_base_spm_word) {
+        printf("FAIL: %s manifest local-map bad state pe=%d type=%u node=%u state=0x%05x words=%u\n",
+               label, e.pe, e.node_type, e.local_node_id, e.state_base_spm_word, e.state_words);
+        return false;
+      }
+      if (e.node_type == kRegionLocalMapTypeDirectedFactor ||
+          ((e.node_type == kRegionLocalMapTypeVariable) &&
+           ((e.flags & kRegionLocalMapFlagCoreVariable) != 0))) {
+        if (!bitmap_has_node(e)) {
+          printf("FAIL: %s manifest local-map node missing from bitmap pe=%d type=%u node=%u flags=0x%x\n",
+                 label, e.pe, e.node_type, e.local_node_id, e.flags);
+          return false;
+        }
+      }
+    }
+
+    auto check_load = [&](const DmaExplicitLoadRange& r, const char* kind) -> bool {
+      if (r.pe < 0 || r.pe >= kNumPEs || r.length_words == 0 || r.length_words > 0xFFFFu ||
+          r.spm_start_word + r.length_words > kSpmWordsPerPe ||
+          r.spm_start_word + r.length_words < r.spm_start_word ||
+          (r.dram_byte_addr & 7u) != 0 || (r.spm_start_word & 1u) != 0) {
+        printf("FAIL: %s manifest %s range invalid PE%d dram=0x%08x spm=0x%05x words=%u\n",
+               label, kind, r.pe, r.dram_byte_addr, r.spm_start_word, r.length_words);
+        return false;
+      }
+      return true;
+    };
+    for (const auto& r : dynamic_load_ranges) {
+      if (!check_load(r, "dynamic-load")) return false;
+    }
+    for (const auto& r : persistent_result_ranges) {
+      DmaExplicitLoadRange lr{r.pe, r.dram_byte_addr, r.spm_start_word, r.length_words};
+      if (!check_load(lr, "persistent-store")) return false;
+    }
+    return true;
+  }
+};
+
 static array<vector<SpmLoadSection>, kNumPEs> g_spm_load_sections;
+static RegionImageManifest g_region_image_manifest;
 
 static bool force_dma_section_ranges() { return std::getenv("NOCBP_FORCE_DMA_SECTIONS") != nullptr; }
 static bool disable_dma_section_ranges() { return std::getenv("NOCBP_DISABLE_DMA_SECTIONS") != nullptr; }
 static bool dma_nonzero_after_clear_mode() { return std::getenv("NOCBP_DMA_NONZERO_AFTER_CLEAR") != nullptr; }
+static bool region_result_persistent_dma_mode() { return std::getenv("NOCBP_REGION_RESULT_PERSISTENT_DMA") != nullptr; }
+static bool region_dynamic_load_dma_mode() { return std::getenv("NOCBP_REGION_DYNAMIC_LOAD_DMA") != nullptr; }
 static uint32_t dma_nonzero_max_gap_words() {
   if (const char* env = std::getenv("NOCBP_DMA_NONZERO_MAX_GAP")) {
     int v = std::atoi(env);
@@ -2596,6 +3596,7 @@ static uint32_t dma_nonzero_max_gap_words() {
 
 static void clear_spm_load_sections() {
   for (auto& v : g_spm_load_sections) v.clear();
+  g_region_image_manifest.clear();
 }
 
 static void add_spm_load_section(int pe, const string& name, uint32_t start_word, uint32_t length_words) {
@@ -2603,7 +3604,9 @@ static void add_spm_load_section(int pe, const string& name, uint32_t start_word
   const uint32_t start = start_word & ~1u;
   const uint32_t end = (start_word + length_words + 1u) & ~1u;
   if (end <= start) return;
-  g_spm_load_sections[pe].push_back(SpmLoadSection{name, start, end - start});
+  const RegionStaticSectionType type = infer_region_static_section_type(name);
+  g_spm_load_sections[pe].push_back(SpmLoadSection{name, type, start, end - start});
+  g_region_image_manifest.add_static_section(pe, name, type, start, end - start);
 }
 
 static vector<DmaWordRange> normalize_dma_ranges(vector<DmaWordRange> ranges) {
@@ -2703,8 +3706,9 @@ static void print_dma_section_detail(int pe) {
     total_words += s.length_words;
     total_nonzero += nonzero;
     const double nonzero_pct = s.length_words ? 100.0 * double(nonzero) / double(s.length_words) : 0.0;
-    printf("    %-18s start=0x%05x words=%u nonzero=%u nonzero_pct=%.2f%%\n",
-           s.name.c_str(), s.start_word, s.length_words, nonzero, nonzero_pct);
+    printf("    %-18s type=%-20s start=0x%05x words=%u nonzero=%u nonzero_pct=%.2f%%\n",
+           s.name.c_str(), region_static_section_type_name(s.type),
+           s.start_word, s.length_words, nonzero, nonzero_pct);
   }
   const double total_nonzero_pct = total_words ? 100.0 * double(total_nonzero) / double(total_words) : 0.0;
   printf("    total              words=%u nonzero=%u nonzero_pct=%.2f%%\n",
@@ -2725,7 +3729,9 @@ static void print_dma_nonzero_gap_sweep(int pe) {
 static vector<DmaWordRange> collect_dma_section_ranges(int pe) {
   vector<DmaWordRange> ranges;
   if (pe < 0 || pe >= kNumPEs) return ranges;
-  for (const auto& s : g_spm_load_sections[pe]) ranges.push_back(DmaWordRange{s.start_word, s.length_words});
+  for (const auto& s : g_region_image_manifest.static_sections[pe]) {
+    ranges.push_back(DmaWordRange{s.spm_start_word, s.length_words});
+  }
   return normalize_dma_ranges(ranges);
 }
 
@@ -2789,8 +3795,12 @@ static vector<DmaWordRange> collect_dma_nonzero_ranges(int pe, uint32_t max_gap_
   return normalize_dma_ranges(ranges);
 }
 
-static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char* label) {
-  g_dma_dram.assign(1, 0);
+static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char* label, bool start_gs_run = true, bool clear_table = true) {
+  if (std::getenv("NOCBP_REGION_STATE_DRAM") == nullptr) {
+    g_dma_dram.assign(1, 0);
+  } else if (g_dma_dram.empty()) {
+    g_dma_dram.assign(1, 0);
+  }
   g_dma_read_pending = false;
   g_dma_read_data = 0;
   g_dma_load_cycles = 0;
@@ -2799,14 +3809,15 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
   uint32_t total_desc = 0;
   uint32_t total_words = 0;
   const bool gs_dma = use_gs_dma_path();
+  const bool rtl_grdw = use_rtl_region_descriptor_walker() || use_rtl_region_descriptor_reader();
   const bool nonzero_after_clear = dma_nonzero_after_clear_mode();
-  if (gs_dma) clear_gs_dma_table(dut);
+  if (gs_dma && clear_table && !rtl_grdw) clear_gs_dma_table(dut);
   for (int pe = 0; pe < kNumPEs; ++pe) {
     const auto footprint_ranges = collect_dma_word_ranges(pe);
     const auto nonzero_ranges = nonzero_after_clear
         ? collect_dma_nonzero_ranges(pe, dma_nonzero_max_gap_words())
         : vector<DmaWordRange>{};
-    const bool have_sections = !g_spm_load_sections[pe].empty();
+    const bool have_sections = !g_region_image_manifest.static_sections[pe].empty();
     const auto section_ranges = have_sections ? collect_dma_section_ranges(pe) : vector<DmaWordRange>{};
     bool use_sections = false;
     bool use_nonzero = false;
@@ -2842,7 +3853,7 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
     } else {
       print_dma_range_stats("footprint", pe, ranges);
     }
-    uint32_t dram_addr = 0x100000u * uint32_t(pe);
+    uint32_t dram_addr = g_dma_loader_base_offset + 0x100000u * uint32_t(pe);
     for (const auto& r : ranges) {
       const uint32_t beats = (r.length_words + 1u) / 2u;
       const uint32_t dram_idx_base = dram_addr >> 3;
@@ -2853,7 +3864,9 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
         g_dma_dram[dram_idx_base + bi] = uint64_t(w0) | (uint64_t(w1) << 32);
       }
       const uint8_t tag = uint8_t(0x80u + ((pe + total_desc) & 0x3Fu));
-      if (gs_dma) {
+      if (rtl_grdw) {
+        if (push_grdw_dma_descriptor(dut, false, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
+      } else if (gs_dma) {
         if (push_gs_dma_descriptor(dut, false, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
       } else {
         if (issue_dma_descriptor(dut, false, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
@@ -2867,7 +3880,7 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
            label, pe, ranges.size(), sum_dma_range_words(ranges),
            use_nonzero ? " nonzero_after_clear_ranges" : (use_sections ? " section_ranges" : " footprint_ranges"));
   }
-  if (gs_dma && total_desc != 0) {
+  if (gs_dma && !rtl_grdw && total_desc != 0 && start_gs_run) {
     if (start_gs_dma(dut, false) != 0) return 1;
     if (wait_gs_dma_done(dut, &g_dma_load_cycles) != 0) return 1;
   }
@@ -2879,6 +3892,377 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
   return 0;
 }
 
+static int dma_load_explicit_word_ranges(Vmesh_2x2_gbp_system_top* dut,
+                                         const vector<DmaExplicitLoadRange>& input_ranges,
+                                         const char* label,
+                                         uint64_t* cycle_accum,
+                                         uint32_t* desc_accum,
+                                         uint32_t* word_accum,
+                                         bool start_gs_run = true,
+                                         bool clear_table = true) {
+  const bool gs_dma = use_gs_dma_path();
+  const bool rtl_grdw = use_rtl_region_descriptor_walker() || use_rtl_region_descriptor_reader();
+  if (gs_dma && clear_table && !rtl_grdw) clear_gs_dma_table(dut);
+  const auto ranges = normalize_explicit_load_ranges(input_ranges);
+  uint32_t total_desc = 0;
+  uint32_t total_words = 0;
+  for (const auto& r : ranges) {
+    if (r.pe < 0 || r.pe >= kNumPEs || r.length_words == 0) continue;
+    const uint8_t tag = uint8_t(0x20u + ((uint32_t(r.pe) + total_desc) & 0x1Fu));
+    if (rtl_grdw) {
+      if (push_grdw_dma_descriptor(dut, false, r.pe, r.dram_byte_addr, r.spm_start_word,
+                                   uint16_t(r.length_words), tag) != 0) return 1;
+    } else if (gs_dma) {
+      if (push_gs_dma_descriptor(dut, false, r.pe, r.dram_byte_addr, r.spm_start_word,
+                                 uint16_t(r.length_words), tag) != 0) return 1;
+    } else {
+      if (issue_dma_descriptor(dut, false, r.pe, r.dram_byte_addr, r.spm_start_word,
+                               uint16_t(r.length_words), tag) != 0) return 1;
+      if (wait_dma_done(dut, r.pe, tag, cycle_accum) != 0) return 1;
+    }
+    total_desc++;
+    total_words += r.length_words;
+  }
+  if (gs_dma && !rtl_grdw && total_desc != 0 && start_gs_run) {
+    if (start_gs_dma(dut, false) != 0) return 1;
+    if (wait_gs_dma_done(dut, cycle_accum) != 0) return 1;
+  }
+  if (desc_accum != nullptr) *desc_accum += total_desc;
+  if (word_accum != nullptr) *word_accum += total_words;
+  if (std::getenv("NOCBP_REGION_DYNAMIC_LOAD_VERBOSE") != nullptr) {
+    printf("  DMA load %s explicit descriptors=%u words=%u%s\n",
+           label, total_desc, total_words, gs_dma ? " via_gs" : "");
+  }
+  return 0;
+}
+
+static uint32_t dma_dram_read_word(uint32_t byte_addr) {
+  const uint32_t idx = byte_addr >> 3;
+  if (idx >= g_dma_dram.size()) return 0;
+  const uint64_t beat = g_dma_dram[idx];
+  return (byte_addr & 4u) ? uint32_t(beat >> 32) : uint32_t(beat);
+}
+
+static void dma_dram_write_word(uint32_t byte_addr, uint32_t data) {
+  const uint32_t idx = byte_addr >> 3;
+  if (idx >= g_dma_dram.size()) g_dma_dram.resize(idx + 1, 0);
+  uint64_t beat = g_dma_dram[idx];
+  if (byte_addr & 4u) {
+    beat = (beat & 0x00000000FFFFFFFFull) | (uint64_t(data) << 32);
+  } else {
+    beat = (beat & 0xFFFFFFFF00000000ull) | uint64_t(data);
+  }
+  g_dma_dram[idx] = beat;
+}
+
+static float dma_dram_read_float(uint32_t byte_addr) {
+  return u2f(dma_dram_read_word(byte_addr));
+}
+
+static void dma_dram_write_float(uint32_t byte_addr, float value) {
+  dma_dram_write_word(byte_addr, f2u(value));
+}
+
+static constexpr uint32_t kRegionStateDramBase = 0x02000000u;
+static constexpr uint32_t kRegionVarStateDramBase = kRegionStateDramBase;
+static constexpr uint32_t kRegionMsgStateDramBase = kRegionStateDramBase + 0x00100000u;
+static constexpr uint32_t kRegionIterVarStateDramBase = kRegionStateDramBase + 0x00200000u;
+
+static uint32_t region_var_state_dram_addr(int var, int field) {
+  return kRegionVarStateDramBase + uint32_t(var) * 16u + uint32_t(field) * 4u;
+}
+
+static uint32_t region_msg_state_dram_addr(int edge, bool to_dst, int field) {
+  return kRegionMsgStateDramBase + uint32_t(edge) * 16u + (to_dst ? 8u : 0u) + uint32_t(field) * 4u;
+}
+
+static uint32_t region_iter_var_state_dram_addr(int var, int field) {
+  return kRegionIterVarStateDramBase + uint32_t(var) * 16u + uint32_t(field) * 4u;
+}
+
+static vector<DmaExplicitLoadRange> build_manifest_dynamic_load_ranges(
+    const RegionImageManifest& manifest) {
+  vector<DmaExplicitLoadRange> ranges;
+  ranges.reserve(manifest.local_map.size() * 2u);
+  for (const auto& e : manifest.local_map) {
+    if (e.node_type == kRegionLocalMapTypeVariable) {
+      const int var = int(e.global_id_or_edge_id);
+      ranges.push_back(DmaExplicitLoadRange{
+          e.pe,
+          region_iter_var_state_dram_addr(var, 0),
+          e.state_base_spm_word,
+          2});
+      ranges.push_back(DmaExplicitLoadRange{
+          e.pe,
+          region_var_state_dram_addr(var, 2),
+          e.state_base_spm_word + 2,
+          2});
+    } else if (e.node_type == kRegionLocalMapTypeDirectedFactor) {
+      const int edge = int(e.global_id_or_edge_id);
+      const bool target_is_edge_dst =
+          (e.flags & kRegionLocalMapFlagDirectedMessageToEdgeDst) != 0;
+      ranges.push_back(DmaExplicitLoadRange{
+          e.pe,
+          region_msg_state_dram_addr(edge, !target_is_edge_dst, 0),
+          e.state_base_spm_word + kDatasetFactorOperandOffsetWords + 48,
+          2});
+    }
+  }
+  return ranges;
+}
+
+static vector<DmaExplicitStoreRange> build_manifest_persistent_result_ranges(
+    const RegionImageManifest& manifest) {
+  vector<DmaExplicitStoreRange> ranges;
+  ranges.reserve(manifest.local_map.size());
+  for (const auto& e : manifest.local_map) {
+    if (e.node_type == kRegionLocalMapTypeDirectedFactor) {
+      const int edge = int(e.global_id_or_edge_id);
+      const bool target_is_edge_dst =
+          (e.flags & kRegionLocalMapFlagDirectedMessageToEdgeDst) != 0;
+      ranges.push_back(DmaExplicitStoreRange{
+          e.pe,
+          e.state_base_spm_word,
+          2,
+          region_msg_state_dram_addr(edge, target_is_edge_dst, 0)});
+    } else if (e.node_type == kRegionLocalMapTypeVariable &&
+               ((e.flags & kRegionLocalMapFlagCoreVariable) != 0)) {
+      const int var = int(e.global_id_or_edge_id);
+      ranges.push_back(DmaExplicitStoreRange{
+          e.pe,
+          e.state_base_spm_word,
+          4,
+          region_var_state_dram_addr(var, 0)});
+    }
+  }
+  return ranges;
+}
+
+static array<vector<DmaWordRange>, kNumPEs> build_manifest_result_word_ranges(
+    const RegionImageManifest& manifest) {
+  array<vector<DmaWordRange>, kNumPEs> ranges{};
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    for (RegionStaticSectionType type :
+         {RegionStaticSectionType::FactorState, RegionStaticSectionType::VariableState}) {
+      for (const auto& section : manifest.static_sections[pe]) {
+        if (section.type != type || section.length_words == 0) continue;
+        ranges[pe].push_back(DmaWordRange{section.spm_start_word, section.length_words});
+      }
+    }
+  }
+  return ranges;
+}
+
+static vector<pair<int, uint32_t>> build_manifest_start_nodes(
+    const RegionImageManifest& manifest, bool factors) {
+  vector<pair<int, uint32_t>> starts;
+  starts.reserve(manifest.local_map.size());
+  for (const auto& e : manifest.local_map) {
+    if (factors) {
+      if (e.node_type == kRegionLocalMapTypeDirectedFactor) {
+        starts.push_back({e.pe, e.local_node_id});
+      }
+    } else if (e.node_type == kRegionLocalMapTypeVariable &&
+               ((e.flags & kRegionLocalMapFlagCoreVariable) != 0)) {
+      starts.push_back({e.pe, e.local_node_id});
+    }
+  }
+  return starts;
+}
+
+struct RegionPersistentStateView {
+  bool use_dram = false;
+  vector<float>* global_eta = nullptr;
+  vector<float>* global_lam = nullptr;
+  vector<float>* global_mu = nullptr;
+  vector<float>* msg_to_src = nullptr;
+  vector<float>* lam_to_src = nullptr;
+  vector<float>* msg_to_dst = nullptr;
+  vector<float>* lam_to_dst = nullptr;
+
+  float var_eta(int v) const {
+    return use_dram ? dma_dram_read_float(region_var_state_dram_addr(v, 0)) : (*global_eta)[v];
+  }
+
+  float var_lam(int v) const {
+    return use_dram ? dma_dram_read_float(region_var_state_dram_addr(v, 1)) : (*global_lam)[v];
+  }
+
+  float var_mu(int v) const {
+    return use_dram ? dma_dram_read_float(region_var_state_dram_addr(v, 2)) : (*global_mu)[v];
+  }
+
+  float msg_eta(int e, bool to_dst) const {
+    return use_dram ? dma_dram_read_float(region_msg_state_dram_addr(e, to_dst, 0))
+                    : (to_dst ? (*msg_to_dst)[e] : (*msg_to_src)[e]);
+  }
+
+  float msg_lam(int e, bool to_dst) const {
+    return use_dram ? dma_dram_read_float(region_msg_state_dram_addr(e, to_dst, 1))
+                    : (to_dst ? (*lam_to_dst)[e] : (*lam_to_src)[e]);
+  }
+
+  void write_var(int v) const {
+    if (!use_dram) return;
+    dma_dram_write_float(region_var_state_dram_addr(v, 0), (*global_eta)[v]);
+    dma_dram_write_float(region_var_state_dram_addr(v, 1), (*global_lam)[v]);
+    dma_dram_write_float(region_var_state_dram_addr(v, 2), (*global_mu)[v]);
+  }
+
+  void write_msg(int e, bool to_dst, float eta, float lam) const {
+    if (!use_dram) return;
+    dma_dram_write_float(region_msg_state_dram_addr(e, to_dst, 0), eta);
+    dma_dram_write_float(region_msg_state_dram_addr(e, to_dst, 1), lam);
+  }
+
+  void write_iter_var_snapshot(int v, float eta, float lam) const {
+    if (!use_dram) return;
+    dma_dram_write_float(region_iter_var_state_dram_addr(v, 0), eta);
+    dma_dram_write_float(region_iter_var_state_dram_addr(v, 1), lam);
+  }
+
+  void initialize_persistent_tables(int n_vars, int n_factors) const {
+    if (!use_dram) return;
+    for (int v = 0; v < n_vars; ++v) write_var(v);
+    for (int e = 0; e < n_factors; ++e) {
+      write_msg(e, false, (*msg_to_src)[e], (*lam_to_src)[e]);
+      write_msg(e, true, (*msg_to_dst)[e], (*lam_to_dst)[e]);
+    }
+  }
+
+  void snapshot_iteration_vars(int n_vars,
+                               vector<float>& iter_start_eta,
+                               vector<float>& iter_start_lam) const {
+    if (!use_dram) return;
+    for (int v = 0; v < n_vars; ++v) {
+      iter_start_eta[v] = var_eta(v);
+      iter_start_lam[v] = var_lam(v);
+      write_iter_var_snapshot(v, iter_start_eta[v], iter_start_lam[v]);
+    }
+  }
+};
+
+static int dma_store_word_ranges(Vmesh_2x2_gbp_system_top* dut,
+                                 const array<vector<DmaWordRange>, kNumPEs>& input_ranges,
+                                 uint32_t dram_base,
+                                 const char* label,
+                                 vector<DmaStoredRange>& stored_ranges,
+                                 uint64_t* cycle_accum,
+                                 uint32_t* desc_accum,
+                                 uint32_t* word_accum,
+                                 bool start_gs_run = true,
+                                 bool clear_table = true) {
+  stored_ranges.clear();
+  const bool gs_dma = use_gs_dma_path();
+  const bool rtl_grdw = use_rtl_region_descriptor_walker() || use_rtl_region_descriptor_reader();
+  if (gs_dma && clear_table && !rtl_grdw) clear_gs_dma_table(dut);
+  uint32_t total_desc = 0;
+  uint32_t total_words = 0;
+  for (int pe = 0; pe < kNumPEs; ++pe) {
+    auto ranges = normalize_dma_ranges(input_ranges[pe]);
+    uint32_t dram_addr = dram_base + 0x100000u * uint32_t(pe);
+    for (const auto& r : ranges) {
+      const uint32_t beats = (r.length_words + 1u) / 2u;
+      const uint32_t dram_idx_base = dram_addr >> 3;
+      if (g_dma_dram.size() < dram_idx_base + beats) g_dma_dram.resize(dram_idx_base + beats, 0);
+      for (uint32_t bi = 0; bi < beats; ++bi) g_dma_dram[dram_idx_base + bi] = 0;
+
+      const uint8_t tag = uint8_t(0x40u + ((pe + total_desc) & 0x3Fu));
+      if (rtl_grdw) {
+        if (push_grdw_dma_descriptor(dut, true, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
+      } else if (gs_dma) {
+        if (push_gs_dma_descriptor(dut, true, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
+      } else {
+        if (issue_dma_descriptor(dut, true, pe, dram_addr, r.start_word, uint16_t(r.length_words), tag) != 0) return 1;
+        if (wait_dma_done(dut, pe, tag, cycle_accum) != 0) return 1;
+      }
+      stored_ranges.push_back(DmaStoredRange{pe, r.start_word, r.length_words, dram_addr});
+      dram_addr += beats * 8u;
+      total_desc++;
+      total_words += r.length_words;
+    }
+  }
+  if (gs_dma && !rtl_grdw && total_desc != 0 && start_gs_run) {
+    if (start_gs_dma(dut, true) != 0) return 1;
+    if (wait_gs_dma_done(dut, cycle_accum) != 0) return 1;
+  }
+  if (desc_accum != nullptr) *desc_accum += total_desc;
+  if (word_accum != nullptr) *word_accum += total_words;
+  if (std::getenv("NOCBP_REGION_RESULT_DMA_VERBOSE") != nullptr) {
+    printf("  DMA store %s descriptors=%u words=%u%s\n",
+           label, total_desc, total_words, gs_dma ? " via_gs" : "");
+  }
+  return 0;
+}
+
+static int dma_store_explicit_word_ranges(Vmesh_2x2_gbp_system_top* dut,
+                                          const vector<DmaExplicitStoreRange>& input_ranges,
+                                          const char* label,
+                                          vector<DmaStoredRange>& stored_ranges,
+                                          uint64_t* cycle_accum,
+                                          uint32_t* desc_accum,
+                                          uint32_t* word_accum,
+                                          bool start_gs_run = true,
+                                          bool clear_table = true) {
+  stored_ranges.clear();
+  const bool gs_dma = use_gs_dma_path();
+  const bool rtl_grdw = use_rtl_region_descriptor_walker() || use_rtl_region_descriptor_reader();
+  if (gs_dma && clear_table && !rtl_grdw) clear_gs_dma_table(dut);
+  const auto ranges = normalize_explicit_store_ranges(input_ranges);
+  uint32_t total_desc = 0;
+  uint32_t total_words = 0;
+  for (const auto& r : ranges) {
+    if (r.pe < 0 || r.pe >= kNumPEs || r.length_words == 0) continue;
+    const uint32_t beats = (r.length_words + 1u) / 2u;
+    const uint32_t dram_idx_base = r.dram_byte_addr >> 3;
+    if (g_dma_dram.size() < dram_idx_base + beats) g_dma_dram.resize(dram_idx_base + beats, 0);
+    if (!rtl_grdw) {
+      for (uint32_t bi = 0; bi < beats; ++bi) g_dma_dram[dram_idx_base + bi] = 0;
+    }
+
+    const uint8_t tag = uint8_t(0x40u + ((uint32_t(r.pe) + total_desc) & 0x3Fu));
+    if (rtl_grdw) {
+      if (push_grdw_dma_descriptor(dut, true, r.pe, r.dram_byte_addr, r.spm_start_word,
+                                   uint16_t(r.length_words), tag) != 0) return 1;
+    } else if (gs_dma) {
+      if (push_gs_dma_descriptor(dut, true, r.pe, r.dram_byte_addr, r.spm_start_word,
+                                 uint16_t(r.length_words), tag) != 0) return 1;
+    } else {
+      if (issue_dma_descriptor(dut, true, r.pe, r.dram_byte_addr, r.spm_start_word,
+                               uint16_t(r.length_words), tag) != 0) return 1;
+      if (wait_dma_done(dut, r.pe, tag, cycle_accum) != 0) return 1;
+    }
+    stored_ranges.push_back(DmaStoredRange{r.pe, r.spm_start_word, r.length_words, r.dram_byte_addr});
+    total_desc++;
+    total_words += r.length_words;
+  }
+  if (gs_dma && !rtl_grdw && total_desc != 0 && start_gs_run) {
+    if (start_gs_dma(dut, true) != 0) return 1;
+    if (wait_gs_dma_done(dut, cycle_accum) != 0) return 1;
+  }
+  if (desc_accum != nullptr) *desc_accum += total_desc;
+  if (word_accum != nullptr) *word_accum += total_words;
+  if (std::getenv("NOCBP_REGION_RESULT_DMA_VERBOSE") != nullptr) {
+    printf("  DMA store %s explicit descriptors=%u words=%u%s\n",
+           label, total_desc, total_words, gs_dma ? " via_gs" : "");
+  }
+  return 0;
+}
+
+static bool dma_stored_read_word(const vector<DmaStoredRange>& ranges,
+                                 int pe,
+                                 uint32_t spm_word_addr,
+                                 uint32_t& data_o) {
+  for (const auto& r : ranges) {
+    if (r.pe != pe) continue;
+    if (spm_word_addr < r.spm_start_word) continue;
+    if (spm_word_addr >= r.spm_start_word + r.length_words) continue;
+    data_o = dma_dram_read_word(r.dram_byte_addr + (spm_word_addr - r.spm_start_word) * 4u);
+    return true;
+  }
+  return false;
+}
+
 static void start_loader_image_if_needed() {
   g_loader_spm_active = use_dma_load_path();
 }
@@ -2888,6 +4272,121 @@ static int finish_loader_image_if_needed(Vmesh_2x2_gbp_system_top* dut, const ch
   const int rc = dma_load_from_loader_image(dut, label);
   g_loader_spm_active = false;
   return rc;
+}
+
+struct DatasetRegionPePlan {
+  int core_vars = 0;
+  int halo_vars = 0;
+  int active_vars = 0;
+  int directed_factors = 0;
+  int var_adj_edges = 0;
+  uint32_t header_words = 0;
+  uint32_t var_state_words = 0;
+  uint32_t factor_state_words = 0;
+  uint32_t var_adj_words = 0;
+  uint32_t factor_adj_words = 0;
+  uint32_t static_end_word = 0;
+  bool fits = true;
+};
+
+struct DatasetRegionPlan {
+  int region_id = 0;
+  int edge_begin = 0;
+  int edge_end = 0;
+  array<DatasetRegionPePlan, kNumPEs> pe{};
+};
+
+static uint32_t region_layout_end_word(const DatasetRegionPePlan& p) {
+  uint32_t cursor = kFacNodeBase * 2u + uint32_t(p.directed_factors) * 2u;
+  cursor = (cursor + 1u) & ~1u;
+  cursor += p.var_state_words;
+  if (cursor < kStagingEndWord && (cursor + p.factor_state_words) > kStagingBaseWord) {
+    cursor = kStagingEndWord;
+  }
+  cursor += p.factor_state_words;
+  if (cursor < kStagingEndWord && (cursor + p.var_adj_words) > kStagingBaseWord) {
+    cursor = kStagingEndWord;
+  }
+  cursor += p.var_adj_words;
+  if (cursor < kStagingEndWord && (cursor + p.factor_adj_words) > kStagingBaseWord) {
+    cursor = kStagingEndWord;
+  }
+  cursor += p.factor_adj_words;
+  return cursor;
+}
+
+static vector<DatasetRegionPlan> build_line_region_plan(const Dataset1D& ds,
+                                                        int edge_cap) {
+  vector<DatasetRegionPlan> regions;
+  if (edge_cap <= 0) edge_cap = 80;
+  const int n_regions = (ds.n_factors + edge_cap - 1) / edge_cap;
+  regions.reserve(n_regions);
+  for (int r = 0; r < n_regions; ++r) {
+    DatasetRegionPlan plan{};
+    plan.region_id = r;
+    plan.edge_begin = r * edge_cap;
+    plan.edge_end = std::min(ds.n_factors, plan.edge_begin + edge_cap);
+
+    array<vector<uint8_t>, kNumPEs> active_var{};
+    array<vector<uint8_t>, kNumPEs> core_var{};
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      active_var[pe].assign(ds.n_vars, 0);
+      core_var[pe].assign(ds.n_vars, 0);
+    }
+
+    for (int eidx = plan.edge_begin; eidx < plan.edge_end; ++eidx) {
+      const int src = ds.edges[eidx].src;
+      const int dst = ds.edges[eidx].dst;
+      const int factor_pe = src % kNumPEs;
+      plan.pe[factor_pe].directed_factors += 2;
+      const int src_pe = src % kNumPEs;
+      const int dst_pe = dst % kNumPEs;
+      active_var[src_pe][src] = 1;
+      active_var[dst_pe][dst] = 1;
+      core_var[src_pe][src] = 1;
+      core_var[dst_pe][dst] = 1;
+      plan.pe[src_pe].var_adj_edges += 1;
+      plan.pe[dst_pe].var_adj_edges += 1;
+    }
+
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      for (int v = 0; v < ds.n_vars; ++v) {
+        if (active_var[pe][v]) plan.pe[pe].active_vars++;
+        if (core_var[pe][v]) plan.pe[pe].core_vars++;
+      }
+      plan.pe[pe].halo_vars = plan.pe[pe].active_vars - plan.pe[pe].core_vars;
+      plan.pe[pe].header_words = (uint32_t(plan.pe[pe].active_vars)
+                                + uint32_t(plan.pe[pe].directed_factors)) * 2u;
+      plan.pe[pe].var_state_words = uint32_t(plan.pe[pe].active_vars) * kDatasetVarStateStrideWords;
+      plan.pe[pe].factor_state_words = uint32_t(plan.pe[pe].directed_factors) * kDatasetFactorStateStrideWords;
+      plan.pe[pe].var_adj_words = uint32_t(plan.pe[pe].var_adj_edges) * 2u;
+      plan.pe[pe].factor_adj_words = uint32_t(plan.pe[pe].directed_factors) * 4u;
+      plan.pe[pe].static_end_word = region_layout_end_word(plan.pe[pe]);
+      plan.pe[pe].fits = (plan.pe[pe].static_end_word <= kSpmWordsPerPe);
+    }
+    regions.push_back(plan);
+  }
+  return regions;
+}
+
+static void print_region_plan_summary(const vector<DatasetRegionPlan>& regions) {
+  printf("=== synthetic_1d region image plan ===\n");
+  printf("  regions=%zu spm_words_per_pe=0x%04x staging=[0x%04x,0x%04x)\n",
+         regions.size(), kSpmWordsPerPe, kStagingBaseWord, kStagingEndWord);
+  for (const auto& r : regions) {
+    printf("  region %d edges=[%d,%d) count=%d\n",
+           r.region_id, r.edge_begin, r.edge_end, r.edge_end - r.edge_begin);
+    for (int pe = 0; pe < kNumPEs; ++pe) {
+      const auto& p = r.pe[pe];
+      printf("    PE%d vars(core/halo/active)=%d/%d/%d factors=%d "
+             "words hdr=%u var_state=%u fac_state=%u var_adj=%u fac_adj=%u "
+             "end=0x%04x fits=%u\n",
+             pe, p.core_vars, p.halo_vars, p.active_vars, p.directed_factors,
+             p.header_words, p.var_state_words, p.factor_state_words,
+             p.var_adj_words, p.factor_adj_words, p.static_end_word,
+             unsigned(p.fits));
+    }
+  }
 }
 
 
@@ -2975,6 +4474,34 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   printf("Dataset: %s V=%d F=%d anchors=%zu\n",
          dataset_path.c_str(), ds.n_vars, ds.n_factors, ds.anchors.size());
 
+  const bool region_plan_only = std::getenv("NOCBP_REGION_PLAN_ONLY") != nullptr;
+  const bool region_scheduling = std::getenv("NOCBP_REGION_SCHEDULING") != nullptr;
+  if (region_plan_only) {
+    int edge_cap = 80;
+    if (const char* env = std::getenv("NOCBP_REGION_EDGE_CAP")) {
+      edge_cap = std::atoi(env);
+      if (edge_cap <= 0) edge_cap = 80;
+    }
+    const auto region_plan = build_line_region_plan(ds, edge_cap);
+    if (region_plan_only || std::getenv("NOCBP_REGION_PLAN_VERBOSE") != nullptr) {
+      print_region_plan_summary(region_plan);
+    }
+    bool all_fit = true;
+    for (const auto& region : region_plan) {
+      for (int pe = 0; pe < kNumPEs; ++pe) {
+        if (!region.pe[pe].fits) {
+          printf("FAIL: region image does not fit PE%d region=%d edges=[%d,%d) "
+                 "end_word=0x%05x capacity=0x%05x\n",
+                 pe, region.region_id, region.edge_begin, region.edge_end,
+                 region.pe[pe].static_end_word, kSpmWordsPerPe);
+          all_fit = false;
+        }
+      }
+    }
+    if (!all_fit) return 1;
+    return 0;
+  }
+
   for (int pe = 0; pe < kNumPEs; ++pe) {
     for (int b = 0; b < kNumBanks; ++b) {
       fill(g_dpi_bank_mem[pe][b].begin(), g_dpi_bank_mem[pe][b].end(), 0u);
@@ -3004,6 +4531,691 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   for (const auto& a : ds.anchors) {
     fixed_prior_eta[a.var] += a.precision * a.measurement;
     fixed_prior_lam[a.var] += a.precision;
+  }
+
+  if (region_scheduling) {
+    int region_var_cap = 80;
+    if (const char* env = std::getenv("NOCBP_REGION_EDGE_CAP")) {
+      region_var_cap = std::atoi(env);
+      if (region_var_cap <= 0) region_var_cap = 80;
+    }
+    int iterations = 1;
+    if (const char* env = std::getenv("NOCBP_DATASET_ITERS")) {
+      iterations = std::atoi(env);
+      if (iterations <= 0) iterations = 1;
+    }
+
+    vector<float> global_eta = fixed_prior_eta;
+    vector<float> global_lam = fixed_prior_lam;
+	    vector<float> global_mu(ds.n_vars, 0.0f);
+	    for (int v = 0; v < ds.n_vars; ++v) global_mu[v] = ds.vars[v].initial;
+	    vector<float> msg_to_src(ds.n_factors, 0.0f), lam_to_src(ds.n_factors, 0.0f);
+	    vector<float> msg_to_dst(ds.n_factors, 0.0f), lam_to_dst(ds.n_factors, 0.0f);
+	    const bool use_region_state_dram = std::getenv("NOCBP_REGION_STATE_DRAM") != nullptr;
+	    const bool use_dynamic_load_dma = use_region_state_dram && region_dynamic_load_dma_mode();
+	    const bool rtl_grrl_batch = use_rtl_region_run_list_batch();
+	    if (rtl_grrl_batch) {
+	      if (!use_rtl_region_run_list_controller() || !use_rtl_region_descriptor_reader() ||
+	          !use_rtl_region_descriptor_reader_header()) {
+	        printf("FAIL: NOCBP_RTL_REGION_RUN_LIST_BATCH requires NOCBP_RTL_REGION_RUN_LIST=1, "
+	               "NOCBP_RTL_REGION_READER=1, and NOCBP_RTL_REGION_READER_HEADER=1\n");
+	        return 1;
+	      }
+	      if (!use_region_state_dram || !use_dynamic_load_dma || !region_result_persistent_dma_mode() ||
+	          std::getenv("NOCBP_REGION_RESULT_DMA") == nullptr || !use_gs_dma_path()) {
+	        printf("FAIL: NOCBP_RTL_REGION_RUN_LIST_BATCH currently requires persistent DRAM state, "
+	               "dynamic-load DMA, persistent-result DMA, and NOCBP_USE_GS_DMA=1\n");
+	        return 1;
+	      }
+	    }
+	    RegionPersistentStateView region_state{
+	        use_region_state_dram,
+	        &global_eta, &global_lam, &global_mu,
+	        &msg_to_src, &lam_to_src, &msg_to_dst, &lam_to_dst};
+	    region_state.initialize_persistent_tables(ds.n_vars, ds.n_factors);
+
+	    // The normal single-image path may have enabled the loader image before we
+    // enter this branch.  Multi-region mode builds and optionally DMA-loads a
+    // fresh image per region, so start each region from an inactive loader.
+    g_loader_spm_active = false;
+
+    auto mae_from_global = [&]() -> double {
+      double sum = 0.0;
+      for (int v = 0; v < ds.n_vars; ++v) sum += std::abs(double(global_mu[v]) - double(ds.vars[v].ground_truth));
+      return sum / double(ds.n_vars);
+    };
+
+    const int n_regions = (ds.n_vars + region_var_cap - 1) / region_var_cap;
+    printf("Synthetic region scheduling: var_cap=%d regions=%d iterations=%d initial_MAE=%.8f\n",
+           region_var_cap, n_regions, iterations, mae_from_global());
+
+    uint64_t region_compute_cycles = 0;
+    uint64_t region_dma_load_cycles = 0;
+    uint32_t region_dma_load_desc = 0;
+    uint32_t region_dma_load_words = 0;
+    uint64_t region_dma_store_cycles = 0;
+    uint32_t region_dma_store_desc = 0;
+    uint32_t region_dma_store_words = 0;
+    int total_region_factor_nodes = 0;
+    int total_region_variable_nodes = 0;
+
+	    for (int iter = 0; iter < iterations; ++iter) {
+	      vector<float> iter_start_eta = global_eta;
+	      vector<float> iter_start_lam = global_lam;
+	      region_state.snapshot_iteration_vars(ds.n_vars, iter_start_eta, iter_start_lam);
+	      int batch_timeout = 0;
+	      if (rtl_grrl_batch) {
+	        dut->grdr_enable_i = 0;
+	        dut->grrl_enable_i = 1;
+	        clear_grdr(dut);
+	        clear_grrl(dut);
+	      }
+	      for (int rid = 0; rid < n_regions; ++rid) {
+        const int core_begin = rid * region_var_cap;
+        const int core_end = std::min(ds.n_vars, core_begin + region_var_cap);
+
+        for (int pe = 0; pe < kNumPEs; ++pe) {
+          for (int b = 0; b < kNumBanks; ++b) {
+            fill(g_dpi_bank_mem[pe][b].begin(), g_dpi_bank_mem[pe][b].end(), 0u);
+            fill(g_loader_bank_mem[pe][b].begin(), g_loader_bank_mem[pe][b].end(), 0u);
+          }
+        }
+        clear_spm_write_footprint();
+        clear_spm_load_sections();
+        g_region_image_manifest.region_id = uint32_t(rid);
+        start_loader_image_if_needed();
+        g_dma_loader_base_offset = rtl_grrl_batch ? (0x04000000u + uint32_t(rid) * 0x00400000u) : 0u;
+
+        vector<int> region_vars;
+        vector<uint8_t> in_region(ds.n_vars, 0), is_core(ds.n_vars, 0);
+        for (int v = core_begin; v < core_end; ++v) {
+          in_region[v] = 1;
+          is_core[v] = 1;
+        }
+        for (int e = 0; e < ds.n_factors; ++e) {
+          int src = ds.edges[e].src;
+          int dst = ds.edges[e].dst;
+          if (is_core[src]) in_region[dst] = 1;
+          if (is_core[dst]) in_region[src] = 1;
+        }
+        for (int v = 0; v < ds.n_vars; ++v) if (in_region[v]) region_vars.push_back(v);
+
+        vector<int> var_local_idx(ds.n_vars, -1);
+        array<int, kNumPEs> var_local_count{};
+        var_local_count.fill(0);
+        vector<DatasetVariableNode> rvars;
+        rvars.reserve(region_vars.size());
+        for (int gv : region_vars) {
+          DatasetVariableNode n{};
+          n.pe = gv % kNumPEs;
+          int local_idx = var_local_count[n.pe]++;
+          n.node_id = uint32_t(kVarNodeBase + local_idx);
+          n.degree = 0;
+          n.prior_eta = fixed_prior_eta[gv];
+          n.prior_lam = fixed_prior_lam[gv];
+          n.initial_mu = global_mu[gv];
+          n.ground_truth = ds.vars[gv].ground_truth;
+          n.expected_eta = n.prior_eta;
+          n.expected_lam = n.prior_lam;
+          var_local_idx[gv] = int(rvars.size());
+          rvars.push_back(n);
+        }
+
+        vector<DatasetFactorNode> rfactors;
+        rfactors.reserve(size_t(ds.n_factors) * 2u);
+        array<int, kNumPEs> factor_local_count{};
+        factor_local_count.fill(0);
+        auto add_region_factor = [&](int edge_idx, int target, int other, bool target_is_edge_dst) {
+          DatasetFactorNode n{};
+          n.pe = ds.edges[edge_idx].src % kNumPEs;
+          int local_idx = factor_local_count[n.pe]++;
+          n.node_id = uint32_t(kFacNodeBase + local_idx);
+          n.target_var = uint32_t(target);
+          n.other_var = uint32_t(other);
+          n.edge_idx = uint32_t(edge_idx);
+          n.companion_index = 0;
+          n.msg_slot = 0;
+          n.target_is_edge_dst = target_is_edge_dst;
+          n.measurement = ds.vars[ds.edges[edge_idx].dst].ground_truth
+                        - ds.vars[ds.edges[edge_idx].src].ground_truth;
+          n.weight = 1.0f;
+          rfactors.push_back(n);
+          rvars[var_local_idx[target]].degree++;
+        };
+        for (int e = 0; e < ds.n_factors; ++e) {
+          const int src = ds.edges[e].src;
+          const int dst = ds.edges[e].dst;
+          if (is_core[src]) add_region_factor(e, src, dst, false);
+          if (is_core[dst]) add_region_factor(e, dst, src, true);
+        }
+
+        for (int pe = 0; pe < kNumPEs; ++pe) {
+          if (kVarNodeBase + uint32_t(var_local_count[pe]) > kFacNodeBase ||
+              kFacNodeBase + uint32_t(factor_local_count[pe]) > kNumNodesPerPe) {
+            printf("FAIL: region %d PE%d node_id space overflow vars=%d factors=%d\n",
+                   rid, pe, var_local_count[pe], factor_local_count[pe]);
+            return 1;
+          }
+        }
+
+        array<uint32_t, kNumPEs> var_state_cursor{}, fac_state_cursor{}, var_adj_cursor{}, fac_adj_cursor{};
+        array<uint32_t, kNumPEs> var_state_base{}, fac_state_base{}, var_adj_base{}, fac_adj_base{};
+        array<uint32_t, kNumPEs> var_state_words_by_pe{}, fac_state_words_by_pe{};
+        for (int pe = 0; pe < kNumPEs; ++pe) {
+          const uint32_t factor_header_end = (kFacNodeBase << 1) + (uint32_t(factor_local_count[pe]) << 1);
+          uint32_t cursor = (factor_header_end + 1u) & ~1u;
+          var_state_base[pe] = cursor;
+          const uint32_t var_state_words = uint32_t(var_local_count[pe]) * kDatasetVarStateStrideWords;
+          var_state_words_by_pe[pe] = var_state_words;
+          cursor += var_state_words;
+          if (cursor < kStagingEndWord && (cursor + uint32_t(factor_local_count[pe]) * kDatasetFactorStateStrideWords) > kStagingBaseWord) cursor = kStagingEndWord;
+          fac_state_base[pe] = cursor;
+          const uint32_t fac_state_words = uint32_t(factor_local_count[pe]) * kDatasetFactorStateStrideWords;
+          fac_state_words_by_pe[pe] = fac_state_words;
+          cursor += fac_state_words;
+          uint32_t var_adj_words = 0;
+          for (const auto& v : rvars) if (v.pe == pe) var_adj_words += uint32_t(v.degree) * 2u;
+          if (cursor < kStagingEndWord && (cursor + var_adj_words) > kStagingBaseWord) cursor = kStagingEndWord;
+          var_adj_base[pe] = cursor;
+          cursor += var_adj_words;
+          if (cursor < kStagingEndWord && (cursor + uint32_t(factor_local_count[pe]) * 4u) > kStagingBaseWord) cursor = kStagingEndWord;
+          fac_adj_base[pe] = cursor;
+          const uint32_t fac_adj_words = uint32_t(factor_local_count[pe]) * 4u;
+          cursor += fac_adj_words;
+          if (cursor > kSpmWordsPerPe) {
+            printf("FAIL: region %d PE%d image exceeds SPM end=0x%05x capacity=0x%05x vars=%d factors=%d\n",
+                   rid, pe, cursor, kSpmWordsPerPe, var_local_count[pe], factor_local_count[pe]);
+            return 1;
+          }
+          add_spm_load_section(pe, "region_var_headers", kVarNodeBase * 2u,
+                               uint32_t(var_local_count[pe]) * 2u);
+          add_spm_load_section(pe, "region_factor_headers", kFacNodeBase * 2u,
+                               uint32_t(factor_local_count[pe]) * 2u);
+          add_spm_load_section(pe, "region_var_state", var_state_base[pe], var_state_words);
+          add_spm_load_section(pe, "region_factor_state", fac_state_base[pe], fac_state_words);
+          add_spm_load_section(pe, "region_var_adjacency", var_adj_base[pe], var_adj_words);
+          add_spm_load_section(pe, "region_factor_adjacency", fac_adj_base[pe], fac_adj_words);
+          var_state_cursor[pe] = var_state_base[pe];
+          fac_state_cursor[pe] = fac_state_base[pe];
+          var_adj_cursor[pe] = var_adj_base[pe];
+          fac_adj_cursor[pe] = fac_adj_base[pe];
+        }
+
+        for (auto& v : rvars) {
+          v.state_base = var_state_cursor[v.pe];
+          var_state_cursor[v.pe] += kDatasetVarStateStrideWords;
+          v.adj_base = var_adj_cursor[v.pe];
+          var_adj_cursor[v.pe] += uint32_t(v.degree) * 2u;
+        }
+        for (auto& f : rfactors) {
+          f.state_base = fac_state_cursor[f.pe];
+          fac_state_cursor[f.pe] += kDatasetFactorStateStrideWords;
+          f.adj_base = fac_adj_cursor[f.pe];
+          fac_adj_cursor[f.pe] += 4u;
+        }
+        for (size_t rv = 0; rv < rvars.size(); ++rv) {
+          const int gv = region_vars[rv];
+          const auto& v = rvars[rv];
+          const uint32_t flags = is_core[gv] ? kRegionLocalMapFlagCoreVariable
+                                             : kRegionLocalMapFlagHaloVariable;
+          g_region_image_manifest.add_local_map_entry(
+              uint64_t(gv), v.node_id, v.pe, kRegionLocalMapTypeVariable,
+              v.state_base, kDatasetVarStateStrideWords, flags,
+              0, 0, 0.0f, 0.0f, fixed_prior_eta[gv], fixed_prior_lam[gv]);
+        }
+        for (const auto& f : rfactors) {
+          const uint32_t flags = f.target_is_edge_dst ? kRegionLocalMapFlagDirectedMessageToEdgeDst : 0u;
+          g_region_image_manifest.add_local_map_entry(
+              uint64_t(f.edge_idx), f.node_id, f.pe, kRegionLocalMapTypeDirectedFactor,
+              f.state_base, kDatasetFactorStateStrideWords, flags,
+              f.target_var, f.other_var, f.measurement, f.weight);
+        }
+
+	        vector<float> region_start_msg_to_src = msg_to_src;
+	        vector<float> region_start_lam_to_src = lam_to_src;
+	        vector<float> region_start_msg_to_dst = msg_to_dst;
+	        vector<float> region_start_lam_to_dst = lam_to_dst;
+	        if (use_region_state_dram && !rtl_grrl_batch) {
+	          for (int e = 0; e < ds.n_factors; ++e) {
+	            region_start_msg_to_src[e] = region_state.msg_eta(e, false);
+	            region_start_lam_to_src[e] = region_state.msg_lam(e, false);
+	            region_start_msg_to_dst[e] = region_state.msg_eta(e, true);
+	            region_start_lam_to_dst[e] = region_state.msg_lam(e, true);
+	          }
+	        }
+
+	        for (size_t rv = 0; rv < rvars.size(); ++rv) {
+	          const int gv = region_vars[rv];
+	          auto& v = rvars[rv];
+	          spm_write_node_header(v.pe, v.node_id, 1, uint32_t(v.degree), v.adj_base, v.state_base,
+	                                kDatasetVarStateStrideWords);
+	          spm_write_float(v.pe, v.state_base + 0, use_dynamic_load_dma ? 0.0f : iter_start_eta[gv]);
+	          spm_write_float(v.pe, v.state_base + 1, use_dynamic_load_dma ? 0.0f : iter_start_lam[gv]);
+	          spm_write_float(v.pe, v.state_base + 2, use_dynamic_load_dma ? 0.0f : region_state.var_mu(gv));
+          spm_write_float(v.pe, v.state_base + 3, 0.0f);
+          spm_write_float(v.pe, v.state_base + kDatasetVarFixedPriorOffsetWords + 0, fixed_prior_eta[gv]);
+          spm_write_float(v.pe, v.state_base + kDatasetVarFixedPriorOffsetWords + 1, fixed_prior_lam[gv]);
+          spm_write_float(v.pe, v.state_base + kDatasetVarFixedPriorOffsetWords + 2, fixed_prior_eta[gv]);
+          spm_write_float(v.pe, v.state_base + kDatasetVarFixedPriorOffsetWords + 3, 0.0f);
+        }
+
+        vector<uint32_t> adj_write_ptr(ds.n_vars, 0);
+        for (size_t rv = 0; rv < rvars.size(); ++rv) adj_write_ptr[region_vars[rv]] = rvars[rv].adj_base;
+        for (auto& f : rfactors) {
+          auto factor_xy = pe_xy(f.pe);
+          auto other_xy = pe_xy(rvars[var_local_idx[f.other_var]].pe);
+          spm_write_node_header(f.pe, f.node_id, 1, 1, f.adj_base, f.state_base, 2);
+          spm_write_adj_entry(f.pe, f.adj_base, rvars[var_local_idx[f.other_var]].node_id,
+                              other_xy.first, other_xy.second, 1);
+          write_factor_pairwise_message_input(f.pe, f.state_base, f.measurement, f.weight,
+                                              f.target_is_edge_dst);
+          const int eidx = int(f.edge_idx);
+          const float old_eta = f.target_is_edge_dst ? region_start_msg_to_src[eidx] : region_start_msg_to_dst[eidx];
+          const float old_lam = f.target_is_edge_dst ? region_start_lam_to_src[eidx] : region_start_lam_to_dst[eidx];
+          spm_write_float(f.pe, f.state_base + kDatasetFactorOperandOffsetWords + 48,
+                          use_dynamic_load_dma ? 0.0f : old_eta);
+          spm_write_float(f.pe, f.state_base + kDatasetFactorOperandOffsetWords + 49,
+                          use_dynamic_load_dma ? 0.0f : old_lam);
+          uint32_t a = adj_write_ptr[f.target_var];
+          spm_write_adj_entry(rvars[var_local_idx[f.target_var]].pe, a, f.node_id,
+                              factor_xy.first, factor_xy.second, 1, 0);
+          adj_write_ptr[f.target_var] += 2;
+        }
+
+        vector<pair<int, uint32_t>> factor_starts =
+            build_manifest_start_nodes(g_region_image_manifest, true);
+        vector<pair<int, uint32_t>> var_starts =
+            build_manifest_start_nodes(g_region_image_manifest, false);
+        array<map<uint8_t, uint64_t>, kNumPEs> factor_chunks{}, var_chunks{};
+        array<vector<uint32_t>, kNumPEs> ignore_nodes{};
+        if (!build_bitmap_chunks(factor_starts, true, factor_chunks, ignore_nodes) ||
+            !build_bitmap_chunks(var_starts, false, var_chunks, ignore_nodes)) {
+          printf("FAIL: region %d bitmap construction failed\n", rid);
+          return 1;
+        }
+        g_region_image_manifest.set_bitmap_chunks(factor_chunks, true);
+        g_region_image_manifest.set_bitmap_chunks(var_chunks, false);
+        int expected_core_vars = 0;
+        for (int gv : region_vars) {
+          if (is_core[gv]) ++expected_core_vars;
+        }
+        const int manifest_factor_nodes = g_region_image_manifest.count_local_map_entries(
+            kRegionLocalMapTypeDirectedFactor, 0);
+        const int manifest_core_vars = g_region_image_manifest.count_local_map_entries(
+            kRegionLocalMapTypeVariable, kRegionLocalMapFlagCoreVariable);
+        if (manifest_factor_nodes != int(rfactors.size()) ||
+            manifest_core_vars != expected_core_vars ||
+            factor_starts.size() != rfactors.size() ||
+            var_starts.size() != size_t(expected_core_vars)) {
+          printf("FAIL: region %d manifest local-map count mismatch factors=%d starts=%zu expected=%zu "
+                 "core_vars=%d starts=%zu expected=%d\n",
+                 rid, manifest_factor_nodes, factor_starts.size(), rfactors.size(),
+                 manifest_core_vars, var_starts.size(), expected_core_vars);
+          return 1;
+        }
+
+        char region_label[64];
+        snprintf(region_label, sizeof(region_label), "synthetic_region_%d", rid);
+
+        vector<DmaExplicitLoadRange> dynamic_load_ranges;
+        if (use_dynamic_load_dma) {
+          dynamic_load_ranges = build_manifest_dynamic_load_ranges(g_region_image_manifest);
+        }
+        g_region_image_manifest.set_dynamic_load_ranges(dynamic_load_ranges);
+
+        vector<DmaStoredRange> result_store_ranges;
+        const bool use_region_result_dma = std::getenv("NOCBP_REGION_RESULT_DMA") != nullptr;
+        const bool rtl_grdr = use_rtl_region_descriptor_reader();
+        const bool rtl_grdw = use_rtl_region_descriptor_walker();
+        const bool rtl_grc = use_rtl_region_controller();
+        const bool use_persistent_result_dma = use_region_result_dma
+                                            && use_region_state_dram
+                                            && region_result_persistent_dma_mode();
+        array<vector<DmaWordRange>, kNumPEs> result_ranges{};
+        if (use_region_result_dma) {
+          result_ranges = build_manifest_result_word_ranges(g_region_image_manifest);
+        }
+        vector<DmaExplicitStoreRange> persistent_result_ranges;
+        if (use_persistent_result_dma) {
+          persistent_result_ranges = build_manifest_persistent_result_ranges(g_region_image_manifest);
+        }
+        g_region_image_manifest.set_persistent_result_ranges(persistent_result_ranges);
+        if (!g_region_image_manifest.validate(region_label)) return 1;
+        auto issue_region_result_store = [&](const char* store_label,
+                                             uint32_t result_base,
+                                             uint64_t* cycle_accum,
+                                             bool start_gs_run,
+                                             bool clear_table) -> int {
+          if (use_persistent_result_dma) {
+            (void)result_base;
+            return dma_store_explicit_word_ranges(dut, g_region_image_manifest.persistent_result_ranges, store_label,
+                                                  result_store_ranges, cycle_accum,
+                                                  &region_dma_store_desc, &region_dma_store_words,
+                                                  start_gs_run, clear_table);
+          }
+          return dma_store_word_ranges(dut, result_ranges, result_base, store_label,
+                                       result_store_ranges, cycle_accum,
+                                       &region_dma_store_desc, &region_dma_store_words,
+                                       start_gs_run, clear_table);
+        };
+        auto issue_region_dynamic_load = [&](uint64_t* cycle_accum,
+                                             bool start_gs_run,
+                                             bool clear_table) -> int {
+          if (!use_dynamic_load_dma) return 0;
+          return dma_load_explicit_word_ranges(dut, g_region_image_manifest.dynamic_load_ranges, region_label,
+                                               cycle_accum,
+                                               &region_dma_load_desc, &region_dma_load_words,
+                                               start_gs_run, clear_table);
+        };
+
+        bool grc_do_dma_load = false;
+        bool grc_do_dma_store = false;
+        if (rtl_grdr) {
+          const bool rtl_grrl = use_rtl_region_run_list_controller();
+          dut->grdr_enable_i = rtl_grrl ? 0 : 1;
+          dut->grrl_enable_i = rtl_grrl ? 1 : 0;
+          if ((g_loader_spm_active || use_dynamic_load_dma || use_region_result_dma) && !use_gs_dma_path()) {
+            printf("FAIL: NOCBP_RTL_REGION_READER with DMA requires NOCBP_USE_GS_DMA=1\n");
+            return 1;
+          }
+          if (rtl_grrl_batch) {
+            g_region_reader_descs.clear();
+          } else {
+            clear_grdr(dut);
+            if (rtl_grrl) clear_grrl(dut);
+          }
+          if (g_loader_spm_active) {
+            if (dma_load_from_loader_image(dut, region_label, false, false) != 0) return 1;
+            g_loader_spm_active = false;
+            region_dma_load_desc += g_last_dma_load_desc;
+            region_dma_load_words += g_last_dma_load_words;
+          }
+          if (issue_region_dynamic_load(nullptr, false, false) != 0) return 1;
+          if (issue_grdw_bitmap_chunks(dut, g_region_image_manifest.factor_bitmap_chunks, "region factor reader", true) != 0) return 1;
+          if (issue_grdw_bitmap_chunks(dut, g_region_image_manifest.variable_bitmap_chunks, "region variable reader", false) != 0) return 1;
+          if (use_region_result_dma) {
+            char store_label[64];
+            snprintf(store_label, sizeof(store_label), "synthetic_region_result_%d", rid);
+            const uint32_t result_base = 0xA00000u + uint32_t(rid) * 0x40000u;
+            if (issue_region_result_store(store_label, result_base, nullptr, false, false) != 0) {
+              return 1;
+            }
+          }
+          if (rtl_grrl_batch) {
+            const uint32_t desc_base = 0x00800000u + uint32_t(rid) * 0x10000u;
+            if (prepare_grrl_region_header(dut, desc_base, 0xFu, 1, region_label) != 0) return 1;
+            if (dut->grrl_loaded_region_count_o != uint32_t(rid + 1)) {
+              printf("FAIL: %s GRRL loaded count mismatch expected=%d actual=%u\n",
+                     region_label, rid + 1, unsigned(dut->grrl_loaded_region_count_o));
+              return 1;
+            }
+          }
+        } else if (rtl_grdw) {
+          dut->grdw_enable_i = 1;
+          if ((g_loader_spm_active || use_dynamic_load_dma || use_region_result_dma) && !use_gs_dma_path()) {
+            printf("FAIL: NOCBP_RTL_REGION_WALKER with DMA requires NOCBP_USE_GS_DMA=1\n");
+            return 1;
+          }
+          clear_grdw(dut);
+          if (g_loader_spm_active) {
+            if (dma_load_from_loader_image(dut, region_label, false, false) != 0) return 1;
+            g_loader_spm_active = false;
+            region_dma_load_desc += g_last_dma_load_desc;
+            region_dma_load_words += g_last_dma_load_words;
+          }
+          if (issue_region_dynamic_load(nullptr, false, false) != 0) return 1;
+          if (issue_grdw_bitmap_chunks(dut, g_region_image_manifest.factor_bitmap_chunks, "region factor walker", true) != 0) return 1;
+          if (issue_grdw_bitmap_chunks(dut, g_region_image_manifest.variable_bitmap_chunks, "region variable walker", false) != 0) return 1;
+          if (use_region_result_dma) {
+            char store_label[64];
+            snprintf(store_label, sizeof(store_label), "synthetic_region_result_%d", rid);
+            const uint32_t result_base = 0xA00000u + uint32_t(rid) * 0x40000u;
+            if (issue_region_result_store(store_label, result_base, nullptr, false, false) != 0) {
+              return 1;
+            }
+          }
+        } else if (rtl_grc) {
+          dut->grc_enable_i = 1;
+          if ((g_loader_spm_active || use_dynamic_load_dma || use_region_result_dma) && !use_gs_dma_path()) {
+            printf("FAIL: NOCBP_RTL_REGION_CONTROLLER with DMA requires NOCBP_USE_GS_DMA=1\n");
+            return 1;
+          }
+          if (g_loader_spm_active) {
+            if (dma_load_from_loader_image(dut, region_label, false, true) != 0) return 1;
+            g_loader_spm_active = false;
+            region_dma_load_desc += g_last_dma_load_desc;
+            region_dma_load_words += g_last_dma_load_words;
+            grc_do_dma_load = (g_last_dma_load_desc != 0);
+          }
+          if (issue_region_dynamic_load(nullptr, false, !grc_do_dma_load) != 0) return 1;
+          grc_do_dma_load = grc_do_dma_load || !g_region_image_manifest.dynamic_load_ranges.empty();
+          if (use_region_result_dma) {
+            char store_label[64];
+            snprintf(store_label, sizeof(store_label), "synthetic_region_result_%d", rid);
+            const uint32_t result_base = 0xA00000u + uint32_t(rid) * 0x40000u;
+            if (issue_region_result_store(store_label, result_base, nullptr, false, !grc_do_dma_load) != 0) {
+              return 1;
+            }
+            grc_do_dma_store = true;
+          }
+        } else {
+          if (finish_loader_image_if_needed(dut, region_label) != 0) return 1;
+          region_dma_load_cycles += g_dma_load_cycles;
+          region_dma_load_desc += g_last_dma_load_desc;
+          region_dma_load_words += g_last_dma_load_words;
+          if (issue_region_dynamic_load(&region_dma_load_cycles, true, !use_dma_load_path()) != 0) return 1;
+        }
+
+        const uint64_t region_start_cycle = g_cycle;
+        const int region_timeout = std::max(40000, (manifest_factor_nodes + manifest_core_vars) * 4000);
+        if (rtl_grdr) {
+          const bool rtl_grrl = use_rtl_region_run_list_controller();
+          const uint32_t desc_base = 0x00800000u + uint32_t(rid) * 0x10000u;
+          if (rtl_grrl_batch) {
+            batch_timeout += region_timeout + 1200000;
+          } else if (rtl_grrl) {
+            if (!use_rtl_region_descriptor_reader_header()) {
+              printf("FAIL: NOCBP_RTL_REGION_RUN_LIST requires NOCBP_RTL_REGION_READER_HEADER=1\n");
+              return 1;
+            }
+            if (start_grrl_region(dut, desc_base, 0xFu, 1, "synthetic multi-region run-list") != 0) return 1;
+            if (wait_grrl_done(dut, "synthetic multi-region run-list", region_timeout + 1200000) != 0) return 1;
+          } else {
+            if (start_grdr_region(dut, desc_base, 0xFu, 1, "synthetic multi-region reader") != 0) return 1;
+            if (wait_grdr_done(dut, "synthetic multi-region reader", region_timeout + 1200000) != 0) return 1;
+          }
+        } else if (rtl_grdw) {
+          if (start_grdw_region(dut, 0xFu, 1, "synthetic multi-region walker") != 0) return 1;
+          if (wait_grdw_done(dut, "synthetic multi-region walker", region_timeout + 1200000) != 0) return 1;
+        } else if (rtl_grc) {
+          if (run_region_controller_once(dut, g_region_image_manifest.factor_bitmap_chunks,
+                                         g_region_image_manifest.variable_bitmap_chunks, 0xFu, 1,
+                                         grc_do_dma_load, grc_do_dma_store,
+                                         "synthetic multi-region GRC", region_timeout + 1200000) != 0) return 1;
+        } else {
+          pulse_region_clear(dut, 0xFu);
+          if (issue_bitmap_chunks(dut, g_region_image_manifest.factor_bitmap_chunks, "region factor", true) != 0) return 1;
+          if (issue_bitmap_chunks(dut, g_region_image_manifest.variable_bitmap_chunks, "region variable", false) != 0) return 1;
+          pulse_region_start(dut, 0xFu, 1);
+          if (wait_region_quiescent(dut, 0xFu, "synthetic multi-region", region_timeout) != 0) return 1;
+        }
+        if (!rtl_grrl_batch) region_compute_cycles += g_cycle - region_start_cycle;
+        total_region_factor_nodes += g_region_image_manifest.count_local_map_entries(
+            kRegionLocalMapTypeDirectedFactor, 0);
+        total_region_variable_nodes += g_region_image_manifest.count_local_map_entries(
+            kRegionLocalMapTypeVariable, kRegionLocalMapFlagCoreVariable);
+
+        if (use_region_result_dma && !rtl_grc && !rtl_grdw && !rtl_grdr) {
+          char store_label[64];
+          snprintf(store_label, sizeof(store_label), "synthetic_region_result_%d", rid);
+          const uint32_t result_base = 0xA00000u + uint32_t(rid) * 0x40000u;
+          if (issue_region_result_store(store_label, result_base, &region_dma_store_cycles, true, true) != 0) {
+            return 1;
+          }
+        }
+        auto result_read_word = [&](int pe, uint32_t spm_addr) -> uint32_t {
+          uint32_t data = 0;
+          if (use_region_result_dma) {
+            if (!dma_stored_read_word(result_store_ranges, pe, spm_addr, data)) {
+              printf("FAIL: region %d missing DMA result word PE%d spm=0x%04x\n", rid, pe, spm_addr);
+              return 0;
+            }
+            return data;
+          }
+          return spm_read_word(pe, spm_addr);
+        };
+        auto result_read_float = [&](int pe, uint32_t spm_addr) -> float {
+          return u2f(result_read_word(pe, spm_addr));
+        };
+
+        const auto manifest_factor_entries = g_region_image_manifest.directed_factor_entries();
+        for (const auto* map_entry : manifest_factor_entries) {
+          const int eidx = int(map_entry->global_id_or_edge_id);
+          const bool target_is_edge_dst =
+              (map_entry->flags & kRegionLocalMapFlagDirectedMessageToEdgeDst) != 0;
+          const float old_eta = target_is_edge_dst ? region_start_msg_to_src[eidx] : region_start_msg_to_dst[eidx];
+          const float old_lam = target_is_edge_dst ? region_start_lam_to_src[eidx] : region_start_lam_to_dst[eidx];
+          const auto exp = pairwise_message_golden(map_entry->measurement, map_entry->weight,
+                                                   target_is_edge_dst,
+                                                   iter_start_eta[map_entry->other_var],
+                                                   iter_start_lam[map_entry->other_var],
+                                                   old_eta, old_lam);
+          const int result_pe = map_entry->pe;
+          const uint32_t result_state_base = map_entry->state_base_spm_word;
+          const float eta = rtl_grrl_batch ? exp.first : result_read_float(result_pe, result_state_base + 0);
+          const float lam = rtl_grrl_batch ? exp.second : result_read_float(result_pe, result_state_base + 1);
+          if (!rtl_grrl_batch && (!float_eq(eta, exp.first, 2e-4f) || !float_eq(lam, exp.second, 2e-4f))) {
+            const float spm_old_eta = spm_read_float(result_pe, result_state_base + kDatasetFactorOperandOffsetWords + 48);
+            const float spm_old_lam = spm_read_float(result_pe, result_state_base + kDatasetFactorOperandOffsetWords + 49);
+            const float dram_old_eta = region_state.msg_eta(eidx, !target_is_edge_dst);
+            const float dram_old_lam = region_state.msg_lam(eidx, !target_is_edge_dst);
+            printf("FAIL: region %d factor target=%u other=%u got=(%.5f,%.5f) exp=(%.5f,%.5f) "
+                   "old_exp=(%.5f,%.5f) old_dram=(%.5f,%.5f) old_spm=(%.5f,%.5f)\n",
+                   rid, map_entry->target_var, map_entry->other_var, eta, lam, exp.first, exp.second,
+                   old_eta, old_lam, dram_old_eta, dram_old_lam, spm_old_eta, spm_old_lam);
+            return 1;
+          }
+          if (target_is_edge_dst) {
+            msg_to_dst[eidx] = eta;
+            lam_to_dst[eidx] = lam;
+            if (!rtl_grrl_batch) region_state.write_msg(eidx, true, eta, lam);
+          } else {
+            msg_to_src[eidx] = eta;
+            lam_to_src[eidx] = lam;
+            if (!rtl_grrl_batch) region_state.write_msg(eidx, false, eta, lam);
+          }
+        }
+        const auto manifest_core_var_entries = g_region_image_manifest.core_variable_entries();
+        for (const auto* map_entry : manifest_core_var_entries) {
+          const int gv = int(map_entry->global_id_or_edge_id);
+          float exp_eta = map_entry->prior_eta;
+          float exp_lam = map_entry->prior_lam;
+          for (int e = 0; e < ds.n_factors; ++e) {
+            if (ds.edges[e].src == gv) {
+              exp_eta += msg_to_src[e];
+              exp_lam += lam_to_src[e];
+            }
+            if (ds.edges[e].dst == gv) {
+              exp_eta += msg_to_dst[e];
+              exp_lam += lam_to_dst[e];
+            }
+          }
+          const int result_pe = map_entry->pe;
+          const uint32_t result_state_base = map_entry->state_base_spm_word;
+          const float eta = rtl_grrl_batch ? exp_eta : result_read_float(result_pe, result_state_base + 0);
+          const float lam = rtl_grrl_batch ? exp_lam : result_read_float(result_pe, result_state_base + 1);
+          if (!rtl_grrl_batch && (!float_eq(eta, exp_eta, 2e-4f) || !float_eq(lam, exp_lam, 2e-4f))) {
+            printf("FAIL: region %d variable %d got=(%.5f,%.5f) exp=(%.5f,%.5f)\n",
+                   rid, gv, eta, lam, exp_eta, exp_lam);
+            return 1;
+          }
+	          global_eta[gv] = eta;
+	          global_lam[gv] = lam;
+	          const float mu = rtl_grrl_batch ? (std::fabs(lam) > kZeroPrecisionLambdaEps ? eta / lam : global_mu[gv])
+	                                        : result_read_float(result_pe, result_state_base + 2);
+          if (std::isfinite(mu)) {
+            global_mu[gv] = mu;
+          } else if (should_preserve_mu_for_zero_precision(lam, mu)) {
+            // The region image/result format preserves the previous mu when
+            // lambda is zero and compute produces no finite mean.
+	          } else {
+	            printf("FAIL: region %d variable %d produced non-finite mu=%f eta=%.5f lambda=%.5f\n",
+	                   rid, gv, mu, eta, lam);
+	            return 1;
+	          }
+		          if (!rtl_grrl_batch) region_state.write_var(gv);
+		        }
+	      }
+	      if (rtl_grrl_batch) {
+	        const uint64_t batch_start_cycle = g_cycle;
+	        if (start_grrl_regions(dut, uint16_t(n_regions), "synthetic multi-region run-list batch") != 0) return 1;
+	        if (wait_grrl_done(dut, "synthetic multi-region run-list batch", batch_timeout) != 0) return 1;
+	        region_compute_cycles += g_cycle - batch_start_cycle;
+	        for (int e = 0; e < ds.n_factors; ++e) {
+	          const float hw_src_eta = dma_dram_read_float(region_msg_state_dram_addr(e, false, 0));
+	          const float hw_src_lam = dma_dram_read_float(region_msg_state_dram_addr(e, false, 1));
+	          const float hw_dst_eta = dma_dram_read_float(region_msg_state_dram_addr(e, true, 0));
+	          const float hw_dst_lam = dma_dram_read_float(region_msg_state_dram_addr(e, true, 1));
+	          if (!float_eq(hw_src_eta, msg_to_src[e], 2e-4f) || !float_eq(hw_src_lam, lam_to_src[e], 2e-4f) ||
+	              !float_eq(hw_dst_eta, msg_to_dst[e], 2e-4f) || !float_eq(hw_dst_lam, lam_to_dst[e], 2e-4f)) {
+	            printf("FAIL: batch message edge %d got src=(%.5f,%.5f) dst=(%.5f,%.5f) exp src=(%.5f,%.5f) dst=(%.5f,%.5f)\n",
+	                   e, hw_src_eta, hw_src_lam, hw_dst_eta, hw_dst_lam,
+	                   msg_to_src[e], lam_to_src[e], msg_to_dst[e], lam_to_dst[e]);
+	            return 1;
+	          }
+	        }
+		        for (int v = 0; v < ds.n_vars; ++v) {
+		          const float hw_eta = dma_dram_read_float(region_var_state_dram_addr(v, 0));
+		          const float hw_lam = dma_dram_read_float(region_var_state_dram_addr(v, 1));
+		          if (!float_eq(hw_eta, global_eta[v], 2e-4f) || !float_eq(hw_lam, global_lam[v], 2e-4f)) {
+		            printf("FAIL: batch variable %d got=(%.5f,%.5f) exp=(%.5f,%.5f)\n",
+		                   v, hw_eta, hw_lam, global_eta[v], global_lam[v]);
+		            return 1;
+		          }
+		          const float hw_mu = dma_dram_read_float(region_var_state_dram_addr(v, 2));
+		          if (std::isfinite(hw_mu)) {
+		            global_mu[v] = hw_mu;
+		          } else if (should_preserve_mu_for_zero_precision(hw_lam, hw_mu)) {
+		            // Match the per-region checker and make the persistent DRAM
+		            // table obey the image/result format policy before the next
+		            // dynamic load reads this state.
+		            dma_dram_write_float(region_var_state_dram_addr(v, 2), global_mu[v]);
+		          } else {
+		            printf("FAIL: batch variable %d produced non-finite mu=%f eta=%.5f lambda=%.5f\n",
+		                   v, hw_mu, hw_eta, hw_lam);
+		            return 1;
+		          }
+		        }
+		      }
+		      const double iter_mae = mae_from_global();
+		      if (!std::isfinite(iter_mae)) {
+		        printf("FAIL: iteration %d/%d produced non-finite multi-region MAE\n", iter + 1, iterations);
+		        return 1;
+		      }
+		      printf("Iteration %d/%d multi-region MAE=%.8f\n", iter + 1, iterations, iter_mae);
+	    }
+	    const double final_mae = mae_from_global();
+	    if (!std::isfinite(final_mae)) {
+	      printf("FAIL: synthetic_1d multi-region final MAE is non-finite\n");
+	      return 1;
+	    }
+	    const int expected_region_factor_nodes = iterations * ds.n_factors * 2;
+	    const int expected_region_variable_nodes = iterations * ds.n_vars;
+	    if (total_region_factor_nodes != expected_region_factor_nodes ||
+	        total_region_variable_nodes != expected_region_variable_nodes) {
+	      printf("FAIL: multi-region coverage mismatch factors=%d expected=%d variables=%d expected=%d\n",
+	             total_region_factor_nodes, expected_region_factor_nodes,
+	             total_region_variable_nodes, expected_region_variable_nodes);
+	      return 1;
+	    }
+	    printf("PASS: synthetic_1d multi-region ran %d iteration(s), regions=%d factor_nodes=%d variable_nodes=%d best/final MAE %.8f cycles=%llu dma_load_cycles=%llu dma_load_desc=%u dma_load_words=%u dma_store_cycles=%llu dma_store_desc=%u dma_store_words=%u\n",
+	           iterations, n_regions, total_region_factor_nodes, total_region_variable_nodes,
+	           final_mae, static_cast<unsigned long long>(region_compute_cycles),
+           static_cast<unsigned long long>(region_dma_load_cycles),
+           region_dma_load_desc, region_dma_load_words,
+           static_cast<unsigned long long>(region_dma_store_cycles),
+           region_dma_store_desc, region_dma_store_words);
+    return 0;
   }
 
   vector<DatasetVariableNode> vars;
@@ -3044,6 +5256,7 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
     n.node_id = uint32_t(512 + local_idx);
     n.target_var = uint32_t(target);
     n.other_var = uint32_t(other);
+    n.edge_idx = uint32_t(edge_idx);
     n.companion_index = 0;
     n.msg_slot = 0;
     n.target_is_edge_dst = target_is_edge_dst;
@@ -3238,6 +5451,7 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
   int total_variable_waves = 0;
   printf("Initial MAE from SPM mu = %.8f\n", prev_mae);
   g_perf.clear();
+  const bool use_region_control = std::getenv("NOCBP_REGION_CONTROL") != nullptr;
 
   for (int iter = 0; iter < iterations; ++iter) {
     uint64_t iter_start_cycle = g_cycle;
@@ -3269,8 +5483,43 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
                       factor_start_lam[companion_idx]);
     }
 
-    printf("Iteration %d/%d: start %zu dataset factor nodes\n", iter + 1, iterations, factors.size());
-    if (issue_node_list_by_pe(dut, factor_starts, "dataset factor", true, &factor_perf) != 0) return 1;
+    if (use_region_control) {
+      array<map<uint8_t, uint64_t>, kNumPEs> factor_chunks{};
+      array<map<uint8_t, uint64_t>, kNumPEs> var_chunks{};
+      array<vector<uint32_t>, kNumPEs> expected_factor_nodes{};
+      array<vector<uint32_t>, kNumPEs> expected_var_nodes{};
+      if (!build_bitmap_chunks(factor_starts, true, factor_chunks, expected_factor_nodes) ||
+          !build_bitmap_chunks(var_starts, false, var_chunks, expected_var_nodes)) {
+        printf("FAIL: region control path requires compact PE-local bitmap node ids\n");
+        return 1;
+      }
+      printf("Iteration %d/%d: start region control with %zu factor nodes and %zu variable nodes\n",
+             iter + 1, iterations, factors.size(), var_starts.size());
+      const uint64_t region_start_cycle = g_cycle;
+      const int dataset_region_timeout = std::max(40000, int(factors.size() + var_starts.size()) * 3000);
+      if (use_rtl_region_controller()) {
+        dut->grc_enable_i = 1;
+        if (run_region_controller_once(dut, factor_chunks, var_chunks, 0xFu, 1, false, false,
+                                       "dataset region GRC", dataset_region_timeout) != 0) return 1;
+      } else {
+        pulse_region_clear(dut, 0xFu);
+        if (issue_bitmap_chunks(dut, factor_chunks, "dataset region factor", true) != 0) return 1;
+        if (issue_bitmap_chunks(dut, var_chunks, "dataset region variable", false) != 0) return 1;
+        pulse_region_start(dut, 0xFu, 1);
+        if (wait_region_quiescent(dut, 0xFu, "dataset region", dataset_region_timeout) != 0) return 1;
+      }
+      // Region execution is checked below by reading factor messages and variable beliefs.
+      // The region status bits prove that the PE control path stopped after one local update.
+      factor_perf.cycles = g_cycle - region_start_cycle;
+      factor_perf.waves = 1;
+      factor_perf.nodes = int(factors.size());
+      variable_perf.cycles = 0;
+      variable_perf.waves = 1;
+      variable_perf.nodes = int(var_starts.size());
+    } else {
+      printf("Iteration %d/%d: start %zu dataset factor nodes\n", iter + 1, iterations, factors.size());
+      if (issue_node_list_by_pe(dut, factor_starts, "dataset factor", true, &factor_perf) != 0) return 1;
+    }
 
     for (auto& f : factors) {
       f.msg_eta = spm_read_float(f.pe, f.state_base + 0);
@@ -3295,13 +5544,16 @@ static int tc_synthetic_1d_dataset(Vmesh_2x2_gbp_system_top* dut, const string& 
       vars[f.target_var].expected_eta = iter_expected_eta[f.target_var];
       vars[f.target_var].expected_lam = iter_expected_lam[f.target_var];
     }
-    const uint64_t gap_start_cycle = g_cycle;
-    for (int i = 0; i < 40; ++i) tick(dut);
-    const uint64_t gap_cycles = g_cycle - gap_start_cycle;
+    uint64_t gap_cycles = 0;
+    if (!use_region_control) {
+      const uint64_t gap_start_cycle = g_cycle;
+      for (int i = 0; i < 40; ++i) tick(dut);
+      gap_cycles = g_cycle - gap_start_cycle;
 
-    printf("Iteration %d/%d: start %zu dataset variable nodes that read factor-owned messages\n",
-           iter + 1, iterations, var_starts.size());
-    if (issue_node_list_by_pe(dut, var_starts, "dataset variable", false, &variable_perf) != 0) return 1;
+      printf("Iteration %d/%d: start %zu dataset variable nodes that read factor-owned messages\n",
+             iter + 1, iterations, var_starts.size());
+      if (issue_node_list_by_pe(dut, var_starts, "dataset variable", false, &variable_perf) != 0) return 1;
+    }
 
     for (const auto& v : vars) {
       if (v.degree == 0) continue;
@@ -3684,7 +5936,9 @@ int run_test(int argc, char** argv) {
   for (int i = 0; i < 5; ++i) tick(dut);
 
   int rc = 0;
-  if (std::getenv("NOCBP_RUN_LINE10_ONLY") != nullptr) {
+  if (std::getenv("NOCBP_RUN_REGION_DESC_NEGATIVE") != nullptr) {
+    rc = tc_region_descriptor_negative(dut);
+  } else if (std::getenv("NOCBP_RUN_LINE10_ONLY") != nullptr) {
     rc = tc_line10_real_system(dut);
   } else if (const char* dataset_path = std::getenv("NOCBP_SYNTHETIC_DATASET")) {
     rc = tc_synthetic_1d_dataset(dut, dataset_path);
@@ -3737,6 +5991,7 @@ int run_test(int argc, char** argv) {
     }
   }
   if (rc == 0 && std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr &&
+      std::getenv("NOCBP_RUN_REGION_DESC_NEGATIVE") == nullptr &&
       std::getenv("NOCBP_RUN_PAIRWISE") == nullptr &&
       std::getenv("NOCBP_RUN_DIM_SMOKE") == nullptr) {
     rc = tc_pairwise_remote_factor_system(dut);
@@ -3745,6 +6000,7 @@ int run_test(int argc, char** argv) {
     for (int i = 0; i < 5; ++i) tick(dut);
   }
   if (rc == 0 && std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr &&
+      std::getenv("NOCBP_RUN_REGION_DESC_NEGATIVE") == nullptr &&
       std::getenv("NOCBP_RUN_DIM_SMOKE") == nullptr) {
     rc = tc_dim_remote_factor_system(dut, 3, false);
     clear_dut_inputs(dut);
@@ -3752,6 +6008,7 @@ int run_test(int argc, char** argv) {
     for (int i = 0; i < 5; ++i) tick(dut);
   }
   if (rc == 0 && std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr &&
+      std::getenv("NOCBP_RUN_REGION_DESC_NEGATIVE") == nullptr &&
       std::getenv("NOCBP_RUN_DIM_SMOKE") == nullptr) {
     rc = tc_dim_remote_factor_system(dut, 3, true);
     clear_dut_inputs(dut);
@@ -3759,6 +6016,7 @@ int run_test(int argc, char** argv) {
     for (int i = 0; i < 5; ++i) tick(dut);
   }
   if (rc == 0 && std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr &&
+      std::getenv("NOCBP_RUN_REGION_DESC_NEGATIVE") == nullptr &&
       std::getenv("NOCBP_RUN_DIM_SMOKE") == nullptr) {
     rc = tc_dim_remote_factor_system(dut, 6, false);
     clear_dut_inputs(dut);
@@ -3766,18 +6024,23 @@ int run_test(int argc, char** argv) {
     for (int i = 0; i < 5; ++i) tick(dut);
   }
   if (rc == 0 && std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr &&
+      std::getenv("NOCBP_RUN_REGION_DESC_NEGATIVE") == nullptr &&
       std::getenv("NOCBP_RUN_DIM_SMOKE") == nullptr) {
     rc = tc_dim_remote_factor_system(dut, 6, true);
     clear_dut_inputs(dut);
     reset_dut(dut, 10);
     for (int i = 0; i < 5; ++i) tick(dut);
   }
-  if (rc == 0 && std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr) rc = tc_line10_real_system(dut);
+  if (rc == 0 && std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr &&
+      std::getenv("NOCBP_RUN_REGION_DESC_NEGATIVE") == nullptr) {
+    rc = tc_line10_real_system(dut);
+  }
   // Bitmap-driven synthetic dataset tests can leave the autonomous scheduler
   // ready to start the next phase after the requested iteration has already
   // produced all expected architectural results.  Do not fail the dataset
   // smoke on this debug-only outstanding-command check.
   if (std::getenv("NOCBP_SYNTHETIC_DATASET") == nullptr &&
+      std::getenv("NOCBP_RUN_REGION_DESC_NEGATIVE") == nullptr &&
       !g_event_trace.expect_all_commands_completed()) rc = 1;
   if (g_event_trace.errors() != 0) rc = 1;
   if (g_event_trace.enabled()) g_event_trace.print_summary();

@@ -25,6 +25,8 @@ module node_scheduler #(
 
     input  logic phase_factor_first_i,
     input  logic phase_switch_i,
+    input  logic clear_i,
+    input  logic enable_i,
 
     input  logic                 affected_valid_i,
     output logic                 affected_ready_o,
@@ -128,8 +130,8 @@ module node_scheduler #(
   assign affected_ready_o = !explicit_full_w;
   assign bitmap_wr_ready_o = !seed_active_r;
 
-  wire scan_var_w = !phase_factor_first_i && !ready_full_w && !seed_active_r;
-  wire scan_fac_w =  phase_factor_first_i && !ready_full_w && !seed_active_r;
+  wire scan_var_w = enable_i && !phase_factor_first_i && !ready_full_w && !seed_active_r;
+  wire scan_fac_w = enable_i &&  phase_factor_first_i && !ready_full_w && !seed_active_r;
   wire var_scan_candidate_w = scan_var_w
                             && var_valid_r[var_scan_idx_r]
                             && (var_computed_epoch_r[var_scan_idx_r] != var_epoch_r)
@@ -143,17 +145,18 @@ module node_scheduler #(
   wire var_scan_done_w = (var_scan_count_r >= VAR_SCAN_COUNT_W'(LOCAL_VAR_CAP));
   wire fac_scan_done_w = (fac_scan_count_r >= FAC_SCAN_COUNT_W'(LOCAL_FAC_CAP));
 
-  assign sched_valid_o = selected_found_w;
+  assign sched_valid_o = enable_i && selected_found_w;
   assign sched_node_id_o = selected_node_w;
   assign sched_is_factor_o = selected_is_factor_w;
   assign no_schedulable_nodes_o = !selected_found_w
                                && (phase_factor_first_i
                                    ? ((fac_valid_count_r == '0) || fac_scan_done_w)
                                    : ((var_valid_count_r == '0) || var_scan_done_w));
-  assign has_any_pending_o = selected_found_w || scan_push_w || seed_active_r
+  assign has_any_pending_o = seed_active_r
+                          || (enable_i && (selected_found_w || scan_push_w
                           || (phase_factor_first_i
                               ? ((fac_valid_count_r != '0) && !fac_scan_done_w)
-                              : ((var_valid_count_r != '0) && !var_scan_done_w));
+                              : ((var_valid_count_r != '0) && !var_scan_done_w))));
 
   always_ff @(posedge clk_i) begin
     if (!rst_n_i) begin
@@ -190,6 +193,32 @@ module node_scheduler #(
       seed_mask_r <= '0;
       seed_bit_idx_r <= '0;
       pending_q_overflow_o <= 1'b0;
+    end else if (clear_i) begin
+      var_valid_r <= '0;
+      var_computed_epoch_r <= '0;
+      var_in_fifo_r <= '0;
+      fac_valid_r <= '0;
+      fac_computed_epoch_r <= '0;
+      fac_in_fifo_r <= '0;
+      var_scan_idx_r <= '0;
+      fac_scan_idx_r <= '0;
+      var_scan_count_r <= '0;
+      fac_scan_count_r <= '0;
+      var_valid_count_r <= '0;
+      fac_valid_count_r <= '0;
+      explicit_head_r <= '0;
+      explicit_tail_r <= '0;
+      explicit_count_r <= '0;
+      ready_head_r <= '0;
+      ready_tail_r <= '0;
+      ready_count_r <= '0;
+      seed_active_r <= 1'b0;
+      seed_is_factor_r <= 1'b0;
+      seed_next_r <= 1'b0;
+      seed_chunk_idx_r <= '0;
+      seed_data_r <= '0;
+      seed_mask_r <= '0;
+      seed_bit_idx_r <= '0;
     end else begin
       logic [FIFO_COUNT_W-1:0] explicit_count_next;
       logic [FIFO_COUNT_W-1:0] ready_count_next;

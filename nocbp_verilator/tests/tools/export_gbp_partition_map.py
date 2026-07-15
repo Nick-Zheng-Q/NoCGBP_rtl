@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -10,7 +11,20 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[3]
-SIM_SRC = ROOT / "nocbp_simulator"
+
+
+def resolve_sim_src() -> Path:
+    candidates = [
+        ROOT / "nocbp_simulator",
+        ROOT / "../simulator/src",
+    ]
+    for candidate in candidates:
+        if (candidate / "gbp" / "BAFactorGraph.cpp").is_file():
+            return candidate.resolve()
+    return candidates[0]
+
+
+SIM_SRC = resolve_sim_src()
 SCOTCH_HELPER_BASENAME = "gbp_partition_scotch_ref_bin"
 BA_WORKLOAD_TOKEN = "bal_fr1desk_small"
 BA_DATASET_REL_PATH = "data/fr1desk_small.txt"
@@ -134,13 +148,111 @@ def resolve_ba_dataset(dataset_arg: str) -> Path:
     candidate_path = candidate if candidate.is_absolute() else (ROOT / candidate)
     resolved = candidate_path.resolve()
 
+    allow_local_fallback = os.environ.get("NOCBP_BA_DATASET_ALLOW_LOCAL_FALLBACK") is not None
     if resolved != expected_path:
-        raise ValueError(
-            f"BA scope is locked to dataset '{BA_DATASET_REL_PATH}' (resolved: {expected_path}); got '{dataset_arg}'"
-        )
+        if not allow_local_fallback:
+            raise ValueError(
+                f"BA scope is locked to dataset '{BA_DATASET_REL_PATH}' (resolved: {expected_path}); got '{dataset_arg}'"
+            )
+        allowed_fallbacks = [
+            (ROOT / "../simulator/data/fr1desk_small.txt").resolve(),
+            (ROOT / "../algorithm/data/fr1desk_small.txt").resolve(),
+        ]
+        if resolved not in allowed_fallbacks:
+            raise ValueError(
+                "BA local dataset fallback only allows ../simulator/data/fr1desk_small.txt "
+                f"or ../algorithm/data/fr1desk_small.txt; got '{dataset_arg}'"
+            )
     if not resolved.is_file():
         raise FileNotFoundError(f"BA dataset file not found: {resolved}")
     return resolved
+
+
+def tokenize_bal_txt(dataset_path: Path) -> list[str]:
+    tokens: list[str] = []
+    with dataset_path.open("r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            tokens.extend(line.split())
+    return tokens
+
+
+def parse_ba_bal_metadata(dataset_path: Path) -> dict[str, object]:
+    tokens = tokenize_bal_txt(dataset_path)
+    if len(tokens) < 3:
+        raise ValueError(f"Invalid BAL dataset header: {dataset_path}")
+    n_cameras = int(tokens[0])
+    n_landmarks = int(tokens[1])
+    n_observations = int(tokens[2])
+    intrinsics_token_count = 4
+    obs_token_count = n_observations * 4
+    obs_start = 3 + intrinsics_token_count
+    if len(tokens) < obs_start + obs_token_count:
+        raise ValueError(f"Invalid BAL dataset observation section: {dataset_path}")
+
+    raw_observations: list[tuple[int, int, float, float]] = []
+    idx = obs_start
+    for _ in range(n_observations):
+        cam_id = int(tokens[idx])
+        lmk_id = int(tokens[idx + 1])
+        pixel_u = float(tokens[idx + 2])
+        pixel_v = float(tokens[idx + 3])
+        idx += 4
+        if cam_id < 0 or cam_id >= n_cameras:
+            raise ValueError(f"Invalid camera id {cam_id} in {dataset_path}")
+        if lmk_id < 0 or lmk_id >= n_landmarks:
+            raise ValueError(f"Invalid landmark id {lmk_id} in {dataset_path}")
+        raw_observations.append((cam_id, lmk_id, pixel_u, pixel_v))
+
+    factor_observations: list[dict[str, object]] = []
+    factor_id = 0
+    for cam_id in range(n_cameras):
+        for obs_cam_id, lmk_id, pixel_u, pixel_v in raw_observations:
+            if obs_cam_id != cam_id:
+                continue
+            factor_observations.append({
+                "factor_id": factor_id,
+                "camera_id": cam_id,
+                "landmark_id": lmk_id,
+                "camera_var_id": cam_id,
+                "landmark_var_id": n_cameras + lmk_id,
+                "pixel_u": pixel_u,
+                "pixel_v": pixel_v,
+            })
+            factor_id += 1
+
+    variable_kinds = ["camera"] * n_cameras + ["landmark"] * n_landmarks
+    return {
+        "n_cameras": n_cameras,
+        "n_landmarks": n_landmarks,
+        "n_observations": n_observations,
+        "camera_var_base": 0,
+        "landmark_var_base": n_cameras,
+        "variable_kinds": variable_kinds,
+        "factor_observations": factor_observations,
+    }
+
+
+def build_ba_structure_from_bal_txt(dataset_path: Path) -> tuple[int, int, list[tuple[int, int]]]:
+    metadata = parse_ba_bal_metadata(dataset_path)
+    n_cameras = int(metadata["n_cameras"])
+    n_landmarks = int(metadata["n_landmarks"])
+    factor_observations = metadata["factor_observations"]
+    if not isinstance(factor_observations, list):
+        raise TypeError("factor_observations must be a list")
+
+    factor_var_edges: list[tuple[int, int]] = []
+    for obs in factor_observations:
+        if not isinstance(obs, dict):
+            raise TypeError("factor observation must be a dict")
+        factor_id = int(obs["factor_id"])
+        camera_var_id = int(obs["camera_var_id"])
+        landmark_var_id = int(obs["landmark_var_id"])
+        factor_var_edges.append((factor_id, camera_var_id))
+        factor_var_edges.append((factor_id, landmark_var_id))
+    return len(factor_observations), n_cameras + n_landmarks, factor_var_edges
 
 
 def build_ba_structure_from_simulator(dataset_path: Path) -> tuple[int, int, list[tuple[int, int]]]:
@@ -234,6 +346,8 @@ int main(int argc, char **argv) {
 
         completed = subprocess.run(compile_cmd, cwd=ROOT, check=False, text=True, capture_output=True)
         if completed.returncode != 0:
+            if os.environ.get("NOCBP_BA_DATASET_ALLOW_LOCAL_FALLBACK") is not None:
+                return build_ba_structure_from_bal_txt(dataset_path)
             raise RuntimeError(
                 "Failed to compile simulator-backed BA graph helper\n"
                 + f"stdout:\n{completed.stdout}\n"
@@ -249,6 +363,8 @@ int main(int argc, char **argv) {
         )
 
     if run_result.returncode != 0:
+        if os.environ.get("NOCBP_BA_DATASET_ALLOW_LOCAL_FALLBACK") is not None:
+            return build_ba_structure_from_bal_txt(dataset_path)
         raise RuntimeError(
             "Simulator-backed BA graph helper failed\n"
             + f"stdout:\n{run_result.stdout}\n"
@@ -483,6 +599,16 @@ int main(int argc, char **argv) {
             )
 
 
+def local_round_robin_mapping(n_fac: int, n_var: int, pes: int) -> tuple[list[list[int]], list[list[int]]]:
+    fac_mapping_table: list[list[int]] = [[] for _ in range(pes)]
+    var_mapping_table: list[list[int]] = [[] for _ in range(pes)]
+    for factor_id in range(n_fac):
+        fac_mapping_table[factor_id % pes].append(factor_id)
+    for variable_id in range(n_var):
+        var_mapping_table[variable_id % pes].append(variable_id)
+    return fac_mapping_table, var_mapping_table
+
+
 def scotch_mapping_from_simulator(
     contract: PartitionContract,
     dataset_path: str,
@@ -491,10 +617,16 @@ def scotch_mapping_from_simulator(
     lattice_cols: int,
     n_fac: int,
     n_var: int,
-) -> tuple[list[list[int]], list[list[int]]]:
+) -> tuple[list[list[int]], list[list[int]], str]:
     with tempfile.TemporaryDirectory(prefix="gbp_partition_scotch_runtime_") as td_raw:
         helper_bin = Path(td_raw) / SCOTCH_HELPER_BASENAME
-        build_scotch_helper(helper_bin)
+        try:
+            build_scotch_helper(helper_bin)
+        except RuntimeError:
+            if contract.workload == BA_WORKLOAD_TOKEN and os.environ.get("NOCBP_BA_DATASET_ALLOW_LOCAL_FALLBACK") is not None:
+                fac_mapping_table, var_mapping_table = local_round_robin_mapping(n_fac, n_var, contract.pe_count)
+                return fac_mapping_table, var_mapping_table, "local_round_robin_fallback"
+            raise
 
         completed = subprocess.run(
             [
@@ -515,6 +647,9 @@ def scotch_mapping_from_simulator(
             capture_output=True,
         )
     if completed.returncode != 0:
+        if contract.workload == BA_WORKLOAD_TOKEN and os.environ.get("NOCBP_BA_DATASET_ALLOW_LOCAL_FALLBACK") is not None:
+            fac_mapping_table, var_mapping_table = local_round_robin_mapping(n_fac, n_var, contract.pe_count)
+            return fac_mapping_table, var_mapping_table, "local_round_robin_fallback"
         raise RuntimeError(
             "Simulator-backed SCOTCH helper failed\n"
             + f"stdout:\n{completed.stdout}\n"
@@ -537,7 +672,7 @@ def scotch_mapping_from_simulator(
         if pe < 0 or pe >= contract.pe_count:
             raise ValueError(f"Invalid PE id for variable {variable_id}: {pe}")
         var_mapping_table[pe].append(variable_id)
-    return fac_mapping_table, var_mapping_table
+    return fac_mapping_table, var_mapping_table, "simulator_scotch"
 
 
 def export_partition(
@@ -567,7 +702,7 @@ def export_partition(
         fallback_used = True
         mapping_backend = "fixed_fallback"
     elif contract.partition_mode == "scotch":
-        fac_mapping_table, var_mapping_table = scotch_mapping_from_simulator(
+        fac_mapping_table, var_mapping_table, mapping_backend = scotch_mapping_from_simulator(
             contract=contract,
             dataset_path=dataset_path,
             line_nodes=line_nodes,
@@ -576,9 +711,13 @@ def export_partition(
             n_fac=n_fac,
             n_var=n_var,
         )
-        mapping_backend = "simulator_scotch"
+        fallback_used = mapping_backend != "simulator_scotch"
     else:
         raise ValueError(f"Unsupported mode: {contract.partition_mode}")
+
+    ba_metadata: dict[str, object] | None = None
+    if contract.workload == BA_WORKLOAD_TOKEN:
+        ba_metadata = parse_ba_bal_metadata(Path(dataset_path))
 
     artifact: dict[str, object] = {
         "schema_version": "1.0",
@@ -594,6 +733,7 @@ def export_partition(
             "n_fac_nodes": n_fac,
             "n_var_nodes": n_var,
             "factor_var_edges": [[factor_id, variable_id] for factor_id, variable_id in factor_var_edges],
+            **({"ba": ba_metadata} if ba_metadata is not None else {}),
         },
         "mapping_info": {
             "fallback_used": fallback_used,
@@ -688,7 +828,7 @@ def main() -> int:
     print(f"partition artifact written: {output_path}")
     print(f"mode: {mode_obj}")
     print(f"pe_count: {pes_obj} mesh: {mesh_x_obj}x{mesh_y_obj}")
-    print(f"fallback_used: {mode_obj == 'factor_variable_split'}")
+    print(f"fallback_used: {artifact['mapping_info']['fallback_used']}")
     return 0
 
 

@@ -81,34 +81,66 @@ module gbp_pe_compute_subsystem
   logic [15:0] cu_cmd_prior_nbeats;
   logic [15:0] cu_cmd_stream_stride_i;
   logic [15:0] cu_cmd_static_stride_i;
+  logic [2:0]  cu_cmd_d_o;
+
+  function automatic gbp_dim_e dof_to_dim(input logic [DOF_W-1:0] dof);
+    case (dof)
+      DOF_W'(3): dof_to_dim = DIM_3;
+      DOF_W'(6): dof_to_dim = DIM_6;
+      default:   dof_to_dim = DIM_1;
+    endcase
+  endfunction
+
+  function automatic logic [2:0] dof_to_val(input logic [DOF_W-1:0] dof);
+    case (dof)
+      DOF_W'(3): dof_to_val = 3'd3;
+      DOF_W'(6): dof_to_val = 3'd6;
+      default:   dof_to_val = 3'd1;
+    endcase
+  endfunction
+
+  function automatic logic [15:0] compact_words_for_val(input logic [2:0] dim_val);
+    case (dim_val)
+      3'd3: compact_words_for_val = 16'd9;
+      3'd6: compact_words_for_val = 16'd27;
+      default: compact_words_for_val = 16'd2;
+    endcase
+  endfunction
 
   always_comb begin
     cu_cmd.op = cmd_is_factor_i ? OP_MSG_F2V : OP_BELIEF;
 
-    case (cmd_dof_i)
-      4'd1: cu_cmd.factor_type = FACTOR_SCALAR;
-      4'd3: cu_cmd.factor_type = FACTOR_SE2;
-      4'd6: cu_cmd.factor_type = FACTOR_SE3;
-      default: cu_cmd.factor_type = FACTOR_BA;
-    endcase
-    if (!cmd_is_factor_i) cu_cmd.factor_type = FACTOR_SCALAR;
+    // Current compute-core message path uses dim_i for the produced/current
+    // message side and dim_o for the eliminated/neighbor side.  For symmetric
+    // scalar/SE2/SE3 factors this is identical to the legacy cmd_dof_i path.
+    // For BA-style factors, the factor node header carries the produced side
+    // dof and adjacency[0] carries the neighbor dof.
+    cu_cmd.dim_i = dof_to_dim(cmd_dof_i);
+    cu_cmd_d_i   = dof_to_val(cmd_dof_i);
+    if (cmd_is_factor_i && (cmd_adj_count_i != '0) && (cmd_neighbor_dofs_i[0] != '0)) begin
+      cu_cmd.dim_o = dof_to_dim(cmd_neighbor_dofs_i[0]);
+      cu_cmd_d_o   = dof_to_val(cmd_neighbor_dofs_i[0]);
+    end else begin
+      cu_cmd.dim_o = dof_to_dim(cmd_dof_i);
+      cu_cmd_d_o   = dof_to_val(cmd_dof_i);
+    end
 
-    case (cmd_dof_i)
-      4'd3: begin
-        cu_cmd.dim_i = DIM_3;
-        cu_cmd.dim_o = DIM_3;
-      end
-      4'd6: begin
-        cu_cmd.dim_i = DIM_6;
-        cu_cmd.dim_o = DIM_6;
-      end
-      default: begin
-        cu_cmd.dim_i = DIM_1;
-        cu_cmd.dim_o = DIM_1;
-      end
-    endcase
+    if (!cmd_is_factor_i) begin
+      cu_cmd.factor_type = FACTOR_SCALAR;
+    end else if (cu_cmd_d_i != cu_cmd_d_o) begin
+      cu_cmd.factor_type = FACTOR_BA;
+    end else begin
+      case (cu_cmd_d_i)
+        3'd3: cu_cmd.factor_type = FACTOR_SE2;
+        3'd6: cu_cmd.factor_type = FACTOR_SE3;
+        default: cu_cmd.factor_type = FACTOR_SCALAR;
+      endcase
+    end
 
-    cu_cmd.direction         = 1'b0;
+    // Direction is only used by the current op_decoder sanity check.  Match its
+    // BA convention: 6->3 uses 0, 3->6 uses 1.
+    cu_cmd.direction = (cu_cmd.factor_type == FACTOR_BA) && (cu_cmd_d_i == 3'd3) && (cu_cmd_d_o == 3'd6);
+
     cu_cmd.ctx_id            = 1'b0;
     cu_cmd.op_id             = {{32 - NODE_ID_W{1'b0}}, cmd_node_id_i};
     cu_cmd.node_id           = {{32 - NODE_ID_W{1'b0}}, cmd_node_id_i};
@@ -124,26 +156,11 @@ module gbp_pe_compute_subsystem
     cu_cmd.regularize_en     = 1'b0;
     cu_cmd.degree            = 16'(cmd_adj_count_i);
 
-    // Decode input dimension, message scalar count E(d) = d + P(d), and
-    // full factor static stream length 2*E(d) + d*d.  This subsystem only
-    // receives one dof value today, so dim_i == dim_o.
-    unique case (cmd_dof_i)
-      4'd6: begin
-        cu_cmd_d_i            = 3'd6;
-        cu_cmd_e_i            = 16'd27;
-        cu_cmd_static_words_i = 16'd90;
-      end
-      4'd3: begin
-        cu_cmd_d_i            = 3'd3;
-        cu_cmd_e_i            = 16'd9;
-        cu_cmd_static_words_i = 16'd27;
-      end
-      default: begin
-        cu_cmd_d_i            = 3'd1;
-        cu_cmd_e_i            = 16'd2;
-        cu_cmd_static_words_i = 16'd5;
-      end
-    endcase
+    // Message scalar count E(dim_i) = dim_i + P(dim_i).  The current
+    // compute-core operand_window stores the old message with the dim_i side,
+    // so the static stream length is E(dim_i) + dim_i*dim_o + E(dim_i).
+    cu_cmd_e_i = compact_words_for_val(cu_cmd_d_i);
+    cu_cmd_static_words_i = cu_cmd_e_i + (16'(cu_cmd_d_i) * 16'(cu_cmd_d_o)) + cu_cmd_e_i;
     cu_cmd_nbeats_per_stream = (cu_cmd_e_i + 16'd15) >> 4;
     cu_cmd_static_nbeats     = (cu_cmd_static_words_i + 16'd15) >> 4;
     cu_cmd_prior_nbeats      = (cu_cmd_e_i + 16'(cu_cmd_d_i) + 16'd15) >> 4;

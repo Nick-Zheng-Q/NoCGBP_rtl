@@ -82,11 +82,20 @@ static uint32_t spm_read_word(Vgbp_pe_compute_subsystem_top* d, uint32_t addr) {
 static int packed_count(int d) { return d * (d + 1) / 2; }
 static int message_words(int d) { return d + packed_count(d); }
 static int factor_static_words(int d) { return 2 * message_words(d) + d * d; }
+static int factor_static_words_asym(int dim_i, int dim_o) {
+  return 2 * message_words(dim_i) + dim_i * dim_o;
+}
 static int stream_stride_words(int words) { return ((words + 15) / 16) * 16; }
 static int factor_static_stride_words(int d) { return stream_stride_words(factor_static_words(d)); }
+static int factor_static_stride_words_asym(int dim_i, int dim_o) {
+  return stream_stride_words(factor_static_words_asym(dim_i, dim_o));
+}
 static int factor_msg_stride_words(int d) { return stream_stride_words(message_words(d)); }
 static int factor_state_words(int d) {
   return factor_static_stride_words(d) + 3 * factor_msg_stride_words(d);
+}
+static int factor_state_words_asym(int dim_i, int dim_o) {
+  return factor_static_stride_words_asym(dim_i, dim_o) + 3 * factor_msg_stride_words(dim_i);
 }
 static int packed_index(int row, int col, int d) {
   return row * d - row * (row - 1) / 2 + (col - row);
@@ -114,7 +123,8 @@ static void write_belief_prior(Vgbp_pe_compute_subsystem_top* d,
 
 static void issue_command_ex(Vgbp_pe_compute_subsystem_top* d,
                              uint32_t node_id, int is_factor, int dof, int adj_count,
-                             uint32_t state_words, uint32_t state_base) {
+                             uint32_t state_words, uint32_t state_base,
+                             int neighbor_dof = 0) {
   d->cmd_valid_i        = 1;
   d->cmd_node_id_i      = node_id;
   d->cmd_is_factor_i    = is_factor;
@@ -122,7 +132,7 @@ static void issue_command_ex(Vgbp_pe_compute_subsystem_top* d,
   d->cmd_adj_count_i    = adj_count;
   d->cmd_state_words_i  = state_words;
   d->cmd_state_base_i   = state_base;
-  d->cmd_neighbor_dofs_i= 0;
+  d->cmd_neighbor_dofs_i= neighbor_dof & 0xF;
   while (!d->cmd_ready_o) tick(d);
   tick(d);
   d->cmd_valid_i = 0;

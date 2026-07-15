@@ -27,9 +27,11 @@ module phase_controller
   logic phase_factor_r;
   logic no_schedulable_nodes_r;
 
-  // phase_switch_pulse_o stays high for polling compatibility;
-  // phase_factor_r toggles only on the rising edge.
-  assign phase_switch_pulse_o = no_schedulable_nodes_i;
+  // Pulse for one cycle when the current phase first reports no schedulable
+  // nodes.  Holding this high for multiple cycles can make region-level
+  // completion count the next phase before the scheduler has had a chance to
+  // scan it.
+  assign phase_switch_pulse_o = no_schedulable_nodes_i && !no_schedulable_nodes_r;
 
   // Registered: phase toggles on next clock edge
   assign phase_factor_first_o = phase_factor_r;
@@ -43,8 +45,7 @@ module phase_controller
     end else begin
       no_schedulable_nodes_r <= no_schedulable_nodes_i;
 
-      // Toggle phase only on rising edge of no_schedulable_nodes.
-      if (no_schedulable_nodes_i && !no_schedulable_nodes_r) begin
+      if (phase_switch_pulse_o) begin
         phase_factor_r <= ~phase_factor_r;
       end
     end

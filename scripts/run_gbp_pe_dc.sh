@@ -8,6 +8,11 @@ set -euo pipefail
 #
 # Optional overrides are passed through to syn/dc/run_gbp_pe_dc.tcl:
 #   TOP_MODULE, TOP_PARAMS, CLK_PERIOD_NS, PROCESS, TARGET_LIB, LINK_LIB, DO_COMPILE, DC_MAX_CORES
+#
+# Examples:
+#   TOP_MODULE=gbp_pe DO_COMPILE=1 ./scripts/run_gbp_pe_dc.sh
+#   TOP_MODULE=global_region_scheduler_v0 DO_COMPILE=1 ./scripts/run_gbp_pe_dc.sh
+#   TOP_MODULE=global_region_scheduler_v0 TOP_PARAMS="MAX_DESC_ENTRIES=128 MAX_BITMAP_CHUNKS=128 MAX_DMA_DESC=128" ./scripts/run_gbp_pe_dc.sh
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 RTL_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)

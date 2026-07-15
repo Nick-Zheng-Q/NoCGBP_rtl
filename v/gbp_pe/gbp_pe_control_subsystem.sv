@@ -49,6 +49,15 @@ module gbp_pe_control_subsystem
     input  logic [63:0]          bitmap_wr_data_i,
     input  logic [63:0]          bitmap_wr_mask_i,
 
+    input  logic                 region_start_i,
+    input  logic                 region_clear_i,
+    input  logic [7:0]           region_k_local_i,
+    output logic                 region_active_o,
+    output logic                 region_factor_done_o,
+    output logic                 region_variable_done_o,
+    output logic                 region_done_o,
+    output logic                 region_quiescent_o,
+
     input  logic                 affected_valid_i,
     input  logic [NODE_ID_W-1:0] affected_local_id_i,
 
@@ -144,6 +153,80 @@ module gbp_pe_control_subsystem
   logic                 phase_switch_pulse;
   logic                 phase_no_schedulable;
   logic                 phase_had_pending_r;
+  logic                 scheduler_clear_w;
+  logic                 scheduler_enable_w;
+
+  logic                 region_active_r;
+  logic                 region_done_r;
+  logic                 region_config_mode_r;
+  logic [7:0]           region_k_local_r;
+  logic [7:0]           region_iter_count_r;
+  logic                 region_factor_done_r;
+  logic                 region_variable_done_r;
+  logic                 region_var_wb_seen_r;
+  logic                 region_quiescent_w;
+
+  wire region_factor_done_w = region_active_r && !region_done_r
+                            && phase_switch_pulse && phase_factor_first;
+  wire region_variable_done_w = region_active_r && !region_done_r
+                              && region_var_wb_seen_r
+                              && phase_switch_pulse && !phase_factor_first;
+  wire [7:0] region_k_local_nonzero_w = (region_k_local_i == 8'd0) ? 8'd1 : region_k_local_i;
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      region_active_r <= 1'b0;
+      region_done_r <= 1'b0;
+      region_config_mode_r <= 1'b0;
+      region_k_local_r <= 8'd1;
+      region_iter_count_r <= '0;
+      region_factor_done_r <= 1'b0;
+      region_variable_done_r <= 1'b0;
+      region_var_wb_seen_r <= 1'b0;
+    end else begin
+      region_factor_done_r <= 1'b0;
+      region_variable_done_r <= 1'b0;
+      if (region_clear_i) begin
+        region_active_r <= 1'b0;
+        region_done_r <= 1'b0;
+        region_config_mode_r <= 1'b1;
+        region_k_local_r <= 8'd1;
+        region_iter_count_r <= '0;
+        region_var_wb_seen_r <= 1'b0;
+      end else if (region_start_i) begin
+        region_active_r <= 1'b1;
+        region_done_r <= 1'b0;
+        region_config_mode_r <= 1'b0;
+        region_k_local_r <= region_k_local_nonzero_w;
+        region_iter_count_r <= '0;
+        region_var_wb_seen_r <= 1'b0;
+      end else begin
+        if (phase_switch_pulse) begin
+          region_var_wb_seen_r <= 1'b0;
+        end else if (reset_valid_i && !reset_is_factor_i) begin
+          region_var_wb_seen_r <= 1'b1;
+        end
+        if (region_factor_done_w) begin
+          region_factor_done_r <= 1'b1;
+        end
+        if (region_variable_done_w) begin
+          region_variable_done_r <= 1'b1;
+          if ((region_iter_count_r + 8'd1) >= region_k_local_r) begin
+            region_done_r <= 1'b1;
+          end else begin
+            region_iter_count_r <= region_iter_count_r + 8'd1;
+          end
+        end
+      end
+    end
+  end
+
+  assign scheduler_clear_w = region_clear_i;
+  assign scheduler_enable_w = !region_config_mode_r && (!region_active_r || !region_done_r);
+  assign region_active_o = region_active_r;
+  assign region_factor_done_o = region_factor_done_r;
+  assign region_variable_done_o = region_variable_done_r;
+  assign region_done_o = region_done_r;
 
   phase_controller u_phase_controller (
     .clk_i(clk)
@@ -222,6 +305,8 @@ module gbp_pe_control_subsystem
     ,.rst_n_i(rst_n)
     ,.phase_factor_first_i(phase_factor_first)
     ,.phase_switch_i(phase_switch_pulse)
+    ,.clear_i(scheduler_clear_w)
+    ,.enable_i(scheduler_enable_w)
     ,.affected_valid_i(sched_affected_valid)
     ,.affected_ready_o(sched_affected_ready)
     ,.affected_local_id_i(sched_affected_id)
@@ -332,10 +417,12 @@ module gbp_pe_control_subsystem
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       phase_had_pending_r <= 1'b0;
-    end else if (phase_switch_pulse) begin
-      phase_had_pending_r <= 1'b0;
-    end else if (scheduler_has_any_pending) begin
-      phase_had_pending_r <= 1'b1;
+    end else begin
+      if (phase_switch_pulse) begin
+        phase_had_pending_r <= 1'b0;
+      end else if (scheduler_has_any_pending) begin
+        phase_had_pending_r <= 1'b1;
+      end
     end
   end
 
@@ -533,7 +620,7 @@ module gbp_pe_control_subsystem
 
   wire lr_local_base_valid_w = (lr_state_r == S_PARSE_HDR) && ctx_valid_r[lr_ctx_idx_r];
   wire [SPM_ADDR_W-1:0] lr_local_base_addr_w =
-      lr_hdr_data_r[NODE_ID_W + DOF_W + ADJ_COUNT_W + SPM_ADDR_W +: SPM_ADDR_W]
+      lr_hdr_data_r[HDR_STATE_BASE_LSB +: SPM_ADDR_W]
     + (SPM_ADDR_W'(lr_msg_slot_r) * compact_words_for_dof(ctx_neighbor_dofs_r[lr_ctx_idx_r][lr_edge_idx_r]));
 
   logic [CTX_IDX_W-1:0] cmd_pick_idx;
@@ -550,6 +637,17 @@ module gbp_pe_control_subsystem
   logic [MAX_ADJ_COUNT-1:0][SPM_ADDR_W-1:0] cmd_msg_bases_r;
   wire                  cmd_load_w = !cmd_valid_r && cmd_pick_found && (lr_state_r == S_PASS);
   wire                  cmd_fire_w = cmd_valid_r && cmd_ready_i;
+
+  logic context_any_valid;
+  always_comb begin
+    context_any_valid = scan_ctx_valid_r || cmd_valid_r || (lr_state_r != S_PASS) || range_active_r;
+    for (int i = 0; i < CTX_DEPTH; i++) begin
+      if (ctx_valid_r[i]) context_any_valid = 1'b1;
+    end
+  end
+
+  assign region_quiescent_w = region_done_r && !context_any_valid && !scheduler_has_any_pending;
+  assign region_quiescent_o = region_quiescent_w;
 
   always_comb begin
     cmd_pick_idx = '0;
@@ -801,12 +899,12 @@ module gbp_pe_control_subsystem
         end
 
         S_PARSE_HDR: begin
-          lr_state_base_r  <= lr_hdr_data_r[NODE_ID_W + DOF_W + ADJ_COUNT_W + SPM_ADDR_W +: SPM_ADDR_W];
-          lr_state_words_r <= lr_hdr_data_r[NODE_ID_W + DOF_W + ADJ_COUNT_W + 2*SPM_ADDR_W +: STATE_WORDS_W];
+          lr_state_base_r  <= lr_hdr_data_r[HDR_STATE_BASE_LSB +: SPM_ADDR_W];
+          lr_state_words_r <= lr_hdr_data_r[HDR_STATE_WORDS_LSB +: STATE_WORDS_W];
           lr_state_cnt_r   <= '0;
-          lr_spm_rd_addr_r <= lr_hdr_data_r[NODE_ID_W + DOF_W + ADJ_COUNT_W + SPM_ADDR_W +: SPM_ADDR_W];
+          lr_spm_rd_addr_r <= lr_hdr_data_r[HDR_STATE_BASE_LSB +: SPM_ADDR_W];
           if (!READ_LOCAL_STATE_STREAM ||
-              (lr_hdr_data_r[NODE_ID_W + DOF_W + ADJ_COUNT_W + 2*SPM_ADDR_W +: STATE_WORDS_W] == 0)) begin
+              (lr_hdr_data_r[HDR_STATE_WORDS_LSB +: STATE_WORDS_W] == 0)) begin
             lr_state_r <= S_PASS;
           end else begin
             lr_state_r <= S_RD_STATE;
