@@ -24,7 +24,7 @@ V0 does not implement graph partitioning, residual-based region selection, retai
 | region | One software-built subgraph image loaded into PE SPMs. |
 | core variable | A variable in the current region that can be updated by variable phase. |
 | halo variable | A variable loaded for factor inputs but not updated by variable phase. |
-| factor node | A physical factor record.  A BA observation computes and commits both directed messages from one input snapshot. |
+| factor node | One directed factor task. A BA observation has two factor nodes that share nonlinear state but commit messages independently. |
 | local node id | PE-local RTL node id. Software maps global ids to these ids before image generation. |
 | region image | The set of DRAM sections copied into one PE SPM for a region. |
 | result section | SPM words copied back to DRAM after region execution. |
@@ -39,7 +39,7 @@ TARGET_NUM_PE    = 16
 SPM_BYTES_PER_PE = 64 KiB
 SPM_WORDS_PER_PE = 16384 words
 SPM_ADDR_W       = 14
-STAGING_BASE     = 0x3b80 words
+STAGING_BASE     = 0x3bc0 words
 STAGING_SIZE     = 0x0480 words (32 entries x 36 words)
 ```
 
@@ -53,7 +53,7 @@ section.spm_word_addr + section.word_count <= 0x4000
 Static sections must not overlap the staging area unless the section is explicitly a staging initialization section:
 
 ```text
-static section range must not overlap [0x3b80, 0x4000)
+static section range must not overlap [0x3bc0, 0x4000)
 ```
 
 The software region builder must reject any PE image that violates this.  The RTL loader should also expose an error bit if a descriptor exceeds the configured SPM range.
@@ -74,7 +74,7 @@ header_word_addr = local_node_id << 1
 The active local IDs and header addresses are fixed before other sections are
 allocated.  No state or table may overlap an active header beat.
 
-For V0 region images, software may choose any non-overlapping addresses under `0x3b80` for:
+For V0 region images, software may choose any non-overlapping addresses under `0x3bc0` for:
 
 ```text
 variable state

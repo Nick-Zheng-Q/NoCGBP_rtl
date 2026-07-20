@@ -280,11 +280,12 @@ static bool test_back_to_back_notifications(Vmulti_node_concurrent_top* dut) {
   const uint32_t nodes[4] = {0x10, 0x11, 0x12, 0x13};
   const uint32_t neighbors[4] = {0x30, 0x31, 0x32, 0x33};
 
-  // Register 4 adjacencies
+  // Register 4 adjacencies from distinct remote PEs so all four are eligible
+  // concurrently under the one-in-flight-response-context-per-source rule.
   for (int i = 0; i < 4; ++i) {
     dut->adj_valid = 1;
     dut->adj_neighbor_id = neighbors[i];
-    dut->adj_neighbor_x = 1;
+    dut->adj_neighbor_x = i + 1;
     dut->adj_neighbor_y = 0;
     dut->adj_is_local = 0;
     dut->adj_current_node_id = nodes[i];
@@ -297,7 +298,7 @@ static bool test_back_to_back_notifications(Vmulti_node_concurrent_top* dut) {
     dut->rx_notif_valid = 1;
     dut->rx_notif_source_node_id = neighbors[i];
     dut->rx_notif_is_factor = 1;
-    dut->rx_notif_source_x = 1;
+    dut->rx_notif_source_x = i + 1;
     dut->rx_notif_source_y = 0;
     tick(dut);
   }

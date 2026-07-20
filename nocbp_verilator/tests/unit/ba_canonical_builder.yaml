@@ -1,0 +1,3 @@
+top: ba_canonical_builder_top
+top_sv: tops/unit/ba_canonical_builder_top.sv
+rtl_f: tests/unit/ba_canonical_builder.f

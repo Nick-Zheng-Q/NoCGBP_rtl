@@ -46,6 +46,9 @@ module writeback_controller
 
     // Done signal (to Phase Controller)
     , output logic                 wb_done_o
+
+    // Completion has no pending notification/local-affect traversal.
+    , output logic                 idle_o
 );
 
   // FSM states
@@ -88,6 +91,7 @@ module writeback_controller
   assign reset_is_factor_o = done_is_factor_i;
 
   assign wb_done_o = (state_r == S_DONE);
+  assign idle_o = (state_r == S_IDLE) && !done_valid_i;
   assign local_affected_valid_o = (state_r == S_SEND) && adj_is_local_r[adj_idx_r];
   assign local_affected_node_id_o = adj_neighbor_ids_r[adj_idx_r];
 

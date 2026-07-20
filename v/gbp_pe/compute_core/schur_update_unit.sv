@@ -1,11 +1,14 @@
 // schur_update_unit.sv
-// GBP Compute Core v0.7 — Schur update unit
+// GBP Compute Core v0.7 - Schur update unit
 // Computes raw message: msg = factor_self - L_io * solve_X.
-// V1a/V1b trial: use two FP32 FMA lanes. Each lane owns one output scalar
-// and accumulates its dim_o terms serially with c - a*b.
+// Three accumulator contexts per existing FMA lane hide the two-cycle FMA
+// feedback latency.  Each output scalar still accumulates m in order.
 
 module schur_update_unit
   import gbp_op_pkg::*;
+#(
+  parameter bit EXTERNAL_SHARED_ARITH_P = 1'b0
+)
 (
   input  logic     clk_i,
   input  logic     reset_i,
@@ -23,10 +26,20 @@ module schur_update_unit
   output logic     valid_o,
   input  logic     ready_i,
   output logic [GBP_MAX_VAR_DIM*32-1:0]    msg_eta_raw_flat_o,
-  output logic [GBP_MAX_PACKED_VAR*32-1:0] msg_L_raw_flat_o
+  output logic [GBP_MAX_PACKED_VAR*32-1:0] msg_L_raw_flat_o,
+
+  output logic [2:0] shared_fma_valid_o,
+  output logic [2:0] shared_fma_op_o [3],
+  output fp32_t shared_fma_a_o [3],
+  output fp32_t shared_fma_b_o [3],
+  output fp32_t shared_fma_c_o [3],
+  input logic [2:0] shared_fma_valid_i,
+  input fp32_t shared_fma_z_i [3]
 );
 
   localparam int LANES = 3;
+  localparam int CONTEXTS_PER_LANE = 3;
+  localparam int OUTPUTS_PER_BATCH = LANES * CONTEXTS_PER_LANE;
 
   logic [2:0] d_i, d_o;
   logic [4:0] p_i, e_i;
@@ -111,18 +124,25 @@ module schur_update_unit
   typedef enum logic [2:0] {
     ST_IDLE,
     ST_INIT,
-    ST_ISSUE,
-    ST_WAIT,
+    ST_RUN,
     ST_STORE,
     ST_DONE
   } state_e;
 
   state_e state_r;
   logic [4:0] out_base_r;
-  logic [LANES-1:0] lane_active_r;
-  logic [4:0] lane_out_idx_r [LANES];
-  logic [2:0] lane_m_r       [LANES];
-  fp32_t      lane_acc_r     [LANES];
+  logic [1:0] rr_ctx_r;
+  logic       ctx_active_r  [LANES][CONTEXTS_PER_LANE];
+  logic [4:0] ctx_out_idx_r [LANES][CONTEXTS_PER_LANE];
+  logic [2:0] ctx_m_r       [LANES][CONTEXTS_PER_LANE];
+  fp32_t      ctx_acc_r     [LANES][CONTEXTS_PER_LANE];
+
+  // Tags follow the fixed two-cycle FMA valid pipeline.  A context is visited
+  // only once every three cycles, after its previous result has returned.
+  logic       tag_valid_0_r [LANES];
+  logic       tag_valid_1_r [LANES];
+  logic [1:0] tag_ctx_0_r   [LANES];
+  logic [1:0] tag_ctx_1_r   [LANES];
 
   logic [LANES-1:0] fma_v_i, fma_v_o;
   logic [2:0]       fma_op_i [LANES];
@@ -131,46 +151,68 @@ module schur_update_unit
   fp32_t            fma_c_i  [LANES];
   fp32_t            fma_z_o  [LANES];
 
-  for (genvar l = 0; l < LANES; l++) begin : gen_fma_lane
-    fp32_fma_pipe u_fma (
-      .clk_i(clk_i),
-      .reset_i(reset_i),
-      .v_i(fma_v_i[l]),
-      .op_i(fma_op_i[l]),
-      .a_i(fma_a_i[l]),
-      .b_i(fma_b_i[l]),
-      .c_i(fma_c_i[l]),
-      .ready_and_o(),
-      .v_o(fma_v_o[l]),
-      .z_o(fma_z_o[l])
-    );
+  always_comb begin
+    for (int lane = 0; lane < LANES; lane++) begin
+      shared_fma_valid_o[lane] = fma_v_i[lane];
+      shared_fma_op_o[lane] = fma_op_i[lane];
+      shared_fma_a_o[lane] = fma_a_i[lane];
+      shared_fma_b_o[lane] = fma_b_i[lane];
+      shared_fma_c_o[lane] = fma_c_i[lane];
+    end
   end
 
-  logic [2:0] lane_row [LANES];
-  logic [2:0] lane_col [LANES];
+  generate
+    if (EXTERNAL_SHARED_ARITH_P) begin : gen_external_fma
+      always_comb begin
+        fma_v_o = shared_fma_valid_i;
+        for (int lane = 0; lane < LANES; lane++)
+          fma_z_o[lane] = shared_fma_z_i[lane];
+      end
+    end else begin : gen_local_fma
+      for (genvar lane = 0; lane < LANES; lane++) begin : gen_fma_lane
+        fp32_fma_pipe u_fma (
+          .clk_i(clk_i), .reset_i(reset_i), .v_i(fma_v_i[lane]),
+          .op_i(fma_op_i[lane]), .a_i(fma_a_i[lane]),
+          .b_i(fma_b_i[lane]), .c_i(fma_c_i[lane]), .ready_and_o(),
+          .v_o(fma_v_o[lane]), .z_o(fma_z_o[lane])
+        );
+      end
+    end
+  endgenerate
+
+  logic [2:0] issue_row [LANES];
+  logic [2:0] issue_col [LANES];
+  logic [LANES-1:0] issue_valid;
   always_comb begin
     for (int l = 0; l < LANES; l++) begin
-      lane_row[l] = output_row(lane_out_idx_r[l], d_i);
-      lane_col[l] = output_col(lane_out_idx_r[l], d_i);
+      issue_row[l] = output_row(ctx_out_idx_r[l][rr_ctx_r], d_i);
+      issue_col[l] = output_col(ctx_out_idx_r[l][rr_ctx_r], d_i);
+      issue_valid[l] = (state_r == ST_RUN)
+                    && ctx_active_r[l][rr_ctx_r]
+                    && (ctx_m_r[l][rr_ctx_r] < d_o);
     end
   end
 
   always_comb begin
     for (int l = 0; l < LANES; l++) begin
-      fma_v_i[l]  = (state_r == ST_ISSUE) && lane_active_r[l] && (lane_m_r[l] < d_o);
+      fma_v_i[l]  = issue_valid[l];
       fma_op_i[l] = 3'b010; // c - a*b
-      fma_a_i[l]  = L_io[lane_row[l]][lane_m_r[l]];
-      fma_b_i[l]  = solve_X[lane_m_r[l]][lane_col[l]];
-      fma_c_i[l]  = lane_acc_r[l];
+      fma_a_i[l]  = L_io[issue_row[l]][ctx_m_r[l][rr_ctx_r]];
+      fma_b_i[l]  = solve_X[ctx_m_r[l][rr_ctx_r]][issue_col[l]];
+      fma_c_i[l]  = ctx_acc_r[l][rr_ctx_r];
     end
   end
 
-  logic wait_done_w;
+  logic run_complete_w;
   always_comb begin
-    wait_done_w = 1'b1;
+    run_complete_w = 1'b1;
     for (int l = 0; l < LANES; l++) begin
-      if (lane_active_r[l] && (lane_m_r[l] < d_o))
-        wait_done_w &= fma_v_o[l];
+      if (tag_valid_0_r[l] || tag_valid_1_r[l] || fma_v_o[l])
+        run_complete_w = 1'b0;
+      for (int c = 0; c < CONTEXTS_PER_LANE; c++) begin
+        if (ctx_active_r[l][c] && (ctx_m_r[l][c] < d_o))
+          run_complete_w = 1'b0;
+      end
     end
   end
 
@@ -179,11 +221,18 @@ module schur_update_unit
       state_r <= ST_IDLE;
       valid_o <= 1'b0;
       out_base_r <= '0;
-      lane_active_r <= '0;
+      rr_ctx_r <= '0;
       for (int l = 0; l < LANES; l++) begin
-        lane_out_idx_r[l] <= '0;
-        lane_m_r[l] <= '0;
-        lane_acc_r[l] <= '0;
+        tag_valid_0_r[l] <= 1'b0;
+        tag_valid_1_r[l] <= 1'b0;
+        tag_ctx_0_r[l] <= '0;
+        tag_ctx_1_r[l] <= '0;
+        for (int c = 0; c < CONTEXTS_PER_LANE; c++) begin
+          ctx_active_r[l][c] <= 1'b0;
+          ctx_out_idx_r[l][c] <= '0;
+          ctx_m_r[l][c] <= '0;
+          ctx_acc_r[l][c] <= '0;
+        end
       end
       for (int i = 0; i < GBP_MAX_VAR_DIM; i++) begin
         factor_eta[i] <= '0;
@@ -201,7 +250,6 @@ module schur_update_unit
           valid_o <= 1'b0;
           if (valid_i && ready_o) begin
             out_base_r <= '0;
-            lane_active_r <= '0;
             for (int i = 0; i < GBP_MAX_VAR_DIM; i++) begin
               factor_eta[i] <= factor_eta_flat_i[i*32 +: 32];
               for (int j = 0; j < GBP_MAX_VAR_DIM; j++)
@@ -217,56 +265,57 @@ module schur_update_unit
 
         ST_INIT: begin
           for (int l = 0; l < LANES; l++) begin
-            lane_out_idx_r[l] <= out_base_r + 5'(l);
-            lane_active_r[l]  <= ((out_base_r + 5'(l)) < e_i);
-            lane_m_r[l]       <= '0;
-            lane_acc_r[l]     <= output_base(out_base_r + 5'(l), d_i);
-          end
-          state_r <= ST_ISSUE;
-        end
-
-        ST_ISSUE: begin
-          state_r <= ST_WAIT;
-        end
-
-        ST_WAIT: begin
-          if (wait_done_w) begin
-            for (int l = 0; l < LANES; l++) begin
-              if (lane_active_r[l] && (lane_m_r[l] < d_o)) begin
-                lane_acc_r[l] <= fma_z_o[l];
-                lane_m_r[l]   <= lane_m_r[l] + 3'd1;
-              end
+            tag_valid_0_r[l] <= 1'b0;
+            tag_valid_1_r[l] <= 1'b0;
+            for (int c = 0; c < CONTEXTS_PER_LANE; c++) begin
+              logic [4:0] output_idx;
+              output_idx = out_base_r + 5'(c * LANES + l);
+              ctx_out_idx_r[l][c] <= output_idx;
+              ctx_active_r[l][c]  <= (output_idx < e_i);
+              ctx_m_r[l][c]       <= '0;
+              ctx_acc_r[l][c]     <= output_base(output_idx, d_i);
             end
-            state_r <= ST_STORE;
           end
+          rr_ctx_r <= '0;
+          state_r <= ST_RUN;
+        end
+
+        ST_RUN: begin
+          for (int l = 0; l < LANES; l++) begin
+            tag_valid_1_r[l] <= tag_valid_0_r[l];
+            tag_ctx_1_r[l] <= tag_ctx_0_r[l];
+            tag_valid_0_r[l] <= issue_valid[l];
+            tag_ctx_0_r[l] <= rr_ctx_r;
+
+            if (fma_v_o[l] && tag_valid_1_r[l]) begin
+              ctx_acc_r[l][tag_ctx_1_r[l]] <= fma_z_o[l];
+              ctx_m_r[l][tag_ctx_1_r[l]] <= ctx_m_r[l][tag_ctx_1_r[l]] + 3'd1;
+            end
+          end
+
+          if (rr_ctx_r == CONTEXTS_PER_LANE - 1) rr_ctx_r <= '0;
+          else rr_ctx_r <= rr_ctx_r + 2'd1;
+
+          if (run_complete_w) state_r <= ST_STORE;
         end
 
         ST_STORE: begin
-          logic lanes_complete;
-          lanes_complete = 1'b1;
           for (int l = 0; l < LANES; l++) begin
-            if (lane_active_r[l] && (lane_m_r[l] < d_o))
-              lanes_complete = 1'b0;
-          end
-
-          if (!lanes_complete) begin
-            state_r <= ST_ISSUE;
-          end else begin
-            for (int l = 0; l < LANES; l++) begin
-              if (lane_active_r[l]) begin
-                if (lane_out_idx_r[l] < d_i)
-                  msg_eta[lane_out_idx_r[l]] <= lane_acc_r[l];
+            for (int c = 0; c < CONTEXTS_PER_LANE; c++) begin
+              if (ctx_active_r[l][c]) begin
+                if (ctx_out_idx_r[l][c] < d_i)
+                  msg_eta[ctx_out_idx_r[l][c]] <= ctx_acc_r[l][c];
                 else
-                  msg_L[lane_out_idx_r[l] - d_i] <= lane_acc_r[l];
+                  msg_L[ctx_out_idx_r[l][c] - d_i] <= ctx_acc_r[l][c];
               end
             end
-            if (out_base_r + LANES >= e_i) begin
-              valid_o <= 1'b1;
-              state_r <= ST_DONE;
-            end else begin
-              out_base_r <= out_base_r + LANES;
-              state_r <= ST_INIT;
-            end
+          end
+          if (out_base_r + OUTPUTS_PER_BATCH >= e_i) begin
+            valid_o <= 1'b1;
+            state_r <= ST_DONE;
+          end else begin
+            out_base_r <= out_base_r + OUTPUTS_PER_BATCH;
+            state_r <= ST_INIT;
           end
         end
 

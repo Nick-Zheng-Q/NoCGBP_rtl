@@ -66,6 +66,7 @@ void test_schur_update_scalar(Vschur_update_unit_top* d) {
   }
 
   check(d->sch_valid_o == 1, "schur scalar: valid_o");
+  std::printf("  schur scalar: cycles=%d\n", cycles);
   // msg_eta = 5 - 2*1.0 = 3.0
   // msg_L = 4 - 2*1.5 = 1.0
   float eta = u2f(d->sch_msg_eta_flat_o[0]);
@@ -122,6 +123,7 @@ void test_schur_update_3x3(Vschur_update_unit_top* d) {
   }
 
   check(d->sch_valid_o == 1, "schur 3x3: valid_o");
+  std::printf("  schur 3x3: cycles=%d\n", cycles);
   // factor_eta=[1,2,3], L_io=I, X_Lambda=0.5*I, X_eta=[1,0,0]
   // msg_eta[p] = factor_eta[p] - L_io[p][p] * X[p][3]
   //   = [1-1*1, 2-1*0, 3-1*0] = [0,2,3]
@@ -138,6 +140,43 @@ void test_schur_update_3x3(Vschur_update_unit_top* d) {
   check(std::fabs(u2f(d->sch_msg_L_flat_o[5]) - 0.5f) < 0.01f, "schur 3x3: L22=0.5");
 }
 
+static void test_schur_asymmetric(Vschur_update_unit_top* d,
+                                  int dim_i, int dim_o,
+                                  int dim_i_code, int dim_o_code,
+                                  int cycle_limit, const char* name) {
+  std::printf("\n=== schur_update_unit %s ===\n", name);
+  reset(d);
+  d->sch_dim_i_i = dim_i_code;
+  d->sch_dim_o_i = dim_o_code;
+  d->sch_ready_i = 1;
+
+  for (int i = 0; i < 6; i++) d->sch_factor_eta_flat_i[i] = f2u(10.0f);
+  for (int i = 0; i < 21; i++) d->sch_factor_L_ii_flat_i[i] = f2u(10.0f);
+  for (int i = 0; i < 36; i++) d->sch_L_io_dense_flat_i[i] = f2u(1.0f);
+  for (int i = 0; i < 42; i++) d->sch_solve_X_flat_i[i] = f2u(0.25f);
+
+  d->sch_valid_i = 1;
+  tick(d);
+  d->sch_valid_i = 0;
+  int cycles = 0;
+  while (!d->sch_valid_o && cycles < 200) {
+    tick(d);
+    cycles++;
+  }
+  std::printf("  schur %s: cycles=%d\n", name, cycles);
+  check(d->sch_valid_o == 1, "schur asymmetric: valid_o");
+  check(cycles <= cycle_limit, "schur asymmetric: latency bound");
+
+  const float expected = 10.0f - 0.25f * dim_o;
+  for (int i = 0; i < dim_i; i++)
+    check(std::fabs(u2f(d->sch_msg_eta_flat_o[i]) - expected) < 0.01f,
+          "schur asymmetric: eta dense accumulation");
+  const int packed = dim_i * (dim_i + 1) / 2;
+  for (int i = 0; i < packed; i++)
+    check(std::fabs(u2f(d->sch_msg_L_flat_o[i]) - expected) < 0.01f,
+          "schur asymmetric: Lambda dense accumulation");
+}
+
 // ============================================================
 int run_test(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
@@ -149,6 +188,9 @@ int run_test(int argc, char** argv) {
 
   test_schur_update_scalar(dut);
   test_schur_update_3x3(dut);
+  test_schur_asymmetric(dut, 6, 6, 2, 2, 70, "6-to-6");
+  test_schur_asymmetric(dut, 6, 3, 2, 1, 45, "6-to-3");
+  test_schur_asymmetric(dut, 3, 6, 1, 2, 35, "3-to-6");
 
   std::printf("\n========================================\n");
   std::printf("Test Summary: %d tests, %d errors\n", test_count, error_count);

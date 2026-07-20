@@ -55,7 +55,11 @@ package gbp_op_pkg;
     OST_BELIEF_PRIOR     = 4'd4,
     OST_BELIEF_MSG       = 4'd5,
     OST_RELIN_VECTOR     = 4'd6,
-    OST_ROBUST_FACTOR    = 4'd7
+    OST_ROBUST_FACTOR    = 4'd7,
+    OST_BA_RECORD        = 4'd8,
+    OST_BA_INTRINSICS    = 4'd9,
+    OST_BA_OTHER_STATE   = 4'd10,
+    OST_BA_TARGET_STATE  = 4'd11
   } operand_stream_kind_e;
 
   typedef enum logic [3:0] {
@@ -183,7 +187,6 @@ package gbp_op_pkg;
     gbp_dim_e          dim_i;
     gbp_dim_e          dim_o;
     logic              direction;
-
     logic [0:0]        ctx_id;
     logic [31:0]       op_id;
     logic [31:0]       node_id;

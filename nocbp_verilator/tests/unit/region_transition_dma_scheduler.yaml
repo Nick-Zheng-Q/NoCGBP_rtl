@@ -1,0 +1,5 @@
+top: region_transition_dma_scheduler_top
+top_sv: tops/unit/region_transition_dma_scheduler_top.sv
+rtl_f: tests/unit/region_transition_dma_scheduler.f
+cpp: tests/unit/region_transition_dma_scheduler.cc
+verilator_warnings: none

@@ -48,6 +48,7 @@ module noc_adapter_tx
     , input  logic [x_cord_width_p-1:0] tx_fetch_req_target_x_i
     , input  logic [y_cord_width_p-1:0] tx_fetch_req_target_y_i
     , input  logic [TXN_ID_W-1:0]  tx_fetch_req_txn_id_i
+    , input  logic                 tx_fetch_req_ba_snapshot_i
     , input  logic [1:0]           tx_fetch_req_store_idx_i  // 0/1/2
 
     // ── Fetch response TX ──
@@ -124,18 +125,28 @@ module noc_adapter_tx
   // Round-robin selection
   logic [1:0] grant_idx;
   logic       grant_valid;
+  integer     rr_scan_idx;
 
   always_comb begin
     grant_valid = 1'b0;
     grant_idx = '0;
-    // Check sources starting from rr_ptr, wrap around
-    for (int i = 0; i < 3; i++) begin
-      int idx;
-      idx = rr_ptr_r + i;
-      if (idx >= 3) idx = idx - 3;
-      if (src_valid[idx] && !grant_valid) begin
-        grant_valid = 1'b1;
-        grant_idx = idx[1:0];
+    rr_scan_idx = 0;
+    // Once response metadata has been emitted, a ready response word or DONE
+    // must not be starved by continuously-valid notification/request traffic.
+    // Other sources may still use cycles while the pull server fetches the
+    // next response word.
+    if ((resp_state_r != RESP_IDLE) && src_valid[2]) begin
+      grant_valid = 1'b1;
+      grant_idx = 2'd2;
+    end else begin
+      // Check sources starting from rr_ptr, wrap around.
+      for (int i = 0; i < 3; i++) begin
+        rr_scan_idx = rr_ptr_r + i;
+        if (rr_scan_idx >= 3) rr_scan_idx = rr_scan_idx - 3;
+        if (src_valid[rr_scan_idx] && !grant_valid) begin
+          grant_valid = 1'b1;
+          grant_idx = rr_scan_idx[1:0];
+        end
       end
     end
   end
@@ -222,7 +233,9 @@ module noc_adapter_tx
       packet_cast.x_cord = tx_fetch_req_target_x_i;
       packet_cast.y_cord = tx_fetch_req_target_y_i;
       packet_cast.op_v2 = e_remote_sw;
-      packet_cast.addr = addr_width_p'(GBP_BASE_ADDR + MBX_FETCH_REQ_0);
+      packet_cast.addr = addr_width_p'(GBP_BASE_ADDR
+                                       + (tx_fetch_req_ba_snapshot_i
+                                          ? MBX_FETCH_REQ_1 : MBX_FETCH_REQ_0));
       // Payload layout:
       //   [NODE_ID_W-1:0]                  consumer_node_id
       //   [2*NODE_ID_W-1:NODE_ID_W]        target_node_id

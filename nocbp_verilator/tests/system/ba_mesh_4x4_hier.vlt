@@ -1,0 +1,8 @@
+`verilator_config
+// These prefix-tree intermediates are bitwise independent but are packed into
+// one vector. Split them in this 4x4 simulation build so Verilator can avoid
+// false combinational loops and form runtime mtask partitions.
+split_var -module "bsg_scan" -var "t"
+split_var -module "bsg_encode_one_hot" -var "addr"
+split_var -module "bsg_encode_one_hot" -var "v"
+hier_block -module "gbp_pe"

@@ -56,6 +56,7 @@ static void reset_dut(Vgbp_pe_control_subsystem_top* dut) {
   dut->comp_cmd_ready_i = 1;
   dut->adj_ready_i = 1;
   dut->local_ready_i = 1;
+  dut->stream_msg_ready_i = 1;
   set_no_nodes_ready(dut);
   for (int i = 0; i < 5; ++i) tick(dut);
   dut->rst_n = 1;
@@ -203,7 +204,7 @@ static int test_multi_edge_sequence(Vgbp_pe_control_subsystem_top* dut) {
   // emit the remote adjacency, then it can produce the compute command after
   // the test wrapper returns a remote base for that edge.
   int cycles = 0;
-  while (!dut->adj_valid_o && cycles < 100) {
+  while ((!dut->adj_valid_o || dut->adj_is_local_o) && cycles < 100) {
     tick(dut);
     cycles++;
   }
@@ -473,6 +474,182 @@ static int test_two_explicit_starts_same_pe(Vgbp_pe_control_subsystem_top* dut) 
   return pass ? 0 : 1;
 }
 
+// ── Test 10: High-degree dynamic message descriptors ──
+// A variable with more than MAX_ADJ_COUNT neighbors must not use the fixed
+// command arrays.  It issues a stream-mode command after the header and then
+// emits one compact-message descriptor per local neighbor.
+static int test_high_degree_stream_messages(Vgbp_pe_control_subsystem_top* dut) {
+  printf("  Test 10: High-Degree Stream Messages...");
+  reset_dut(dut);
+  int pass = 1;
+
+  set_no_nodes_ready(dut);
+  if (!issue_start(dut, 300, 0)) {
+    fprintf(stderr, "\n    FAIL: high-degree variable start was not accepted");
+    pass = 0;
+  }
+
+  if (pass && !wait_for_cmd(dut, 100)) {
+    fprintf(stderr, "\n    FAIL: high-degree command was not issued after header");
+    pass = 0;
+  }
+  if (pass && dut->comp_cmd_node_id_o != 300) {
+    fprintf(stderr, "\n    FAIL: stream command node_id=%d, expected 300", dut->comp_cmd_node_id_o);
+    pass = 0;
+  }
+  if (pass && !dut->comp_cmd_stream_messages_o) {
+    fprintf(stderr, "\n    FAIL: high-degree command did not select stream messages");
+    pass = 0;
+  }
+  if (pass && dut->comp_cmd_adj_count_o != 9) {
+    fprintf(stderr, "\n    FAIL: stream command adj_count=%d, expected 9", dut->comp_cmd_adj_count_o);
+    pass = 0;
+  }
+
+  int descriptor_count = 0;
+  int expected_base = 1200;
+  for (int cycles = 0; pass && cycles < 500 && descriptor_count < 9; ++cycles) {
+    if (dut->stream_msg_valid_o) {
+      if (dut->stream_msg_base_o != expected_base + descriptor_count * 9) {
+        fprintf(stderr, "\n    FAIL: descriptor %d base=%d, expected %d",
+                descriptor_count, dut->stream_msg_base_o,
+                expected_base + descriptor_count * 9);
+        pass = 0;
+        break;
+      }
+      if (dut->stream_msg_nbeats_o != 1) {
+        fprintf(stderr, "\n    FAIL: descriptor %d nbeats=%d, expected 1",
+                descriptor_count, dut->stream_msg_nbeats_o);
+        pass = 0;
+        break;
+      }
+      descriptor_count++;
+    }
+    tick(dut);
+  }
+  if (pass && descriptor_count != 9) {
+    fprintf(stderr, "\n    FAIL: received %d descriptors, expected 9", descriptor_count);
+    pass = 0;
+  }
+
+  printf("%s\n", pass ? "PASS" : "FAIL");
+  return pass ? 0 : 1;
+}
+
+// ── Test 11: Degree-287 stream sequence ──
+static int test_degree_287_stream_messages(Vgbp_pe_control_subsystem_top* dut) {
+  printf("  Test 11: Degree-287 Stream Messages...");
+  reset_dut(dut);
+  int pass = 1;
+
+  set_no_nodes_ready(dut);
+  if (!issue_start(dut, 301, 0)) {
+    fprintf(stderr, "\n    FAIL: degree-287 variable start was not accepted");
+    pass = 0;
+  }
+  if (pass && !wait_for_cmd(dut, 100)) {
+    fprintf(stderr, "\n    FAIL: degree-287 command was not issued after header");
+    pass = 0;
+  }
+  if (pass && (!dut->comp_cmd_stream_messages_o || dut->comp_cmd_adj_count_o != 287)) {
+    fprintf(stderr, "\n    FAIL: degree-287 command stream=%d adj_count=%d",
+            dut->comp_cmd_stream_messages_o, dut->comp_cmd_adj_count_o);
+    pass = 0;
+  }
+
+  int descriptor_count = 0;
+  for (int cycles = 0; pass && cycles < 10000 && descriptor_count < 287; ++cycles) {
+    if (dut->stream_msg_valid_o) {
+      int expected_base = 6000 + descriptor_count * 9;
+      if (dut->stream_msg_base_o != expected_base || dut->stream_msg_nbeats_o != 1) {
+        fprintf(stderr, "\n    FAIL: descriptor %d base=%d nbeats=%d, expected base=%d nbeats=1",
+                descriptor_count, dut->stream_msg_base_o, dut->stream_msg_nbeats_o,
+                expected_base);
+        pass = 0;
+        break;
+      }
+      descriptor_count++;
+    }
+    tick(dut);
+  }
+  if (pass && descriptor_count != 287) {
+    fprintf(stderr, "\n    FAIL: received %d descriptors, expected 287", descriptor_count);
+    pass = 0;
+  }
+
+  printf("%s\n", pass ? "PASS" : "FAIL");
+  return pass ? 0 : 1;
+}
+
+// A high-degree scan may reach a local message while an older command is
+// backpressured. The message must wait for its own command rather than fill
+// the descriptor slot and prevent that command from being selected.
+static int test_stream_context_waits_for_command_slot(Vgbp_pe_control_subsystem_top* dut) {
+  printf("  Test 12: Stream Context Waits For Command Slot...");
+  reset_dut(dut);
+  int pass = 1;
+
+  for (int i = 0; i < 20 && dut->phase_factor_first_o; ++i) tick(dut);
+  dut->comp_cmd_ready_i = 0;
+  dut->stream_msg_ready_i = 0;
+
+  if (!issue_start(dut, 128, 0) || !wait_for_cmd(dut, 200)) {
+    fprintf(stderr, "\n    FAIL: older variable command was not held");
+    pass = 0;
+  }
+  if (pass && dut->comp_cmd_node_id_o != 128) {
+    fprintf(stderr, "\n    FAIL: held command node=%d, expected 128",
+            dut->comp_cmd_node_id_o);
+    pass = 0;
+  }
+  if (pass && !issue_start(dut, 300, 0)) {
+    fprintf(stderr, "\n    FAIL: high-degree variable start was not accepted");
+    pass = 0;
+  }
+
+  for (int i = 0; pass && i < 200; ++i) tick(dut);
+  if (pass && dut->stream_msg_valid_o) {
+    fprintf(stderr, "\n    FAIL: descriptor escaped before its command owned the slot");
+    pass = 0;
+  }
+
+  // Accept and retire the older command, then hold the command interface again
+  // so the next command remains observable to the test.
+  dut->comp_cmd_ready_i = 1;
+  tick(dut);
+  dut->comp_cmd_ready_i = 0;
+  dut->wb_done_i = 1;
+  tick(dut);
+  dut->wb_done_i = 0;
+
+  if (pass && !wait_for_cmd(dut, 50)) {
+    fprintf(stderr, "\n    FAIL: blocked stream context did not acquire the command slot");
+    pass = 0;
+  }
+  if (pass && (dut->comp_cmd_node_id_o != 300
+               || !dut->comp_cmd_stream_messages_o)) {
+    fprintf(stderr, "\n    FAIL: next command node=%d stream=%d, expected node=300 stream=1",
+            dut->comp_cmd_node_id_o, dut->comp_cmd_stream_messages_o);
+    pass = 0;
+  }
+
+  dut->comp_cmd_ready_i = 1;
+  tick(dut);
+  dut->stream_msg_ready_i = 1;
+  int descriptor_count = 0;
+  for (int cycles = 0; pass && cycles < 500 && descriptor_count < 9; ++cycles) {
+    if (dut->stream_msg_valid_o) descriptor_count++;
+    tick(dut);
+  }
+  if (pass && descriptor_count != 9) {
+    fprintf(stderr, "\n    FAIL: stream resumed with %d/9 descriptors", descriptor_count);
+    pass = 0;
+  }
+
+  printf("%s\n", pass ? "PASS" : "FAIL");
+  return pass ? 0 : 1;
+}
+
 int run_test(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
   auto* dut = new Vgbp_pe_control_subsystem_top;
@@ -487,11 +664,14 @@ int run_test(int argc, char** argv) {
   failures += test_empty_queue_idle(dut);
   failures += test_factor_variable_priority(dut);
   failures += test_two_explicit_starts_same_pe(dut);
+  failures += test_high_degree_stream_messages(dut);
+  failures += test_degree_287_stream_messages(dut);
+  failures += test_stream_context_waits_for_command_slot(dut);
 
   if (failures == 0) {
-    printf("\nAll 8 tests PASSED\n");
+    printf("\nAll 11 tests PASSED\n");
   } else {
-    printf("\n%d of 8 tests FAILED\n", failures);
+    printf("\n%d of 11 tests FAILED\n", failures);
   }
 
   delete dut;

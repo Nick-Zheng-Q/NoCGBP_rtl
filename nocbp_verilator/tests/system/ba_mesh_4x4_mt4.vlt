@@ -1,0 +1,11 @@
+`verilator_config
+// Keep each PE as a distinct generated module under -O3.  The system harness
+// samples the same white-box counters from all sixteen instances, and the
+// runtime scheduler can partition these module evaluations across mtasks.
+no_inline -module "gbp_pe"
+// These prefix-tree intermediates are bitwise independent but packed into
+// one vector. Splitting them removes false combinational loops, allowing the
+// monolithic 4x4 model to form runtime mtask partitions.
+split_var -module "bsg_scan" -var "t"
+split_var -module "bsg_encode_one_hot" -var "addr"
+split_var -module "bsg_encode_one_hot" -var "v"

@@ -32,6 +32,8 @@ module scoreboard_prefetcher_top (
     // STAGING coordination
     , output logic        staging_reserve_valid_o
     , output logic [3:0]  staging_reserve_words_o
+    , output logic [5:0]  staging_reserve_txn_id_o
+    , output logic [13:0] staging_reserve_base_o
     , input  logic        staging_reserve_ready_i
     , input  logic        staging_batch_closed_i
 
@@ -89,12 +91,16 @@ module scoreboard_prefetcher_top (
     ,.fetch_req_target_x_o(fetch_req_target_x_o)
     ,.fetch_req_target_y_o(fetch_req_target_y_o)
     ,.fetch_req_txn_id_o(fetch_req_txn_id_o)
+    ,.fetch_req_ba_snapshot_o()
     ,.complete_valid_i(complete_valid_i)
+    ,.complete_ready_o()
     ,.complete_txn_id_i(complete_txn_id_i)
     ,.complete_node_id_i(complete_node_id_i)
     ,.complete_consumer_node_id_i(complete_consumer_node_id_i)
     ,.staging_reserve_valid_o(staging_reserve_valid_o)
     ,.staging_reserve_words_o(staging_reserve_words_o)
+    ,.staging_reserve_txn_id_o(staging_reserve_txn_id_o)
+    ,.staging_reserve_base_o(staging_reserve_base_o)
     ,.staging_reserve_ready_i(staging_reserve_ready_i)
     ,.staging_batch_closed_i(staging_batch_closed_i)
     ,.adj_valid_i(adj_valid_i)
@@ -105,13 +111,27 @@ module scoreboard_prefetcher_top (
     ,.adj_is_local_i(adj_is_local_i)
     ,.adj_last_i(adj_last_i)
     ,.adj_edge_idx_i(adj_edge_idx_i)
+    ,.adj_msg_slot_i('0)
+    ,.adj_neighbor_dof_i(4'd1)
     ,.adj_current_node_id_i(adj_current_node_id_i)
+    ,.adj_current_is_factor_i(1'b0)
+    ,.adj_current_is_ba_factor_i(1'b0)
+    ,.remote_base_valid_o()
+    ,.remote_base_consumer_node_id_o()
+    ,.remote_base_edge_idx_o()
+    ,.remote_base_addr_o()
     ,.reset_valid_i(reset_valid_i)
     ,.reset_node_id_i(reset_node_id_i)
     ,.reset_is_factor_i(reset_is_factor_i)
+    ,.clear_staging_i(1'b0)
     ,.node_ready_o(node_ready_o)
     ,.scoreboard_occupancy_o(scoreboard_occupancy_o)
     ,.scoreboard_full_o(scoreboard_full_o)
+    ,.remote_message_valid_o()
+    ,.remote_message_ready_i(1'b1)
+    ,.remote_message_consumer_node_id_o()
+    ,.remote_message_edge_idx_o()
+    ,.remote_message_base_addr_o()
   );
 
   assign debug_node_has_edge_20 = node_ready_o[20];

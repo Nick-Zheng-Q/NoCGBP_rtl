@@ -44,6 +44,7 @@ static void reset_dut(Vnoc_adapter_top* dut, int cycles = 5) {
   dut->noc_inject_data_i = 0;
   dut->noc_inject_src_x_i = 0;
   dut->noc_inject_src_y_i = 0;
+  dut->rx_fetch_req_ready_i = 0;
   dut->noc_out_ready_i = 1;
   for (int i = 0; i < cycles; ++i) {
     tick(dut);
@@ -145,6 +146,62 @@ static int test_rx_fetch_request(Vnoc_adapter_top* dut) {
   } else {
     pass = 1;
   }
+
+  printf("%s\n", pass ? "PASS" : "FAIL");
+  return pass ? 0 : 1;
+}
+
+static bool inject_fetch_request(Vnoc_adapter_top* dut, uint16_t target,
+                                 uint16_t consumer, uint8_t txn_id) {
+  dut->noc_inject_v_i = 1;
+  dut->noc_inject_addr_i = 0x1004;
+  dut->noc_inject_data_i = (uint32_t(txn_id) << 20) | (uint32_t(target) << 10) | consumer;
+  dut->noc_inject_src_x_i = 3;
+  dut->noc_inject_src_y_i = 2;
+  for (int cycle = 0; cycle < 20; ++cycle) {
+    tick(dut);
+    if (dut->noc_inject_ready_o) {
+      dut->noc_inject_v_i = 0;
+      tick(dut);
+      return true;
+    }
+  }
+  dut->noc_inject_v_i = 0;
+  return false;
+}
+
+static int test_rx_fetch_request_fifo(Vnoc_adapter_top* dut) {
+  printf("  Test Case 2b: Incoming FETCH_REQUEST FIFO ordering...");
+  reset_dut(dut);
+  int pass = 1;
+
+  if (!inject_fetch_request(dut, 0x10, 0x20, 1) ||
+      !inject_fetch_request(dut, 0x11, 0x21, 2) ||
+      !inject_fetch_request(dut, 0x12, 0x22, 3)) {
+    fprintf(stderr, "\n    FAIL: request injection did not complete");
+    pass = 0;
+  }
+  if (pass && (!dut->rx_fetch_req_valid_o || dut->rx_fetch_req_target_node_id_o != 0x10 ||
+               dut->rx_fetch_req_txn_id_o != 1)) {
+    fprintf(stderr, "\n    FAIL: FIFO head was not the first request");
+    pass = 0;
+  }
+
+  dut->rx_fetch_req_ready_i = 1;
+  tick(dut);
+  if (pass && (!dut->rx_fetch_req_valid_o || dut->rx_fetch_req_target_node_id_o != 0x11 ||
+               dut->rx_fetch_req_txn_id_o != 2)) {
+    fprintf(stderr, "\n    FAIL: FIFO did not advance to the second request");
+    pass = 0;
+  }
+  tick(dut);
+  if (pass && (!dut->rx_fetch_req_valid_o || dut->rx_fetch_req_target_node_id_o != 0x12 ||
+               dut->rx_fetch_req_txn_id_o != 3)) {
+    fprintf(stderr, "\n    FAIL: FIFO did not advance to the third request");
+    pass = 0;
+  }
+  dut->rx_fetch_req_ready_i = 0;
+  tick(dut);
 
   printf("%s\n", pass ? "PASS" : "FAIL");
   return pass ? 0 : 1;
@@ -451,6 +508,144 @@ static int test_simultaneous_tx_arbitration(Vnoc_adapter_top* dut) {
   return pass ? 0 : 1;
 }
 
+// A response already in flight must make progress even while both shorter TX
+// sources remain continuously valid.
+static int test_response_not_starved(Vnoc_adapter_top* dut) {
+  printf("  Test Case 9: Response progress under TX contention...");
+  reset_dut(dut);
+  int pass = 1;
+
+  dut->tx_fetch_resp_valid_i = 1;
+  dut->tx_fetch_resp_node_id_i = 0x12;
+  dut->tx_fetch_resp_consumer_node_id_i = 0x34;
+  dut->tx_fetch_resp_state_words_i = 1;
+  dut->tx_fetch_resp_data_i = 0x3f800000;
+  dut->tx_fetch_resp_data_valid_i = 1;
+  dut->tx_fetch_resp_last_i = 1;
+  dut->tx_fetch_resp_txn_id_i = 9;
+
+  bool meta_accepted = false;
+  for (int cycle = 0; cycle < 50; ++cycle) {
+    dut->clk = 0;
+    dut->eval();
+    if (dut->tx_fetch_resp_ready_o) {
+      meta_accepted = true;
+    }
+    dut->clk = 1;
+    dut->eval();
+    if (meta_accepted) break;
+  }
+  if (!meta_accepted) {
+    fprintf(stderr, "\n    FAIL: response metadata was not accepted");
+    pass = 0;
+  }
+
+  dut->tx_fetch_resp_valid_i = 0;
+  dut->tx_fetch_resp_data_valid_i = 0;
+  dut->tx_notif_valid_i = 1;
+  dut->tx_notif_source_node_id_i = 0x10;
+  dut->tx_notif_target_x_i = 1;
+  dut->tx_notif_target_y_i = 1;
+  dut->tx_fetch_req_valid_i = 1;
+  dut->tx_fetch_req_target_node_id_i = 0x20;
+  dut->tx_fetch_req_consumer_node_id_i = 0x30;
+  dut->tx_fetch_req_target_x_i = 2;
+  dut->tx_fetch_req_target_y_i = 2;
+
+  // RESP_DATA has a buffered word. Its pre-edge grant must exclude both
+  // continuously-valid short sources.
+  dut->clk = 0;
+  dut->eval();
+  if (pass && (dut->tx_notif_ready_o || dut->tx_fetch_req_ready_o)) {
+    fprintf(stderr, "\n    FAIL: short TX source bypassed response DATA");
+    pass = 0;
+  }
+  dut->clk = 1;
+  dut->eval();
+
+  // The following cycle is RESP_DONE and must retain the same priority.
+  dut->clk = 0;
+  dut->eval();
+  if (pass && (dut->tx_notif_ready_o || dut->tx_fetch_req_ready_o ||
+               !dut->tx_fetch_resp_ready_o)) {
+    fprintf(stderr, "\n    FAIL: response DONE did not retain TX priority");
+    pass = 0;
+  }
+  dut->clk = 1;
+  dut->eval();
+
+  dut->tx_notif_valid_i = 0;
+  dut->tx_fetch_req_valid_i = 0;
+  tick(dut); tick(dut);
+  printf("%s\n", pass ? "PASS" : "FAIL");
+  return pass ? 0 : 1;
+}
+
+static bool inject_response_store(Vnoc_adapter_top* dut, uint16_t addr,
+                                  uint32_t data, uint8_t src_x, uint8_t src_y,
+                                  uint8_t expected_txn, bool expect_data,
+                                  bool expected_last, bool expect_done) {
+  dut->noc_inject_v_i = 1;
+  dut->noc_inject_addr_i = addr;
+  dut->noc_inject_data_i = data;
+  dut->noc_inject_src_x_i = src_x;
+  dut->noc_inject_src_y_i = src_y;
+  bool accepted = false, seen = false;
+  for (int cycle = 0; cycle < 20; ++cycle) {
+    dut->clk = 0; dut->eval();
+    const bool ready = dut->noc_inject_ready_o;
+    dut->clk = 1; dut->eval();
+    if (ready) { accepted = true; break; }
+  }
+  dut->noc_inject_v_i = 0;
+  for (int cycle = 0; cycle < 20 && !seen; ++cycle) {
+    dut->clk = 0; dut->eval();
+    if (dut->rx_fetch_resp_valid_o) {
+      seen = (dut->rx_fetch_resp_txn_id_o == expected_txn)
+          && (bool(dut->rx_fetch_resp_data_valid_o) == expect_data)
+          && (!expect_data || bool(dut->rx_fetch_resp_last_o) == expected_last)
+          && (bool(dut->rx_fetch_resp_done_valid_o) == expect_done);
+    }
+    dut->clk = 1; dut->eval();
+  }
+  if (!(accepted && seen)) {
+    std::fprintf(stderr,
+                 "\n    response store addr=0x%x exp_txn=%u accepted=%d seen=%d got_valid=%d got_txn=%u data=%d last=%d done=%d",
+                 addr, expected_txn, accepted, seen, dut->rx_fetch_resp_valid_o,
+                 unsigned(dut->rx_fetch_resp_txn_id_o), dut->rx_fetch_resp_data_valid_o,
+                 dut->rx_fetch_resp_last_o, dut->rx_fetch_resp_done_valid_o);
+  }
+  return accepted && seen;
+}
+
+static int test_interleaved_response_sources(Vnoc_adapter_top* dut) {
+  printf("  Test Case 10: Interleaved response source contexts...");
+  reset_dut(dut);
+  int pass = 1;
+  // META payload is {is_factor, txn_id, padding, state_words}.
+  pass &= inject_response_store(dut, 0x1010, (5u << 25) | 2u,
+                                1, 1, 5, false, false, false);
+  pass &= inject_response_store(dut, 0x1010, (9u << 25) | 3u,
+                                2, 2, 9, false, false, false);
+  pass &= inject_response_store(dut, 0x1014, 0xA1u,
+                                1, 1, 5, true, false, false);
+  pass &= inject_response_store(dut, 0x1014, 0xB1u,
+                                2, 2, 9, true, false, false);
+  pass &= inject_response_store(dut, 0x1014, 0xA2u,
+                                1, 1, 5, true, true, false);
+  pass &= inject_response_store(dut, 0x1014, 0xB2u,
+                                2, 2, 9, true, false, false);
+  pass &= inject_response_store(dut, 0x1014, 0xB3u,
+                                2, 2, 9, true, true, false);
+  pass &= inject_response_store(dut, 0x1018, (9u << 26) | (0x32u << 10) | 0x22u,
+                                2, 2, 9, false, false, true);
+  pass &= inject_response_store(dut, 0x1018, (5u << 26) | (0x31u << 10) | 0x21u,
+                                1, 1, 5, false, false, true);
+  if (!pass) fprintf(stderr, "\n    FAIL: interleaved source lost txn/count context");
+  printf("%s\n", pass ? "PASS" : "FAIL");
+  return pass ? 0 : 1;
+}
+
 int run_test(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
   auto* dut = new Vnoc_adapter_top;
@@ -460,17 +655,20 @@ int run_test(int argc, char** argv) {
   printf("noc_adapter unit tests (from 12_noc_adapter.md):\n");
   failures += test_rx_notification(dut);
   failures += test_rx_fetch_request(dut);
+  failures += test_rx_fetch_request_fifo(dut);
   failures += test_tx_notification(dut);
   failures += test_credit_stall(dut);
   failures += test_tx_notif_packet_fields(dut);
   failures += test_tx_fetch_req_packet_fields(dut);
   failures += test_credit_exhaustion(dut);
   failures += test_simultaneous_tx_arbitration(dut);
+  failures += test_response_not_starved(dut);
+  failures += test_interleaved_response_sources(dut);
 
   if (failures == 0) {
-    printf("\nAll 8 tests PASSED\n");
+    printf("\nAll 11 tests PASSED\n");
   } else {
-    printf("\n%d of 8 tests FAILED\n", failures);
+    printf("\n%d of 11 tests FAILED\n", failures);
   }
 
   delete dut;

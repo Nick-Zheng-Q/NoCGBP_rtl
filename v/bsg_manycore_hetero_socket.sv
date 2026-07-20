@@ -114,6 +114,7 @@ module bsg_manycore_hetero_socket
     ,.sys_done_valid_o()
     ,.sys_done_node_id_o()
     ,.sys_done_is_factor_o()
+    ,.sys_spm_writes_idle_o()
     ,.dma_spm_rd_valid_i(1'b0)
     ,.dma_spm_rd_ready_o()
     ,.dma_spm_rd_addr_i('0)

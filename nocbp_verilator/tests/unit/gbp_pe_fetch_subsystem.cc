@@ -29,6 +29,7 @@ static void reset_dut(Vgbp_pe_fetch_subsystem_top* dut) {
   dut->rx_notif_valid_i = 0;
   dut->tx_fetch_req_ready_i = 1;
   dut->remote_ready_i = 1;
+  dut->remote_message_ready_i = 1;
   for (int i = 0; i < 5; ++i) tick(dut);
   dut->rst_n = 1;
   for (int i = 0; i < 3; ++i) tick(dut);
@@ -184,6 +185,7 @@ static int test_response_full_path(Vgbp_pe_fetch_subsystem_top* dut) {
   printf("  Test 4: Response Full Path...");
   reset_dut(dut);
   int pass = 1;
+  dut->remote_message_ready_i = 0;
 
   // Register remote edge: consumer=0x10, neighbor=0x20
   dut->adj_valid_i = 1;
@@ -254,6 +256,26 @@ static int test_response_full_path(Vgbp_pe_fetch_subsystem_top* dut) {
   dut->rx_fetch_resp_done_valid_i = 0;
 
   // Completion is delayed until response data has been written to SPM.
+  int message_cycles = 0;
+  while (!dut->remote_message_valid_o && message_cycles < 50) {
+    tick(dut);
+    message_cycles++;
+  }
+  if (message_cycles >= 50) {
+    fprintf(stderr, "\n    FAIL: post-staging remote message was not published");
+    pass = 0;
+  }
+  if (pass && (dut->remote_message_consumer_node_id_o != 0x10
+               || dut->remote_message_edge_idx_o != 0
+               || dut->remote_message_base_addr_o != 0x3bc0)) {
+    fprintf(stderr, "\n    FAIL: remote message consumer=%x edge=%d base=0x%x",
+            dut->remote_message_consumer_node_id_o,
+            dut->remote_message_edge_idx_o,
+            dut->remote_message_base_addr_o);
+    pass = 0;
+  }
+  dut->remote_message_ready_i = 1;
+  tick(dut);
   wait_node_ready(dut, 0x10);
 
   // Verify node_ready_o[0x10] is high
@@ -608,11 +630,12 @@ static int test_node_ready_mixed(Vgbp_pe_fetch_subsystem_top* dut) {
     fprintf(stderr, "\n    FAIL: fetch request never asserted");
     pass = 0;
   }
+  const uint32_t remote_txn_id = dut->tx_fetch_req_txn_id_o;
   tick(dut);
 
   dut->rx_fetch_resp_valid_i = 1;
   dut->rx_fetch_resp_done_valid_i = 1;
-  dut->rx_fetch_resp_txn_id_i = 1;
+  dut->rx_fetch_resp_txn_id_i = remote_txn_id;
   dut->rx_fetch_resp_consumer_node_id_i = 0x50;
   tick(dut);
   dut->rx_fetch_resp_valid_i = 0;

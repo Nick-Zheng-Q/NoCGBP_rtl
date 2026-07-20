@@ -1,0 +1,3 @@
+top: ba_so3_rotation_top
+top_sv: tops/unit/ba_so3_rotation_top.sv
+rtl_f: tests/unit/ba_so3_rotation.f

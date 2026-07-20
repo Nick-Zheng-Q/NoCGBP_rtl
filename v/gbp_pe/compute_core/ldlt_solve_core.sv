@@ -13,6 +13,9 @@
 
 module ldlt_solve_core
   import gbp_op_pkg::*;
+#(
+    parameter bit EXTERNAL_SHARED_ARITH_P = 1'b0
+)
 (
     input logic clk_i,
     input logic reset_i,
@@ -37,7 +40,21 @@ module ldlt_solve_core
     output logic                                          rsp_fail_o,
     output logic                                          rsp_regularized_o,
     output logic                                          rsp_nan_guard_o,
-    output logic     [                              31:0] rsp_min_pivot_o
+    output logic     [                              31:0] rsp_min_pivot_o,
+
+    output logic [7:0] shared_fma_valid_o,
+    output logic [2:0] shared_fma_op_o [8],
+    output fp32_t shared_fma_a_o [8],
+    output fp32_t shared_fma_b_o [8],
+    output fp32_t shared_fma_c_o [8],
+    input logic [7:0] shared_fma_valid_i,
+    input fp32_t shared_fma_z_i [8],
+    output logic shared_div_valid_o,
+    input logic shared_div_ready_i,
+    output fp32_t shared_div_a_o,
+    output fp32_t shared_div_b_o,
+    input logic shared_div_valid_i,
+    input fp32_t shared_div_z_i
 );
 
   localparam int FP_E = 8;
@@ -149,6 +166,7 @@ module ldlt_solve_core
   uop_e uop_r, wait_uop_r;
   fpu_wait_e wait_kind_r, wait_start;
   logic fpu_wait_done;
+  logic fma_chain_start;
   logic recip_launch;
   logic recip_pending_r;
   logic [2:0] recip_k_r;
@@ -156,6 +174,7 @@ module ldlt_solve_core
 
   // Counters
   logic [5:0] k_r;
+  logic [5:0] diag_retire_base_r;
   logic [2:0] i_r, j_r, r_r;
   logic [2:0] d_red_count_r;
 
@@ -300,20 +319,34 @@ module ldlt_solve_core
   end
 
 
-  for (genvar fma_lane = 0; fma_lane < SOLVE_LANES; fma_lane++) begin : gen_fma_pipe
-    fp32_fma_pipe u_fma (
-        .clk_i(clk_i),
-        .reset_i(reset_i),
-        .v_i(fma_v_i[fma_lane]),
-        .op_i(fma_op_i[fma_lane]),
-        .a_i(fma_a_i[fma_lane]),
-        .b_i(fma_b_i[fma_lane]),
-        .c_i(fma_c_i[fma_lane]),
-        .ready_and_o(),
-        .v_o(fma_v_o[fma_lane]),
-        .z_o(fma_z_o[fma_lane])
-    );
+  always_comb begin
+    for (int lane = 0; lane < SOLVE_LANES; lane++) begin
+      shared_fma_valid_o[lane] = fma_v_i[lane];
+      shared_fma_op_o[lane] = fma_op_i[lane];
+      shared_fma_a_o[lane] = fma_a_i[lane];
+      shared_fma_b_o[lane] = fma_b_i[lane];
+      shared_fma_c_o[lane] = fma_c_i[lane];
+    end
   end
+
+  generate
+    if (EXTERNAL_SHARED_ARITH_P) begin : gen_external_fma
+      always_comb begin
+        fma_v_o = shared_fma_valid_i;
+        for (int lane = 0; lane < SOLVE_LANES; lane++)
+          fma_z_o[lane] = shared_fma_z_i[lane];
+      end
+    end else begin : gen_local_fma
+      for (genvar fma_lane = 0; fma_lane < SOLVE_LANES; fma_lane++) begin : gen_fma_pipe
+        fp32_fma_pipe u_fma (
+            .clk_i(clk_i), .reset_i(reset_i), .v_i(fma_v_i[fma_lane]),
+            .op_i(fma_op_i[fma_lane]), .a_i(fma_a_i[fma_lane]),
+            .b_i(fma_b_i[fma_lane]), .c_i(fma_c_i[fma_lane]),
+            .ready_and_o(), .v_o(fma_v_o[fma_lane]), .z_o(fma_z_o[fma_lane])
+        );
+      end
+    end
+  endgenerate
 
 
 
@@ -323,25 +356,27 @@ module ldlt_solve_core
   logic div_in_ready, div_in_valid, div_out_valid;
   fp32_t div_a_i, div_b_i, div_z_o;
 
-  divSqrtFN #(
-      .expWidth(FP_E),
-      .sigWidth(FP_M + 1),
-      .bits_per_iter_p(2)
-  ) u_div (
-      .nReset(~reset_i),
-      .clock(clk_i),
-      .control(`flControl_default),
-      .inReady(div_in_ready),
-      .inValid(div_in_valid),
-      .sqrtOp(1'b0),
-      .a(div_a_i),
-      .b(div_b_i),
-      .roundingMode(3'b000),
-      .outValid(div_out_valid),
-      .sqrtOpOut(),
-      .out(div_z_o),
-      .exceptionFlags()
-  );
+  assign shared_div_valid_o = div_in_valid;
+  assign shared_div_a_o = div_a_i;
+  assign shared_div_b_o = div_b_i;
+
+  generate
+    if (EXTERNAL_SHARED_ARITH_P) begin : gen_external_div
+      assign div_in_ready = shared_div_ready_i;
+      assign div_out_valid = shared_div_valid_i;
+      assign div_z_o = shared_div_z_i;
+    end else begin : gen_local_div
+      divSqrtFN #(
+          .expWidth(FP_E), .sigWidth(FP_M + 1), .bits_per_iter_p(2)
+      ) u_div (
+          .nReset(~reset_i), .clock(clk_i), .control(`flControl_default),
+          .inReady(div_in_ready), .inValid(div_in_valid), .sqrtOp(1'b0),
+          .a(div_a_i), .b(div_b_i), .roundingMode(3'b000),
+          .outValid(div_out_valid), .sqrtOpOut(), .out(div_z_o),
+          .exceptionFlags()
+      );
+    end
+  endgenerate
 
   // ----------------------------------------------------------
   // Helper: is NaN or Inf?
@@ -358,6 +393,7 @@ module ldlt_solve_core
     next_state   = state_r;
     wait_start   = WAIT_NONE;
     fpu_wait_done = 1'b0;
+    fma_chain_start = 1'b0;
     recip_launch  = 1'b0;
     add_v_i      = 1'b0;
     add_a_i      = '0;
@@ -449,6 +485,56 @@ module ldlt_solve_core
         end
         WAIT_FMA: begin
           fpu_wait_done = fma_done_all;
+          if (fma_done_all) begin
+            unique case (wait_uop_r)
+              UOP_FACTOR_L_COL_MUL1: begin
+                if (j_r + 1 < k_r) begin
+                  for (int ll = 0; ll < SOLVE_LANES; ll++) begin
+                    if (k_r + 1 + ll < d) begin
+                      fma_v_i[ll]      = 1'b1;
+                      fma_active_d[ll] = 1'b1;
+                      fma_op_i[ll]     = 3'b010;
+                      fma_a_i[ll]      = L[k_r + 1 + ll][j_r + 1];
+                      fma_b_i[ll]      = LD[k_r][j_r + 1];
+                      fma_c_i[ll]      = fma_z_o[ll];
+                    end
+                  end
+                  fma_chain_start = 1'b1;
+                end
+              end
+              UOP_FORWARD_MUL: begin
+                if (j_r + 1 < i_r) begin
+                  for (int rr = 0; rr < SOLVE_LANES; rr++) begin
+                    if (rr < req_nrhs_i) begin
+                      fma_v_i[rr]      = 1'b1;
+                      fma_active_d[rr] = 1'b1;
+                      fma_op_i[rr]     = 3'b010;
+                      fma_a_i[rr]      = L[i_r][j_r + 1];
+                      fma_b_i[rr]      = B[j_r + 1][rr];
+                      fma_c_i[rr]      = fma_z_o[rr];
+                    end
+                  end
+                  fma_chain_start = 1'b1;
+                end
+              end
+              UOP_BACKWARD_MUL: begin
+                if (j_r > i_r + 1) begin
+                  for (int rr = 0; rr < SOLVE_LANES; rr++) begin
+                    if (rr < req_nrhs_i) begin
+                      fma_v_i[rr]      = 1'b1;
+                      fma_active_d[rr] = 1'b1;
+                      fma_op_i[rr]     = 3'b010;
+                      fma_a_i[rr]      = L[j_r - 1][i_r];
+                      fma_b_i[rr]      = B[j_r - 1][rr];
+                      fma_c_i[rr]      = fma_z_o[rr];
+                    end
+                  end
+                  fma_chain_start = 1'b1;
+                end
+              end
+              default: ;
+            endcase
+          end
         end
         WAIT_VEC_ADD: begin
           fpu_wait_done = add_vec_done_all;
@@ -723,8 +809,14 @@ module ldlt_solve_core
           if (uop_r == UOP_DIAG_SCALE && k_r < (d * req_nrhs_i)) begin
             for (int ll = 0; ll < SOLVE_LANES; ll++) begin
               automatic int task_idx = k_r + ll;
-              automatic int row_idx  = (req_nrhs_i == 0) ? 0 : (task_idx / req_nrhs_i);
-              automatic int rhs_idx  = (req_nrhs_i == 0) ? 0 : (task_idx % req_nrhs_i);
+              automatic int row_idx = 0;
+              automatic int rhs_idx = task_idx;
+              for (int scan_row = 1; scan_row < GBP_MAX_VAR_DIM; scan_row++) begin
+                if (task_idx >= scan_row * req_nrhs_i) begin
+                  row_idx = scan_row;
+                  rhs_idx = task_idx - scan_row * req_nrhs_i;
+                end
+              end
               if (task_idx < (d * req_nrhs_i)) begin
                 fma_v_i[ll]      = 1'b1;
                 fma_active_d[ll] = 1'b1;
@@ -734,7 +826,6 @@ module ldlt_solve_core
                 fma_c_i[ll]      = '0;
               end
             end
-            wait_start = WAIT_FMA;
           end
         end
 
@@ -782,6 +873,7 @@ module ldlt_solve_core
       wait_uop_r    <= UOP_NONE;
       uop_r         <= UOP_NONE;
       k_r           <= '0;
+      diag_retire_base_r <= '0;
       i_r           <= '0;
       j_r           <= '0;
       r_r           <= '0;
@@ -812,9 +904,9 @@ module ldlt_solve_core
         wait_uop_r   <= (state_r == ST_REGULARIZE) ? UOP_REG_ADD : uop_r;
         fma_active_r   <= fma_active_d;
       end else if (fpu_wait_done) begin
-        wait_kind_r  <= WAIT_NONE;
-        wait_uop_r   <= UOP_NONE;
-        fma_active_r   <= '0;
+        wait_kind_r  <= fma_chain_start ? WAIT_FMA : WAIT_NONE;
+        wait_uop_r   <= fma_chain_start ? wait_uop_r : UOP_NONE;
+        fma_active_r <= fma_chain_start ? fma_active_d : '0;
         unique case (wait_uop_r)
           UOP_REG_ADD: begin
             for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
@@ -827,7 +919,8 @@ module ldlt_solve_core
             k_r     <= '0;
             i_r     <= '0;
             j_r     <= '0;
-            uop_r   <= UOP_FACTOR_D_INIT;
+            acc_r   <= add_vec_z_o[0];
+            uop_r   <= UOP_FACTOR_D_FINISH;
           end
           UOP_FACTOR_D_MUL1: begin
             for (int rr = 0; rr < SOLVE_LANES; rr++) begin
@@ -918,8 +1011,12 @@ module ldlt_solve_core
             for (int rr = 0; rr < SOLVE_LANES; rr++) begin
               if (k_r + 1 + rr < d) acc_vec_r[rr] <= fma_z_o[rr];
             end
-            j_r   <= j_r + 1;
-            uop_r <= UOP_FACTOR_L_COL_MUL1;
+            if (j_r + 1 >= k_r) begin
+              uop_r <= UOP_FACTOR_L_COL_SCALE;
+            end else begin
+              j_r   <= j_r + 1;
+              uop_r <= UOP_FACTOR_L_COL_MUL1;
+            end
           end
           UOP_FACTOR_L_COL_MUL2: begin
             for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
@@ -946,7 +1043,8 @@ module ldlt_solve_core
               k_r   <= k_r + 1;
               i_r   <= k_r + 2;
               j_r   <= '0;
-              uop_r <= UOP_FACTOR_D_INIT;
+              acc_r <= A[k_r + 1][k_r + 1];
+              uop_r <= UOP_FACTOR_D_MUL1;
             end else begin
               state_r <= ST_FORWARD;
               k_r     <= '0;
@@ -956,32 +1054,63 @@ module ldlt_solve_core
             end
           end
           UOP_FORWARD_MUL: begin
-            for (int rr = 0; rr < SOLVE_LANES; rr++) begin
-              if (rr < req_nrhs_i) acc_vec_r[rr] <= fma_z_o[rr];
-            end
-            j_r <= j_r + 1;
-            uop_r <= UOP_FORWARD_MUL;
-          end
-          UOP_DIAG_SCALE: begin
-            for (int ll = 0; ll < SOLVE_LANES; ll++) begin
-              automatic int task_idx = k_r + ll;
-              automatic int row_idx  = (req_nrhs_i == 0) ? 0 : (task_idx / req_nrhs_i);
-              automatic int rhs_idx  = (req_nrhs_i == 0) ? 0 : (task_idx % req_nrhs_i);
-              if (task_idx < (d * req_nrhs_i)) begin
-                B[row_idx][rhs_idx] <= fma_z_o[ll];
-                if (is_nan_or_inf(fma_z_o[ll])) nan_guard_r <= 1'b1;
+            if (j_r + 1 >= i_r) begin
+              for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                if (rr < req_nrhs_i) begin
+                  B[i_r][rr] <= fma_z_o[rr];
+                  if (is_nan_or_inf(fma_z_o[rr])) nan_guard_r <= 1'b1;
+                end
+                if (i_r + 1 < d) begin
+                  if (rr < req_nrhs_i) acc_vec_r[rr] <= B[i_r + 1][rr];
+                  else acc_vec_r[rr] <= '0;
+                end
               end
+              if (i_r + 1 < d) begin
+                i_r   <= i_r + 1;
+                j_r   <= '0;
+                uop_r <= UOP_FORWARD_MUL;
+              end else begin
+                state_r <= ST_DIAG;
+                k_r     <= '0;
+                diag_retire_base_r <= '0;
+                i_r     <= '0;
+                uop_r   <= UOP_DIAG_SCALE;
+              end
+            end else begin
+              for (int rr = 0; rr < SOLVE_LANES; rr++) begin
+                if (rr < req_nrhs_i) acc_vec_r[rr] <= fma_z_o[rr];
+              end
+              j_r   <= j_r + 1;
+              uop_r <= UOP_FORWARD_MUL;
             end
-            k_r <= k_r + SOLVE_LANES;
-            if (k_r + SOLVE_LANES >= (d * req_nrhs_i)) uop_r <= UOP_DIAG_FINISH;
-            else uop_r <= UOP_DIAG_SCALE;
           end
           UOP_BACKWARD_MUL: begin
-            for (int rr = 0; rr < SOLVE_LANES; rr++) begin
-              if (rr < req_nrhs_i) acc_vec_r[rr] <= fma_z_o[rr];
+            if (j_r == i_r + 1) begin
+              for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                if (rr < req_nrhs_i) begin
+                  B[i_r][rr] <= fma_z_o[rr];
+                  if (is_nan_or_inf(fma_z_o[rr])) nan_guard_r <= 1'b1;
+                end
+                if (i_r != 0) begin
+                  if (rr < req_nrhs_i) acc_vec_r[rr] <= B[i_r - 1][rr];
+                  else acc_vec_r[rr] <= '0;
+                end
+              end
+              if (i_r != 0) begin
+                i_r   <= i_r - 1;
+                j_r   <= d - 1;
+                uop_r <= UOP_BACKWARD_MUL;
+              end else begin
+                state_r <= ST_PACK;
+                uop_r   <= UOP_NONE;
+              end
+            end else begin
+              for (int rr = 0; rr < SOLVE_LANES; rr++) begin
+                if (rr < req_nrhs_i) acc_vec_r[rr] <= fma_z_o[rr];
+              end
+              j_r   <= j_r - 1;
+              uop_r <= UOP_BACKWARD_MUL;
             end
-            j_r <= j_r - 1;
-            uop_r <= UOP_BACKWARD_MUL;
           end
           default: ;
         endcase
@@ -1065,7 +1194,8 @@ module ldlt_solve_core
               k_r   <= '0;
               i_r   <= '0;
               j_r   <= '0;
-              uop_r <= UOP_FACTOR_D_INIT;
+              acc_r <= A[0][0];
+              uop_r <= UOP_FACTOR_D_FINISH;
             end else if (wait_start == WAIT_REG_VEC_ADD) begin
               uop_r <= UOP_REG_ADD;
             end
@@ -1117,11 +1247,25 @@ module ldlt_solve_core
               end
               UOP_FACTOR_D_RECIP_WAIT: begin
                 if (!recip_pending_r || (div_out_valid && recip_k_r == k_r[2:0])) begin
-                  state_r <= ST_FORWARD;
-                  k_r     <= '0;
-                  i_r     <= '0;
-                  r_r     <= '0;
-                  uop_r   <= UOP_FORWARD_INIT;
+                  if (d > 1) begin
+                    for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                      if (rr < req_nrhs_i) acc_vec_r[rr] <= B[1][rr];
+                      else acc_vec_r[rr] <= '0;
+                    end
+                    state_r <= ST_FORWARD;
+                    k_r     <= '0;
+                    i_r     <= 3'd1;
+                    j_r     <= '0;
+                    r_r     <= '0;
+                    uop_r   <= UOP_FORWARD_MUL;
+                  end else begin
+                    state_r <= ST_DIAG;
+                    k_r     <= '0;
+                    diag_retire_base_r <= '0;
+                    i_r     <= '0;
+                    r_r     <= '0;
+                    uop_r   <= UOP_DIAG_SCALE;
+                  end
                 end
               end
               UOP_FACTOR_L_INIT: begin
@@ -1167,12 +1311,27 @@ module ldlt_solve_core
           ST_FORWARD: begin
             unique case (uop_r)
               UOP_FORWARD_INIT: begin
-                for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
-                  if (rr < req_nrhs_i) acc_vec_r[rr] <= B[i_r][rr];
-                  else acc_vec_r[rr] <= '0;
+                if (i_r == 0 && d > 1) begin
+                  for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                    if (rr < req_nrhs_i) acc_vec_r[rr] <= B[1][rr];
+                    else acc_vec_r[rr] <= '0;
+                  end
+                  i_r   <= 3'd1;
+                  j_r   <= '0;
+                  uop_r <= UOP_FORWARD_MUL;
+                end else if (i_r == 0) begin
+                  state_r <= ST_DIAG;
+                  k_r     <= '0;
+                  diag_retire_base_r <= '0;
+                  uop_r   <= UOP_DIAG_SCALE;
+                end else begin
+                  for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                    if (rr < req_nrhs_i) acc_vec_r[rr] <= B[i_r][rr];
+                    else acc_vec_r[rr] <= '0;
+                  end
+                  j_r   <= '0;
+                  uop_r <= UOP_FORWARD_MUL;
                 end
-                j_r               <= '0;
-                uop_r             <= (i_r == 0) ? UOP_FORWARD_FINISH : UOP_FORWARD_MUL;
               end
               UOP_FORWARD_MUL: begin
                 if (j_r >= i_r) uop_r <= UOP_FORWARD_FINISH;
@@ -1191,6 +1350,7 @@ module ldlt_solve_core
                 end else begin
                   state_r <= ST_DIAG;
                   k_r     <= '0;
+                  diag_retire_base_r <= '0;
                   i_r     <= '0;
                   uop_r   <= UOP_DIAG_SCALE;
                 end
@@ -1200,7 +1360,29 @@ module ldlt_solve_core
           end
 
           ST_DIAG: begin
-            if (uop_r == UOP_DIAG_FINISH) begin
+            if (uop_r == UOP_DIAG_SCALE && k_r < (d * req_nrhs_i)) begin
+              k_r <= k_r + SOLVE_LANES;
+            end
+            if (uop_r == UOP_DIAG_SCALE && fma_v_o[0]) begin
+              for (int ll = 0; ll < SOLVE_LANES; ll++) begin
+                automatic int task_idx = diag_retire_base_r + ll;
+                automatic int row_idx = 0;
+                automatic int rhs_idx = task_idx;
+                for (int scan_row = 1; scan_row < GBP_MAX_VAR_DIM; scan_row++) begin
+                  if (task_idx >= scan_row * req_nrhs_i) begin
+                    row_idx = scan_row;
+                    rhs_idx = task_idx - scan_row * req_nrhs_i;
+                  end
+                end
+                if (task_idx < (d * req_nrhs_i)) begin
+                  B[row_idx][rhs_idx] <= fma_z_o[ll];
+                  if (is_nan_or_inf(fma_z_o[ll])) nan_guard_r <= 1'b1;
+                end
+              end
+              diag_retire_base_r <= diag_retire_base_r + SOLVE_LANES;
+            end
+            if (uop_r == UOP_DIAG_SCALE && fma_v_o[0]
+                && diag_retire_base_r + SOLVE_LANES >= (d * req_nrhs_i)) begin
               r_r     <= '0;
               k_r     <= '0;
               state_r <= ST_BACKWARD;
@@ -1212,12 +1394,25 @@ module ldlt_solve_core
           ST_BACKWARD: begin
             unique case (uop_r)
               UOP_BACKWARD_INIT: begin
-                for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
-                  if (rr < req_nrhs_i) acc_vec_r[rr] <= B[i_r][rr];
-                  else acc_vec_r[rr] <= '0;
+                if (i_r + 1 >= d && i_r != 0) begin
+                  for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                    if (rr < req_nrhs_i) acc_vec_r[rr] <= B[i_r - 1][rr];
+                    else acc_vec_r[rr] <= '0;
+                  end
+                  i_r   <= i_r - 1;
+                  j_r   <= d - 1;
+                  uop_r <= UOP_BACKWARD_MUL;
+                end else if (i_r + 1 >= d) begin
+                  state_r <= ST_PACK;
+                  uop_r   <= UOP_NONE;
+                end else begin
+                  for (int rr = 0; rr < GBP_MAX_RHS; rr++) begin
+                    if (rr < req_nrhs_i) acc_vec_r[rr] <= B[i_r][rr];
+                    else acc_vec_r[rr] <= '0;
+                  end
+                  j_r   <= d - 1;
+                  uop_r <= UOP_BACKWARD_MUL;
                 end
-                j_r               <= d - 1;
-                uop_r             <= (i_r + 1 >= d) ? UOP_BACKWARD_FINISH : UOP_BACKWARD_MUL;
               end
               UOP_BACKWARD_MUL: begin
                 if (!(j_r > i_r && j_r < d)) uop_r <= UOP_BACKWARD_FINISH;

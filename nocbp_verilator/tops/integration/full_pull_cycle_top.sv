@@ -35,7 +35,9 @@ module full_pull_cycle_top (
     input logic [gbp_pkg::X_CORD_W-1:0]  pe_b_adj_neighbor_x,
     input logic [gbp_pkg::Y_CORD_W-1:0]  pe_b_adj_neighbor_y,
     input logic        pe_b_adj_is_local,
+    input logic [gbp_pkg::DOF_W-1:0] pe_b_adj_neighbor_dof,
     input logic [gbp_pkg::NODE_ID_W-1:0] pe_b_adj_current_node_id,
+    input logic        pe_b_adj_current_is_ba_factor,
 
     // PE_B outputs
     output logic [gbp_pkg::NUM_NODES_PER_PE-1:0] pe_b_node_ready,
@@ -99,7 +101,10 @@ module full_pull_cycle_top (
     ,.reset_valid_o()
     ,.reset_node_id_o()
     ,.reset_is_factor_o()
+    ,.local_affected_valid_o()
+    ,.local_affected_node_id_o()
     ,.wb_done_o()
+    ,.idle_o()
   );
 
   logic                  pe_a_ps_tx_valid;
@@ -135,6 +140,7 @@ module full_pull_cycle_top (
     ,.req_target_node_id_i(pe_a_noc_rx_fetch_req_target_node_id)
     ,.req_consumer_node_id_i(pe_a_noc_rx_fetch_req_consumer_node_id)
     ,.req_is_factor_i(pe_a_noc_rx_fetch_req_is_factor)
+    ,.req_ba_snapshot_i(pe_a_noc_rx_fetch_req_ba_snapshot)
     ,.req_fetch_src_x_i(pe_a_noc_rx_fetch_req_src_x)
     ,.req_fetch_src_y_i(pe_a_noc_rx_fetch_req_src_y)
     ,.req_txn_id_i(pe_a_noc_rx_fetch_req_txn_id)
@@ -164,6 +170,7 @@ module full_pull_cycle_top (
   logic [gbp_pkg::NODE_ID_W-1:0] pe_a_noc_rx_fetch_req_target_node_id;
   logic [gbp_pkg::NODE_ID_W-1:0] pe_a_noc_rx_fetch_req_consumer_node_id;
   logic                  pe_a_noc_rx_fetch_req_is_factor;
+  logic                  pe_a_noc_rx_fetch_req_ba_snapshot;
   logic [X_W-1:0]        pe_a_noc_rx_fetch_req_src_x;
   logic [Y_W-1:0]        pe_a_noc_rx_fetch_req_src_y;
   logic [gbp_pkg::TXN_ID_W-1:0] pe_a_noc_rx_fetch_req_txn_id;
@@ -192,6 +199,7 @@ module full_pull_cycle_top (
     ,.tx_fetch_req_target_x_i('0)
     ,.tx_fetch_req_target_y_i('0)
     ,.tx_fetch_req_txn_id_i('0)
+    ,.tx_fetch_req_ba_snapshot_i(1'b0)
     ,.tx_fetch_req_store_idx_i('0)
 
     ,.tx_fetch_resp_valid_i(pe_a_ps_tx_valid)
@@ -219,6 +227,7 @@ module full_pull_cycle_top (
     ,.rx_fetch_req_target_node_id_o(pe_a_noc_rx_fetch_req_target_node_id)
     ,.rx_fetch_req_consumer_node_id_o(pe_a_noc_rx_fetch_req_consumer_node_id)
     ,.rx_fetch_req_is_factor_o(pe_a_noc_rx_fetch_req_is_factor)
+    ,.rx_fetch_req_ba_snapshot_o(pe_a_noc_rx_fetch_req_ba_snapshot)
     ,.rx_fetch_req_src_x_o(pe_a_noc_rx_fetch_req_src_x)
     ,.rx_fetch_req_src_y_o(pe_a_noc_rx_fetch_req_src_y)
     ,.rx_fetch_req_txn_id_o(pe_a_noc_rx_fetch_req_txn_id)
@@ -248,6 +257,14 @@ module full_pull_cycle_top (
   logic [X_W-1:0]        pe_b_sb_fetch_req_target_x;
   logic [Y_W-1:0]        pe_b_sb_fetch_req_target_y;
   logic [gbp_pkg::TXN_ID_W-1:0] pe_b_sb_fetch_req_txn_id;
+  logic                  pe_b_sb_fetch_req_ba_snapshot;
+  logic                  pe_b_complete_ready;
+  logic                  pe_b_staging_reserve_valid;
+  logic [gbp_pkg::STATE_WORDS_W-1:0] pe_b_staging_reserve_words;
+  logic [gbp_pkg::TXN_ID_W-1:0] pe_b_staging_reserve_txn_id;
+  logic [gbp_pkg::SPM_ADDR_W-1:0] pe_b_staging_reserve_base;
+  logic                  pe_b_staging_reserve_ready;
+  logic                  pe_b_staging_batch_closed;
 
   logic                  pe_b_pc_tx_valid;
   logic                  pe_b_pc_tx_ready;
@@ -258,6 +275,7 @@ module full_pull_cycle_top (
   logic [Y_W-1:0]        pe_b_pc_tx_target_y;
   logic [gbp_pkg::TXN_ID_W-1:0] pe_b_pc_tx_txn_id;
   logic [1:0]            pe_b_pc_tx_store_idx;
+  logic                  pe_b_pc_tx_ba_snapshot;
 
   logic                  pe_b_rx_notif_valid;
   logic [gbp_pkg::NODE_ID_W-1:0] pe_b_rx_notif_source_node_id;
@@ -282,14 +300,18 @@ module full_pull_cycle_top (
     ,.fetch_req_target_x_o(pe_b_sb_fetch_req_target_x)
     ,.fetch_req_target_y_o(pe_b_sb_fetch_req_target_y)
     ,.fetch_req_txn_id_o(pe_b_sb_fetch_req_txn_id)
+    ,.fetch_req_ba_snapshot_o(pe_b_sb_fetch_req_ba_snapshot)
     ,.complete_valid_i(pe_b_complete_valid)
+    ,.complete_ready_o(pe_b_complete_ready)
     ,.complete_txn_id_i(pe_b_complete_txn_id)
     ,.complete_node_id_i(pe_b_complete_node_id)
     ,.complete_consumer_node_id_i(pe_b_complete_consumer_node_id)
-    ,.staging_reserve_valid_o()
-    ,.staging_reserve_words_o()
-    ,.staging_reserve_ready_i(1'b1)
-    ,.staging_batch_closed_i(1'b0)
+    ,.staging_reserve_valid_o(pe_b_staging_reserve_valid)
+    ,.staging_reserve_words_o(pe_b_staging_reserve_words)
+    ,.staging_reserve_txn_id_o(pe_b_staging_reserve_txn_id)
+    ,.staging_reserve_base_o(pe_b_staging_reserve_base)
+    ,.staging_reserve_ready_i(pe_b_staging_reserve_ready)
+    ,.staging_batch_closed_i(pe_b_staging_batch_closed)
     ,.adj_valid_i(pe_b_adj_valid)
     ,.adj_ready_o()
     ,.adj_neighbor_id_i(pe_b_adj_neighbor_id)
@@ -298,10 +320,24 @@ module full_pull_cycle_top (
     ,.adj_is_local_i(pe_b_adj_is_local)
     ,.adj_last_i(1'b1)
     ,.adj_edge_idx_i('0)
+    ,.adj_msg_slot_i('0)
+    ,.adj_neighbor_dof_i(pe_b_adj_neighbor_dof)
     ,.adj_current_node_id_i(pe_b_adj_current_node_id)
+    ,.adj_current_is_factor_i(pe_b_adj_current_is_ba_factor)
+    ,.adj_current_is_ba_factor_i(pe_b_adj_current_is_ba_factor)
+    ,.remote_base_valid_o()
+    ,.remote_base_consumer_node_id_o()
+    ,.remote_base_edge_idx_o()
+    ,.remote_base_addr_o()
+    ,.remote_message_valid_o()
+    ,.remote_message_ready_i(1'b1)
+    ,.remote_message_consumer_node_id_o()
+    ,.remote_message_edge_idx_o()
+    ,.remote_message_base_addr_o()
     ,.reset_valid_i(1'b0)
     ,.reset_node_id_i('0)
     ,.reset_is_factor_i(1'b0)
+    ,.clear_staging_i(1'b0)
     ,.node_ready_o(pe_b_node_ready)
     ,.scoreboard_occupancy_o(pe_b_scoreboard_occupancy)
     ,.scoreboard_full_o()
@@ -318,6 +354,7 @@ module full_pull_cycle_top (
     ,.req_target_x_i(pe_b_sb_fetch_req_target_x)
     ,.req_target_y_i(pe_b_sb_fetch_req_target_y)
     ,.req_txn_id_i(pe_b_sb_fetch_req_txn_id)
+    ,.req_ba_snapshot_i(pe_b_sb_fetch_req_ba_snapshot)
     ,.tx_fetch_req_valid_o(pe_b_pc_tx_valid)
     ,.tx_fetch_req_ready_i(pe_b_pc_tx_ready)
     ,.tx_fetch_req_target_node_id_o(pe_b_pc_tx_target_node_id)
@@ -326,6 +363,7 @@ module full_pull_cycle_top (
     ,.tx_fetch_req_target_x_o(pe_b_pc_tx_target_x)
     ,.tx_fetch_req_target_y_o(pe_b_pc_tx_target_y)
     ,.tx_fetch_req_txn_id_o(pe_b_pc_tx_txn_id)
+    ,.tx_fetch_req_ba_snapshot_o(pe_b_pc_tx_ba_snapshot)
     ,.tx_fetch_req_store_idx_o(pe_b_pc_tx_store_idx)
   );
 
@@ -364,12 +402,15 @@ module full_pull_cycle_top (
     ,.tx_fetch_req_target_x_i(pe_b_pc_tx_target_x)
     ,.tx_fetch_req_target_y_i(pe_b_pc_tx_target_y)
     ,.tx_fetch_req_txn_id_i(pe_b_pc_tx_txn_id)
+    ,.tx_fetch_req_ba_snapshot_i(pe_b_pc_tx_ba_snapshot)
     ,.tx_fetch_req_store_idx_i(pe_b_pc_tx_store_idx)
 
     ,.tx_fetch_resp_valid_i(1'b0)
     ,.tx_fetch_resp_ready_o()
     ,.tx_fetch_resp_node_id_i('0)
     ,.tx_fetch_resp_consumer_node_id_i('0)
+    ,.tx_fetch_resp_target_x_i('0)
+    ,.tx_fetch_resp_target_y_i('0)
     ,.tx_fetch_resp_is_factor_i(1'b0)
     ,.tx_fetch_resp_state_words_i('0)
     ,.tx_fetch_resp_data_i('0)
@@ -389,6 +430,7 @@ module full_pull_cycle_top (
     ,.rx_fetch_req_target_node_id_o()
     ,.rx_fetch_req_consumer_node_id_o()
     ,.rx_fetch_req_is_factor_o()
+    ,.rx_fetch_req_ba_snapshot_o()
     ,.rx_fetch_req_src_x_o()
     ,.rx_fetch_req_src_y_o()
     ,.rx_fetch_req_txn_id_o()
@@ -425,16 +467,20 @@ module full_pull_cycle_top (
     ,.staging_wr_ready_i(1'b1)
     ,.staging_wr_addr_o()
     ,.staging_wr_data_o()
+    ,.staging_wr_wstrb_o()
     ,.remote_valid_o(pe_b_remote_valid)
     ,.remote_ready_i(1'b1)
     ,.remote_data_o(pe_b_remote_data)
     ,.remote_last_o(pe_b_remote_last)
-    ,.staging_reserve_valid_i(1'b0)
-    ,.staging_reserve_words_i('0)
-    ,.staging_reserve_ready_o()
-    ,.staging_batch_closed_o()
+    ,.staging_reserve_valid_i(pe_b_staging_reserve_valid)
+    ,.staging_reserve_words_i(pe_b_staging_reserve_words)
+    ,.staging_reserve_txn_id_i(pe_b_staging_reserve_txn_id)
+    ,.staging_reserve_base_i(pe_b_staging_reserve_base)
+    ,.staging_reserve_ready_o(pe_b_staging_reserve_ready)
+    ,.staging_batch_closed_o(pe_b_staging_batch_closed)
     ,.staging_batch_done_i(1'b0)
     ,.complete_valid_o(pe_b_complete_valid)
+    ,.complete_ready_i(pe_b_complete_ready)
     ,.complete_txn_id_o(pe_b_complete_txn_id)
     ,.complete_node_id_o(pe_b_complete_node_id)
     ,.complete_consumer_node_id_o(pe_b_complete_consumer_node_id)

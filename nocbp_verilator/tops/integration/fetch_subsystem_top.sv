@@ -196,6 +196,7 @@ module fetch_subsystem_top #(
     .staging_batch_closed_o(staging_batch_closed_out),
     .staging_batch_done_i(staging_batch_done),
     .complete_valid_o(complete_valid),
+    .complete_ready_i(1'b1),
     .complete_txn_id_o(complete_txn_id),
     .complete_node_id_o(complete_node_id),
     .complete_consumer_node_id_o(complete_consumer_node_id)

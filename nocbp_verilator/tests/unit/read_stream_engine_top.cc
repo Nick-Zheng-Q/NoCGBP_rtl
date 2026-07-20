@@ -48,6 +48,88 @@ int run_test(int argc, char** argv) {
   int errors = 0;
   int cycles;
 
+  auto memory_word = [](uint32_t addr) { return 0xA0000000u + addr; };
+  auto service_stream = [&](uint32_t base, uint32_t word_count) {
+    const uint32_t expected_reads = (word_count + (base & 1u) + 1u) / 2u;
+    uint32_t read_count = 0;
+    uint32_t output_words = 0;
+    int stream_errors = 0;
+
+    dut->i_beat_ready = 1;
+    for (int timeout = 0; timeout < 1000 && output_words < word_count; ++timeout) {
+      dut->clk = 0;
+      dut->eval();
+      bool request_valid = false;
+      uint32_t request_addr = 0;
+      if (dut->o_spm_rd_valid) {
+        const uint32_t expected_addr = (base & ~1u) + 2u * read_count;
+        if (dut->o_spm_rd_addr != expected_addr) {
+          std::fprintf(stderr,
+                       "  [FAIL] Read %u: expected addr 0x%x, got 0x%x\n",
+                       read_count, expected_addr, dut->o_spm_rd_addr);
+          stream_errors++;
+        }
+        request_valid = true;
+        request_addr = dut->o_spm_rd_addr;
+        read_count++;
+      }
+
+      dut->clk = 1;
+      dut->eval();
+      // Model a synchronous SPM: the address is sampled at the rising edge and
+      // the corresponding data becomes visible immediately after that edge.
+      // This matters when a new request is issued in the same cycle that the
+      // preceding request's response is consumed.
+      if (request_valid) {
+        set_spm_data(dut, memory_word(request_addr),
+                     memory_word(request_addr + 1u));
+        dut->eval();
+      }
+      if (dut->o_beat_valid) {
+        const uint64_t data = dut->o_beat_data;
+        const uint32_t got0 = static_cast<uint32_t>(data);
+        const uint32_t got1 = static_cast<uint32_t>(data >> 32);
+        const uint32_t expected0 = memory_word(base + output_words);
+        if (got0 != expected0) {
+          std::fprintf(stderr,
+                       "  [FAIL] Output word %u: expected 0x%08x, got 0x%08x\n",
+                       output_words, expected0, got0);
+          stream_errors++;
+        }
+        output_words++;
+        if (output_words < word_count) {
+          const uint32_t expected1 = memory_word(base + output_words);
+          if (got1 != expected1) {
+            std::fprintf(stderr,
+                         "  [FAIL] Output word %u: expected 0x%08x, got 0x%08x\n",
+                         output_words, expected1, got1);
+            stream_errors++;
+          }
+          output_words++;
+        }
+      }
+    }
+    if (output_words != word_count) {
+      std::fprintf(stderr, "  [FAIL] Expected %u output words, observed %u\n",
+                   word_count, output_words);
+      stream_errors++;
+    }
+    if (read_count != expected_reads) {
+      std::fprintf(stderr, "  [FAIL] Expected %u reads, observed %u\n",
+                   expected_reads, read_count);
+      stream_errors++;
+    }
+    for (int timeout = 0; !dut->o_desc_ready && timeout < 20; ++timeout) {
+      tick(dut);
+    }
+    if (!dut->o_desc_ready) {
+      std::fprintf(stderr, "  [FAIL] desc_ready did not re-assert\n");
+      stream_errors++;
+    }
+    dut->i_beat_ready = 0;
+    return stream_errors;
+  };
+
   // ---------------------------------------------------------------
   // Test 1: Single-beat descriptor accepted and read request issued
   // ---------------------------------------------------------------
@@ -385,70 +467,10 @@ int run_test(int argc, char** argv) {
   tick(dut);
   dut->i_desc_valid = 0;
 
-  int beat;
-  int max_errors = 0;
-  uint32_t prev_w0 = 0, prev_w1 = 0;
-  for (beat = 0; beat < 32; ++beat) {
-    // Sample outputs at negedge (mid-cycle) to see the stable address
-    // before the posedge advances the AGU / accepts the read.
-    dut->clk = 0;
-    dut->eval();
-
-    if (!dut->o_spm_rd_valid) {
-      std::fprintf(stderr, "  [FAIL] Beat %d: no spm_rd_valid\n", beat);
-      max_errors++;
-      break;
-    }
-    uint32_t exp_addr = 0x700u + static_cast<uint32_t>(beat) * 2u;
-    if (dut->o_spm_rd_addr != exp_addr) {
-      std::fprintf(stderr, "  [FAIL] Beat %d: expected addr 0x%x, got 0x%x\n",
-                   beat, exp_addr, dut->o_spm_rd_addr);
-      max_errors++;
-    }
-    uint32_t w0 = 0xA0000000u + static_cast<uint32_t>(beat) * 2u;
-    uint32_t w1 = 0xA0000001u + static_cast<uint32_t>(beat) * 2u;
-    // Previous beat's data is valid now (one cycle after its read was accepted).
-    if (beat > 0) {
-      if (!dut->o_beat_valid) {
-        std::fprintf(stderr, "  [FAIL] Beat %d: previous beat not valid\n", beat);
-        max_errors++;
-      } else if (!beat_data_eq(dut, prev_w0, prev_w1)) {
-        std::fprintf(stderr, "  [FAIL] Beat %d: previous beat data mismatch\n", beat);
-        max_errors++;
-      }
-    }
-    set_spm_data(dut, w0, w1);
-    prev_w0 = w0;
-    prev_w1 = w1;
-
-    dut->clk = 1;
-    dut->eval();
-  }
-  // Drain final beat and return to a clean clock phase
-  dut->clk = 0;
-  dut->eval();
-  if (max_errors == 0) {
-    if (!dut->o_beat_valid) {
-      std::fprintf(stderr, "  [FAIL] Final beat not valid\n");
-      max_errors++;
-    } else if (!beat_data_eq(dut, prev_w0, prev_w1)) {
-      std::fprintf(stderr, "  [FAIL] Final beat data mismatch\n");
-      max_errors++;
-    } else {
-      std::printf("  [PASS] All 32 beats for word_count=64 correct\n");
-    }
-  }
-  dut->clk = 1;
-  dut->eval();
-  dut->i_beat_ready = 0;
+  const int max_errors = service_stream(0x700, 64);
   errors += max_errors;
-
-  cycles = 0;
-  while (!dut->o_desc_ready && cycles < 20) { tick(dut); cycles++; }
-  if (!dut->o_desc_ready) {
-    std::fprintf(stderr, "  [FAIL] desc_ready did not re-assert after max count\n");
-    errors++;
-  } else {
+  if (max_errors == 0) {
+    std::printf("  [PASS] All 32 beats for word_count=64 correct\n");
     std::printf("  [PASS] desc_ready re-asserted after max count\n");
   }
 
@@ -463,14 +485,7 @@ int run_test(int argc, char** argv) {
   tick(dut);
   dut->i_desc_valid = 0;
 
-  cycles = 0;
-  while (!dut->o_spm_rd_valid && cycles < 20) { tick(dut); cycles++; }
-  if (!dut->o_spm_rd_valid) {
-    std::fprintf(stderr, "  [FAIL] First descriptor did not issue read\n");
-    errors++;
-  }
-
-  // Attempt new descriptor while busy.
+  // Attempt a new descriptor before the first one can complete.
   dut->i_desc_valid = 1;
   dut->i_desc_base_addr = 0x900;
   dut->i_desc_word_count = 2;
@@ -483,20 +498,14 @@ int run_test(int argc, char** argv) {
   }
   dut->i_desc_valid = 0;
 
-  // Complete first descriptor.
-  set_spm_data(dut, 0x11111111, 0x22222222);
-  tick(dut);
   dut->i_beat_ready = 1;
-  tick(dut);
+  for (int timeout = 0; !dut->o_desc_ready && timeout < 100; ++timeout) {
+    if (dut->o_spm_rd_valid) {
+      set_spm_data(dut, 0x11111111, 0x22222222);
+    }
+    tick(dut);
+  }
   dut->i_beat_ready = 0;
-  set_spm_data(dut, 0x33333333, 0x44444444);
-  tick(dut);
-  dut->i_beat_ready = 1;
-  tick(dut);
-  dut->i_beat_ready = 0;
-
-  cycles = 0;
-  while (!dut->o_desc_ready && cycles < 20) { tick(dut); cycles++; }
   if (!dut->o_desc_ready) {
     std::fprintf(stderr, "  [FAIL] desc_ready did not re-assert after first descriptor\n");
     errors++;
@@ -563,62 +572,27 @@ int run_test(int argc, char** argv) {
   tick(dut);
   dut->i_desc_valid = 0;
 
-  int rse_errors = 0;
-  uint32_t prev33_w0 = 0, prev33_w1 = 0;
-  for (int b = 0; b < 17; ++b) {
-    dut->clk = 0;
-    dut->eval();
-    if (!dut->o_spm_rd_valid) {
-      std::fprintf(stderr, "  [FAIL] Beat %d: no spm_rd_valid\n", b);
-      rse_errors++;
-      break;
-    }
-    uint32_t exp_addr = 0xC00u + static_cast<uint32_t>(b) * 2u;
-    if (dut->o_spm_rd_addr != exp_addr) {
-      std::fprintf(stderr, "  [FAIL] Beat %d: expected addr 0x%x, got 0x%x\n",
-                   b, exp_addr, dut->o_spm_rd_addr);
-      rse_errors++;
-    }
-    if (b > 0) {
-      if (!dut->o_beat_valid) {
-        std::fprintf(stderr, "  [FAIL] Beat %d: previous beat not valid\n", b);
-        rse_errors++;
-      } else if (!beat_data_eq(dut, prev33_w0, prev33_w1)) {
-        std::fprintf(stderr, "  [FAIL] Beat %d: previous beat data mismatch\n", b);
-        rse_errors++;
-      }
-    }
-    uint32_t w0 = 0xC0000000u + static_cast<uint32_t>(b) * 2u;
-    uint32_t w1 = 0xC0000001u + static_cast<uint32_t>(b) * 2u;
-    set_spm_data(dut, w0, w1);
-    prev33_w0 = w0;
-    prev33_w1 = w1;
-
-    dut->clk = 1;
-    dut->eval();
-  }
-  if (rse_errors == 0) {
-    dut->clk = 0;
-    dut->eval();
-    if (!dut->o_beat_valid || !beat_data_eq(dut, prev33_w0, prev33_w1)) {
-      std::fprintf(stderr, "  [FAIL] Final beat data mismatch\n");
-      rse_errors++;
-    } else {
-      std::printf("  [PASS] All 17 beats for word_count=33 correct\n");
-    }
-  }
-  dut->clk = 1;
-  dut->eval();
-  dut->i_beat_ready = 0;
+  const int rse_errors = service_stream(0xC00, 33);
   errors += rse_errors;
-
-  cycles = 0;
-  while (!dut->o_desc_ready && cycles < 20) { tick(dut); cycles++; }
-  if (!dut->o_desc_ready) {
-    std::fprintf(stderr, "  [FAIL] desc_ready did not re-assert after word_count=33\n");
-    errors++;
-  } else {
+  if (rse_errors == 0) {
+    std::printf("  [PASS] All 17 beats for word_count=33 correct\n");
     std::printf("  [PASS] desc_ready re-asserted after word_count=33\n");
+  }
+
+  // ---------------------------------------------------------------
+  // Test 11: Odd base realignment (local BA mean starts after 27 words)
+  // ---------------------------------------------------------------
+  std::printf("[Test 11] odd base, word_count=6\n");
+  reset_dut(dut);
+  dut->i_desc_valid = 1;
+  dut->i_desc_base_addr = 0xC1B;
+  dut->i_desc_word_count = 6;
+  tick(dut);
+  dut->i_desc_valid = 0;
+  const int odd_errors = service_stream(0xC1B, 6);
+  errors += odd_errors;
+  if (odd_errors == 0) {
+    std::printf("  [PASS] Odd-base stream realigned without leading-word shift\n");
   }
 
   // ---------------------------------------------------------------

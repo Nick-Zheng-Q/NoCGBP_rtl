@@ -33,10 +33,18 @@ module gbp_pe_fetch_subsystem_top (
     , output logic [gbp_pkg::ADJ_COUNT_W-1:0] remote_base_edge_idx_o
     , output logic [gbp_pkg::SPM_ADDR_W-1:0] remote_base_addr_o
 
+    // Post-staging remote message descriptor
+    , output logic       remote_message_valid_o
+    , input  logic       remote_message_ready_i
+    , output logic [gbp_pkg::NODE_ID_W-1:0] remote_message_consumer_node_id_o
+    , output logic [gbp_pkg::NODE_ADJ_COUNT_W-1:0] remote_message_edge_idx_o
+    , output logic [gbp_pkg::SPM_ADDR_W-1:0] remote_message_base_addr_o
+
     // Fetch request TX (observation)
     , output logic       tx_fetch_req_valid_o
     , input  logic       tx_fetch_req_ready_i
     , output logic [gbp_pkg::NODE_ID_W-1:0] tx_fetch_req_target_node_id_o
+    , output logic [gbp_pkg::TXN_ID_W-1:0] tx_fetch_req_txn_id_o
     , output logic [1:0] tx_fetch_req_store_idx_o
 
     // Fetch response RX (for response full-path testing)
@@ -89,10 +97,16 @@ module gbp_pe_fetch_subsystem_top (
     ,.adj_neighbor_dof_i(adj_neighbor_dof_i)
     ,.adj_current_node_id_i(adj_current_node_id_i)
     ,.adj_current_is_factor_i(adj_current_is_factor_i)
+    ,.adj_current_is_ba_factor_i(1'b0)
     ,.remote_base_valid_o(remote_base_valid_o)
     ,.remote_base_consumer_node_id_o(remote_base_consumer_node_id_o)
     ,.remote_base_edge_idx_o(remote_base_edge_idx_o)
     ,.remote_base_addr_o(remote_base_addr_o)
+    ,.remote_message_valid_o(remote_message_valid_o)
+    ,.remote_message_ready_i(remote_message_ready_i)
+    ,.remote_message_consumer_node_id_o(remote_message_consumer_node_id_o)
+    ,.remote_message_edge_idx_o(remote_message_edge_idx_o)
+    ,.remote_message_base_addr_o(remote_message_base_addr_o)
     ,.node_ready_o()
     ,.reset_valid_i(1'b0)
     ,.reset_node_id_i('0)
@@ -105,7 +119,8 @@ module gbp_pe_fetch_subsystem_top (
     ,.tx_fetch_req_is_factor_o()
     ,.tx_fetch_req_target_x_o()
     ,.tx_fetch_req_target_y_o()
-    ,.tx_fetch_req_txn_id_o()
+    ,.tx_fetch_req_txn_id_o(tx_fetch_req_txn_id_o)
+    ,.tx_fetch_req_ba_snapshot_o()
     ,.tx_fetch_req_store_idx_o(tx_fetch_req_store_idx_o)
     ,.rx_fetch_resp_valid_i(rx_fetch_resp_valid_i)
     ,.rx_fetch_resp_is_factor_i(rx_fetch_resp_is_factor_i)
@@ -131,6 +146,7 @@ module gbp_pe_fetch_subsystem_top (
     ,.remote_data_o(remote_data_o)
     ,.remote_last_o(remote_last_o)
     ,.batch_done_i(1'b0)
+    ,.idle_o()
   );
 
   assign scoreboard_occupancy_o = u_dut.u_scoreboard.scoreboard_occupancy_o;

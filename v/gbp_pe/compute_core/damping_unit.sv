@@ -5,6 +5,9 @@
 
 module damping_unit
   import gbp_op_pkg::*;
+#(
+  parameter bit EXTERNAL_SHARED_ARITH_P = 1'b0
+)
 (
   input  logic     clk_i,
   input  logic     reset_i,
@@ -22,7 +25,15 @@ module damping_unit
   output logic     valid_o,
   input  logic     ready_i,
   output logic [GBP_MAX_VAR_DIM*32-1:0]    msg_eta_flat_o,
-  output logic [GBP_MAX_PACKED_VAR*32-1:0] msg_L_flat_o
+  output logic [GBP_MAX_PACKED_VAR*32-1:0] msg_L_flat_o,
+
+  output logic shared_fma_valid_o,
+  output logic [2:0] shared_fma_op_o,
+  output fp32_t shared_fma_a_o,
+  output fp32_t shared_fma_b_o,
+  output fp32_t shared_fma_c_o,
+  input logic shared_fma_valid_i,
+  input fp32_t shared_fma_z_i
 );
 
   localparam int FP_E = 8;
@@ -80,18 +91,24 @@ module damping_unit
   logic fma_v_i, fma_v_o;
   logic [31:0] fma_a_i, fma_b_i, fma_c_i, fma_z_o;
 
-  fp32_fma_pipe u_fma (
-    .clk_i(clk_i),
-    .reset_i(reset_i),
-    .v_i(fma_v_i),
-    .op_i(3'b000), // a*b + c
-    .a_i(fma_a_i),
-    .b_i(fma_b_i),
-    .c_i(fma_c_i),
-    .ready_and_o(),
-    .v_o(fma_v_o),
-    .z_o(fma_z_o)
-  );
+  assign shared_fma_valid_o = fma_v_i;
+  assign shared_fma_op_o = 3'b000;
+  assign shared_fma_a_o = fma_a_i;
+  assign shared_fma_b_o = fma_b_i;
+  assign shared_fma_c_o = fma_c_i;
+
+  generate
+    if (EXTERNAL_SHARED_ARITH_P) begin : gen_external_fma
+      assign fma_v_o = shared_fma_valid_i;
+      assign fma_z_o = shared_fma_z_i;
+    end else begin : gen_local_fma
+      fp32_fma_pipe u_fma (
+        .clk_i(clk_i), .reset_i(reset_i), .v_i(fma_v_i),
+        .op_i(3'b000), .a_i(fma_a_i), .b_i(fma_b_i), .c_i(fma_c_i),
+        .ready_and_o(), .v_o(fma_v_o), .z_o(fma_z_o)
+      );
+    end
+  endgenerate
 
   logic [4:0] sub_idx_pipe_r [3];
   logic [31:0] raw_pipe_r [3];

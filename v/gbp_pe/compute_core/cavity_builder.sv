@@ -268,10 +268,11 @@ module cavity_builder
         ST_ERROR: begin
           fp_started_r <= 1'b0;
           lane_active_r <= '0;
-          if (start_valid_i) begin
-            state_r <= ST_IDLE;
-            stream_error_o <= 1'b0;
-          end
+          // Report the malformed transaction for one cycle, then return to a
+          // clean command boundary. A latched error would poison every later
+          // command before the core can issue a new cavity-start handshake.
+          state_r <= ST_IDLE;
+          stream_error_o <= 1'b0;
         end
 
         default: begin

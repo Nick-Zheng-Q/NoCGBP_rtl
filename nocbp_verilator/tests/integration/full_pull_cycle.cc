@@ -16,6 +16,34 @@ static void eval_fall(Vfull_pull_cycle_top* dut) {
   dut->clk = 0; dut->eval();
 }
 
+static uint64_t pack_header(uint32_t node_id, uint32_t dof, uint32_t adj_count,
+                            uint32_t adj_base, uint32_t state_base,
+                            uint32_t state_words) {
+  uint64_t header = 0;
+  header |= (uint64_t(node_id) & 0x7FF) << 0;
+  header |= (uint64_t(dof) & 0xF) << 11;
+  header |= (uint64_t(adj_count) & 0xF) << 15;
+  header |= (uint64_t(adj_base) & 0x3FFF) << 19;
+  header |= (uint64_t(state_base) & 0x3FFF) << 33;
+  header |= (uint64_t(state_words) & 0x1FF) << 47;
+  header |= (uint64_t(adj_count >> 4) & 0x7F) << 56;
+  return header;
+}
+
+static uint32_t ba_camera_snapshot_word(uint32_t addr, uint32_t state_base) {
+  if (addr >= state_base + 27 && addr < state_base + 54)
+    return 0xD0000000U | (addr - (state_base + 27));
+  if (addr >= state_base + 54 && addr < state_base + 60)
+    return 0xD0000000U | (27 + addr - (state_base + 54));
+  return 0;
+}
+
+static uint64_t ba_camera_snapshot_beat(uint32_t addr, uint32_t state_base) {
+  const uint32_t aligned = addr & ~1U;
+  return uint64_t(ba_camera_snapshot_word(aligned, state_base))
+       | (uint64_t(ba_camera_snapshot_word(aligned + 1, state_base)) << 32);
+}
+
 static void reset_dut(Vfull_pull_cycle_top* dut) {
   dut->rst_n = 0;
   dut->pe_a_done_valid = 0;
@@ -38,7 +66,9 @@ static void reset_dut(Vfull_pull_cycle_top* dut) {
   dut->pe_b_adj_neighbor_x = 0;
   dut->pe_b_adj_neighbor_y = 0;
   dut->pe_b_adj_is_local = 0;
+  dut->pe_b_adj_neighbor_dof = 0;
   dut->pe_b_adj_current_node_id = 0;
+  dut->pe_b_adj_current_is_ba_factor = 0;
 
   for (int i = 0; i < 5; ++i) tick(dut);
   dut->rst_n = 1;
@@ -59,7 +89,9 @@ static bool test_full_pull_cycle(Vfull_pull_cycle_top* dut) {
   dut->pe_b_adj_neighbor_x = 0;
   dut->pe_b_adj_neighbor_y = 0;
   dut->pe_b_adj_is_local = 0;  // remote
+  dut->pe_b_adj_neighbor_dof = 4;
   dut->pe_b_adj_current_node_id = NODE_M;
+  dut->pe_b_adj_current_is_ba_factor = 0;
   tick(dut);
   dut->pe_b_adj_valid = 0;
 
@@ -90,14 +122,7 @@ static bool test_full_pull_cycle(Vfull_pull_cycle_top* dut) {
 
   while (cycles < max_cycles) {
     if (last_rd_valid && last_rd_addr == (NODE_N * 2)) {
-      uint64_t header = 0;
-      header |= ((uint64_t)NODE_N & 0x3FF) << 0;
-      header |= ((uint64_t)4 & 0xF) << 10;
-      header |= ((uint64_t)1 & 0xF) << 14;
-      header |= ((uint64_t)0 & 0x3FFFF) << 18;
-      header |= ((uint64_t)0x100 & 0x3FFFF) << 36;
-      header |= ((uint64_t)8 & 0x3F) << 54;
-      dut->pe_a_spm_data = header;
+      dut->pe_a_spm_data = pack_header(NODE_N, 4, 1, 0, 0x100, 8);
       dut->pe_a_spm_ready = 1;
     } else if (last_rd_valid) {
       dut->pe_a_spm_data = 0xDEADBEEF00000000ULL | (uint64_t)(last_rd_addr & 0xFFFF);
@@ -185,7 +210,9 @@ static bool test_remote_data_flow(Vfull_pull_cycle_top* dut) {
   dut->pe_b_adj_neighbor_x = 0;
   dut->pe_b_adj_neighbor_y = 0;
   dut->pe_b_adj_is_local = 0;
+  dut->pe_b_adj_neighbor_dof = 4;
   dut->pe_b_adj_current_node_id = NODE_M;
+  dut->pe_b_adj_current_is_ba_factor = 0;
   tick(dut);
   dut->pe_b_adj_valid = 0;
 
@@ -215,14 +242,7 @@ static bool test_remote_data_flow(Vfull_pull_cycle_top* dut) {
 
   while (cycles < max_cycles) {
     if (last_rd_valid && last_rd_addr == (NODE_N * 2)) {
-      uint64_t header = 0;
-      header |= ((uint64_t)NODE_N & 0x3FF) << 0;
-      header |= ((uint64_t)4 & 0xF) << 10;
-      header |= ((uint64_t)1 & 0xF) << 14;
-      header |= ((uint64_t)0 & 0x3FFFF) << 18;
-      header |= ((uint64_t)0x100 & 0x3FFFF) << 36;
-      header |= ((uint64_t)2 & 0x3F) << 54;
-      dut->pe_a_spm_data = header;
+      dut->pe_a_spm_data = pack_header(NODE_N, 4, 1, 0, 0x100, 2);
       dut->pe_a_spm_ready = 1;
     } else if (last_rd_valid && (last_rd_addr == 0x100 || last_rd_addr == 0x101)) {
       dut->pe_a_spm_data = ((uint64_t)WORD1 << 32) | WORD0;
@@ -286,7 +306,9 @@ static bool test_scoreboard_occupancy(Vfull_pull_cycle_top* dut) {
   dut->pe_b_adj_neighbor_x = 0;
   dut->pe_b_adj_neighbor_y = 0;
   dut->pe_b_adj_is_local = 0;
+  dut->pe_b_adj_neighbor_dof = 4;
   dut->pe_b_adj_current_node_id = NODE_M;
+  dut->pe_b_adj_current_is_ba_factor = 0;
   tick(dut);
   dut->pe_b_adj_valid = 0;
 
@@ -316,14 +338,7 @@ static bool test_scoreboard_occupancy(Vfull_pull_cycle_top* dut) {
     uint32_t rd_addr = (uint32_t)dut->pe_a_spm_rd_addr;
     if (rd_addr != 0 && !spm_ready_set) {
       dut->pe_a_spm_ready = 1;
-      uint64_t header = 0;
-      header |= ((uint64_t)NODE_N & 0x3FF) << 0;
-      header |= ((uint64_t)4 & 0xF) << 10;
-      header |= ((uint64_t)1 & 0xF) << 14;
-      header |= ((uint64_t)0 & 0x3FFFF) << 18;
-      header |= ((uint64_t)0x100 & 0x3FFFF) << 36;
-      header |= ((uint64_t)2 & 0x3F) << 54;
-      dut->pe_a_spm_data = header;
+      dut->pe_a_spm_data = pack_header(NODE_N, 4, 1, 0, 0x100, 2);
       spm_ready_set = 1;
     } else if (spm_ready_set && dut->pe_a_spm_ready) {
       dut->pe_a_spm_data = (rd_addr == 0x100) ? 0x11111111 : 0x22222222;
@@ -354,6 +369,94 @@ static bool test_scoreboard_occupancy(Vfull_pull_cycle_top* dut) {
   return pass;
 }
 
+// ── Test 4: BA camera compact snapshot through MBX_FETCH_REQ_1 ──
+static bool test_ba_camera_snapshot(Vfull_pull_cycle_top* dut) {
+  printf("  Test 4: BA camera compact remote snapshot...");
+  reset_dut(dut);
+  bool pass = true;
+
+  const uint32_t NODE_CAMERA = 0x13;
+  const uint32_t NODE_FACTOR = 0x50;
+  const uint32_t STATE_BASE = 0x300;
+  const int SNAPSHOT_WORDS = 33;
+
+  // A BA factor consumes a remote camera.  This selects the compact-snapshot
+  // mailbox while keeping the ordinary fetch payload unchanged.
+  dut->pe_b_adj_valid = 1;
+  dut->pe_b_adj_neighbor_id = NODE_CAMERA;
+  dut->pe_b_adj_neighbor_x = 0;
+  dut->pe_b_adj_neighbor_y = 0;
+  dut->pe_b_adj_is_local = 0;
+  dut->pe_b_adj_neighbor_dof = 6;
+  dut->pe_b_adj_current_node_id = NODE_FACTOR;
+  dut->pe_b_adj_current_is_ba_factor = 1;
+  tick(dut);
+  dut->pe_b_adj_valid = 0;
+
+  int remote_words = 0;
+  bool remote_last_seen = false;
+  bool complete_seen = false;
+  uint32_t last_rd_addr = 0;
+  bool last_rd_valid = false;
+  int cycles = 0;
+  const int max_cycles = 5000;
+
+  while (cycles < max_cycles) {
+    if (last_rd_valid && last_rd_addr == (NODE_CAMERA * 2)) {
+      dut->pe_a_spm_data = pack_header(NODE_CAMERA, 6, 1, 0, STATE_BASE, 60);
+      dut->pe_a_spm_ready = 1;
+    } else if (last_rd_valid
+               && ((last_rd_addr >= STATE_BASE + 27 && last_rd_addr < STATE_BASE + 54)
+                   || (last_rd_addr >= STATE_BASE + 54 && last_rd_addr < STATE_BASE + 60))) {
+      dut->pe_a_spm_data = ba_camera_snapshot_beat(last_rd_addr, STATE_BASE);
+      dut->pe_a_spm_ready = 1;
+    } else {
+      dut->pe_a_spm_data = 0;
+      dut->pe_a_spm_ready = 0;
+    }
+
+    eval_fall(dut);
+    bool next_rd_valid = dut->pe_a_spm_rd_valid;
+    uint32_t next_rd_addr = static_cast<uint32_t>(dut->pe_a_spm_rd_addr);
+    tick(dut);
+    cycles++;
+    last_rd_valid = next_rd_valid;
+    last_rd_addr = next_rd_addr;
+
+    if (dut->pe_b_remote_valid) {
+      uint32_t expected = 0xD0000000U | remote_words;
+      if (dut->pe_b_remote_data != expected) {
+        fprintf(stderr, "\n    FAIL: snapshot word %d=%08x, expected %08x",
+                remote_words, dut->pe_b_remote_data, expected);
+        pass = false;
+      }
+      remote_words++;
+    }
+    if (dut->pe_b_remote_last) remote_last_seen = true;
+    if (dut->pe_b_complete_valid) complete_seen = true;
+
+    if (remote_last_seen && complete_seen
+        && dut->pe_b_scoreboard_occupancy == 0) break;
+  }
+
+  if (remote_words != SNAPSHOT_WORDS) {
+    fprintf(stderr, "\n    FAIL: compact snapshot words=%d, expected %d",
+            remote_words, SNAPSHOT_WORDS);
+    pass = false;
+  }
+  if (!remote_last_seen) {
+    fprintf(stderr, "\n    FAIL: compact snapshot last was never asserted");
+    pass = false;
+  }
+  if (cycles >= max_cycles) {
+    fprintf(stderr, "\n    FAIL: compact snapshot timed out");
+    pass = false;
+  }
+
+  printf("%s (words=%d, cycles=%d)\n", pass ? "PASS" : "FAIL", remote_words, cycles);
+  return pass;
+}
+
 int run_test(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
   auto* dut = new Vfull_pull_cycle_top;
@@ -363,6 +466,7 @@ int run_test(int argc, char** argv) {
   pass &= test_full_pull_cycle(dut);
   pass &= test_remote_data_flow(dut);
   pass &= test_scoreboard_occupancy(dut);
+  pass &= test_ba_camera_snapshot(dut);
 
   printf("\n%s\n", pass ? "All tests PASSED" : "Some tests FAILED");
 

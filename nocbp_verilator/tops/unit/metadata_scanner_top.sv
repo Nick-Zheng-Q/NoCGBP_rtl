@@ -169,6 +169,7 @@ module metadata_scanner_top (
     ,.info_adj_count_o(info_adj_count_o)
     ,.info_state_base_o(info_state_base_o)
     ,.info_state_words_o(info_state_words_o)
+    ,.info_is_ba_factor_o()
     ,.my_x_i(3'd1)
     ,.my_y_i(3'd0)
   );

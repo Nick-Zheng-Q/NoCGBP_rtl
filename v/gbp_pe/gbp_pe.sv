@@ -75,9 +75,13 @@ module gbp_pe
     , output logic sys_region_variable_done_o
     , output logic sys_region_done_o
     , output logic sys_region_quiescent_o
+    , output logic sys_region_final_round_o
     , output logic sys_done_valid_o
     , output logic [NODE_ID_W-1:0] sys_done_node_id_o
     , output logic sys_done_is_factor_o
+    , output logic sys_spm_writes_idle_o
+    , output logic tx_fetch_req_active_o
+    , output logic tx_fetch_resp_active_o
 
     // External DMA / loader SPM client. Used by system DMA before/after PE run.
     , input  logic dma_spm_rd_valid_i
@@ -112,10 +116,12 @@ module gbp_pe
     , output logic rx_fetch_req_valid_o
     , output logic rx_fetch_resp_valid_o
     , output logic tx_fetch_req_valid_o
+    , output logic tx_fetch_req_ba_snapshot_o
     , output logic tx_fetch_resp_valid_o
 
     // Fetch Response injection (testbench simulates pull_server)
     , input logic wb_inject_fetch_resp_valid_i
+    , input logic [STATE_WORDS_W-1:0] wb_inject_fetch_resp_state_words_i
     , input logic wb_inject_fetch_resp_data_valid_i
     , input logic [data_width_p-1:0] wb_inject_fetch_resp_data_i
     , input logic wb_inject_fetch_resp_last_i
@@ -165,6 +171,7 @@ module gbp_pe
   logic [x_cord_width_p-1:0] tx_fetch_req_target_x;
   logic [y_cord_width_p-1:0] tx_fetch_req_target_y;
   logic [TXN_ID_W-1:0]  tx_fetch_req_txn_id;
+  logic                 tx_fetch_req_ba_snapshot;
   logic [1:0]           tx_fetch_req_store_idx;
 
   // TX: Pull Server -> NoC (FETCH_RESPONSE) — not integrated; tied off
@@ -180,6 +187,7 @@ module gbp_pe
   logic                 tx_fetch_resp_data_valid;
   logic                 tx_fetch_resp_last;
   logic [TXN_ID_W-1:0]  tx_fetch_resp_txn_id;
+  logic                 noc_tx_busy;
 
   // RX: NoC -> Fetch Subsystem (NOTIFICATION)
   logic                 rx_notif_valid;
@@ -195,6 +203,7 @@ module gbp_pe
   logic [NODE_ID_W-1:0] rx_fetch_req_target_node_id;
   logic [NODE_ID_W-1:0] rx_fetch_req_consumer_node_id;
   logic                 rx_fetch_req_is_factor;
+  logic                 rx_fetch_req_ba_snapshot;
   logic [x_cord_width_p-1:0] rx_fetch_req_src_x;
   logic [y_cord_width_p-1:0] rx_fetch_req_src_y;
   logic [TXN_ID_W-1:0]  rx_fetch_req_txn_id;
@@ -242,6 +251,7 @@ module gbp_pe
     ,.tx_fetch_req_target_x_i(tx_fetch_req_target_x)
     ,.tx_fetch_req_target_y_i(tx_fetch_req_target_y)
     ,.tx_fetch_req_txn_id_i(tx_fetch_req_txn_id)
+    ,.tx_fetch_req_ba_snapshot_i(tx_fetch_req_ba_snapshot)
     ,.tx_fetch_req_store_idx_i(tx_fetch_req_store_idx)
 
     ,.tx_fetch_resp_valid_i(tx_fetch_resp_valid)
@@ -269,6 +279,7 @@ module gbp_pe
     ,.rx_fetch_req_target_node_id_o(rx_fetch_req_target_node_id)
     ,.rx_fetch_req_consumer_node_id_o(rx_fetch_req_consumer_node_id)
     ,.rx_fetch_req_is_factor_o(rx_fetch_req_is_factor)
+    ,.rx_fetch_req_ba_snapshot_o(rx_fetch_req_ba_snapshot)
     ,.rx_fetch_req_src_x_o(rx_fetch_req_src_x)
     ,.rx_fetch_req_src_y_o(rx_fetch_req_src_y)
     ,.rx_fetch_req_txn_id_o(rx_fetch_req_txn_id)
@@ -284,7 +295,7 @@ module gbp_pe
     ,.rx_fetch_resp_node_id_o(rx_fetch_resp_node_id)
     ,.rx_fetch_resp_consumer_node_id_o(rx_fetch_resp_consumer_node_id)
 
-    ,.tx_busy_o()
+    ,.tx_busy_o(noc_tx_busy)
   );
 
   // ========================================================================
@@ -295,20 +306,26 @@ module gbp_pe
   logic                 ctrl_cmd_ready;
   logic [NODE_ID_W-1:0] ctrl_cmd_node_id;
   logic                 ctrl_cmd_is_factor;
+  logic                 ctrl_cmd_is_ba_factor;
   logic [DOF_W-1:0]     ctrl_cmd_dof;
-  logic [ADJ_COUNT_W-1:0] ctrl_cmd_adj_count;
+  logic [NODE_ADJ_COUNT_W-1:0] ctrl_cmd_adj_count;
   logic [STATE_WORDS_W-1:0] ctrl_cmd_state_words;
   logic [SPM_ADDR_W-1:0]  ctrl_cmd_state_base;
   logic [MAX_ADJ_COUNT-1:0][DOF_W-1:0] ctrl_cmd_neighbor_dofs;
   logic [MAX_ADJ_COUNT-1:0][SPM_ADDR_W-1:0] ctrl_cmd_msg_bases;
+  logic                 ctrl_cmd_stream_messages;
+  logic                 ctrl_stream_msg_valid;
+  logic                 ctrl_stream_msg_ready;
+  logic [SPM_ADDR_W-1:0] ctrl_stream_msg_base;
+  logic [15:0]          ctrl_stream_msg_nbeats;
 
-  logic [ADJ_COUNT_W-1:0] ctrl_wb_adj_count;
+  logic [NODE_ADJ_COUNT_W-1:0] ctrl_wb_adj_count;
   logic [MAX_ADJ_COUNT-1:0][NODE_ID_W-1:0] ctrl_wb_adj_neighbor_ids;
   logic [MAX_ADJ_COUNT-1:0][X_CORD_W-1:0]  ctrl_wb_adj_neighbor_xs;
   logic [MAX_ADJ_COUNT-1:0][Y_CORD_W-1:0]  ctrl_wb_adj_neighbor_ys;
   logic [MAX_ADJ_COUNT-1:0]                ctrl_wb_adj_is_local;
 
-  logic [ADJ_COUNT_W-1:0] ctrl_wb_adj_count_ctrl;
+  logic [NODE_ADJ_COUNT_W-1:0] ctrl_wb_adj_count_ctrl;
   logic [MAX_ADJ_COUNT-1:0][NODE_ID_W-1:0] ctrl_wb_adj_neighbor_ids_ctrl;
   logic [MAX_ADJ_COUNT-1:0][X_CORD_W-1:0]  ctrl_wb_adj_neighbor_xs_ctrl;
   logic [MAX_ADJ_COUNT-1:0][Y_CORD_W-1:0]  ctrl_wb_adj_neighbor_ys_ctrl;
@@ -321,15 +338,21 @@ module gbp_pe
   logic [Y_CORD_W-1:0]  ctrl_adj_neighbor_y;
   logic                 ctrl_adj_is_local;
   logic                 ctrl_adj_last;
-  logic [ADJ_COUNT_W-1:0] ctrl_adj_edge_idx;
-  logic [ADJ_COUNT_W-1:0] ctrl_adj_msg_slot;
+  logic [NODE_ADJ_COUNT_W-1:0] ctrl_adj_edge_idx;
+  logic [NODE_ADJ_COUNT_W-1:0] ctrl_adj_msg_slot;
   logic [DOF_W-1:0]       ctrl_adj_neighbor_dof;
   logic [NODE_ID_W-1:0]   ctrl_adj_current_node_id;
   logic                   ctrl_adj_current_is_factor;
+  logic                   ctrl_adj_current_is_ba_factor;
   logic                   fetch_remote_base_valid;
   logic [NODE_ID_W-1:0]   fetch_remote_base_consumer_node_id;
-  logic [ADJ_COUNT_W-1:0] fetch_remote_base_edge_idx;
+  logic [NODE_ADJ_COUNT_W-1:0] fetch_remote_base_edge_idx;
   logic [SPM_ADDR_W-1:0]  fetch_remote_base_addr;
+  logic                 fetch_remote_message_valid;
+  logic                 fetch_remote_message_ready;
+  logic [NODE_ID_W-1:0] fetch_remote_message_consumer_node_id;
+  logic [NODE_ADJ_COUNT_W-1:0] fetch_remote_message_edge_idx;
+  logic [SPM_ADDR_W-1:0] fetch_remote_message_base_addr;
 
   logic                 ctrl_spm_rd_valid;
   logic                 ctrl_spm_rd_ready;
@@ -341,6 +364,7 @@ module gbp_pe
   logic                 ctrl_reset_is_factor;
 
   logic                 ctrl_wb_done;
+  logic                 ctrl_region_quiescent;
 
   // One-entry input buffers for top-level start commands.  These remove
   // combinational valid-to-ready paths from the top-level ports through the
@@ -427,7 +451,8 @@ module gbp_pe
     ,.region_factor_done_o(sys_region_factor_done_o)
     ,.region_variable_done_o(sys_region_variable_done_o)
     ,.region_done_o(sys_region_done_o)
-    ,.region_quiescent_o(sys_region_quiescent_o)
+    ,.region_quiescent_o(ctrl_region_quiescent)
+    ,.region_final_round_o(sys_region_final_round_o)
     ,.affected_valid_i(ri_affected_valid | local_affected_valid)
     ,.affected_local_id_i(local_affected_valid ? local_affected_node_id : ri_affected_local_id)
     ,.wb_done_i(ctrl_wb_done)
@@ -435,12 +460,18 @@ module gbp_pe
     ,.cmd_ready_i(ctrl_cmd_ready)
     ,.cmd_node_id_o(ctrl_cmd_node_id)
     ,.cmd_is_factor_o(ctrl_cmd_is_factor)
+    ,.cmd_is_ba_factor_o(ctrl_cmd_is_ba_factor)
     ,.cmd_dof_o(ctrl_cmd_dof)
     ,.cmd_adj_count_o(ctrl_cmd_adj_count)
     ,.cmd_state_words_o(ctrl_cmd_state_words)
     ,.cmd_state_base_o(ctrl_cmd_state_base)
     ,.cmd_neighbor_dofs_o(ctrl_cmd_neighbor_dofs)
     ,.cmd_msg_bases_o(ctrl_cmd_msg_bases)
+    ,.cmd_stream_messages_o(ctrl_cmd_stream_messages)
+    ,.stream_msg_valid_o(ctrl_stream_msg_valid)
+    ,.stream_msg_ready_i(ctrl_stream_msg_ready)
+    ,.stream_msg_base_o(ctrl_stream_msg_base)
+    ,.stream_msg_nbeats_o(ctrl_stream_msg_nbeats)
     ,.wb_adj_count_o(ctrl_wb_adj_count_ctrl)
     ,.wb_adj_neighbor_ids_o(ctrl_wb_adj_neighbor_ids_ctrl)
     ,.wb_adj_neighbor_xs_o(ctrl_wb_adj_neighbor_xs_ctrl)
@@ -458,10 +489,16 @@ module gbp_pe
     ,.adj_neighbor_dof_o(ctrl_adj_neighbor_dof)
     ,.adj_current_node_id_o(ctrl_adj_current_node_id)
     ,.adj_current_is_factor_o(ctrl_adj_current_is_factor)
+    ,.adj_current_is_ba_factor_o(ctrl_adj_current_is_ba_factor)
     ,.remote_base_valid_i(fetch_remote_base_valid)
     ,.remote_base_consumer_node_id_i(fetch_remote_base_consumer_node_id)
     ,.remote_base_edge_idx_i(fetch_remote_base_edge_idx)
     ,.remote_base_addr_i(fetch_remote_base_addr)
+    ,.remote_message_valid_i(fetch_remote_message_valid)
+    ,.remote_message_ready_o(fetch_remote_message_ready)
+    ,.remote_message_consumer_node_id_i(fetch_remote_message_consumer_node_id)
+    ,.remote_message_edge_idx_i(fetch_remote_message_edge_idx)
+    ,.remote_message_base_addr_i(fetch_remote_message_base_addr)
     ,.node_ready_i(ctrl_node_ready)
     ,.reset_valid_i(ctrl_reset_valid)
     ,.reset_node_id_i(ctrl_reset_node_id)
@@ -509,6 +546,7 @@ module gbp_pe
   logic [X_CORD_W-1:0]  fetch_tx_fetch_req_target_x;
   logic [Y_CORD_W-1:0]  fetch_tx_fetch_req_target_y;
   logic [TXN_ID_W-1:0]  fetch_tx_fetch_req_txn_id;
+  logic                 fetch_tx_fetch_req_ba_snapshot;
   logic [1:0]           fetch_tx_fetch_req_store_idx;
 
   logic                 fetch_spm_rd_valid;
@@ -537,12 +575,31 @@ module gbp_pe
   logic [NODE_ID_W-1:0] comp_done_node_id;
   logic                 comp_done_is_factor;
   logic                 comp_batch_done;
+  logic                 comp_idle;
+  logic                 fetch_idle;
+  logic                 writeback_idle;
+  logic                 walker_done_ready;
+  logic                 walker_notif_valid;
+  logic                 walker_notif_is_local;
+  logic [NODE_ID_W-1:0] walker_notif_source_node_id;
+  logic                 walker_notif_source_is_factor;
+  logic [NODE_ID_W-1:0] walker_notif_target_node_id;
+  logic [X_CORD_W-1:0]  walker_notif_target_x;
+  logic [Y_CORD_W-1:0]  walker_notif_target_y;
+  logic [NODE_ADJ_COUNT_W-1:0] walker_notif_edge_idx;
+  logic                 walker_drain_done;
+  logic [NODE_ID_W-1:0] walker_drain_node_id;
+  logic                 walker_drain_is_factor;
+  logic                 walker_spm_rd_valid;
+  logic                 walker_spm_rd_ready;
+  logic [SPM_ADDR_W-1:0] walker_spm_rd_addr;
+  logic [BEAT_BITS-1:0]  walker_spm_rd_data;
 
   gbp_pe_fetch_subsystem u_fetch_subsystem (
     .clk(clk_i)
     ,.rst_n(rst_n)
-    ,.rx_notif_valid_i(1'b0)  // v2: handled by reverse_index_lookup
-    ,.rx_notif_ready_o(rx_notif_ready)
+    ,.rx_notif_valid_i(1'b0)  // handled by ba_reverse_index_lookup below
+    ,.rx_notif_ready_o()
     ,.rx_notif_source_node_id_i(rx_notif_source_node_id)
     ,.rx_notif_is_factor_i(rx_notif_is_factor)
     ,.rx_notif_source_x_i(X_CORD_W'(rx_notif_source_x))
@@ -559,10 +616,16 @@ module gbp_pe
     ,.adj_neighbor_dof_i(ctrl_adj_neighbor_dof)
     ,.adj_current_node_id_i(ctrl_adj_current_node_id)
     ,.adj_current_is_factor_i(ctrl_adj_current_is_factor)
+    ,.adj_current_is_ba_factor_i(ctrl_adj_current_is_ba_factor)
     ,.remote_base_valid_o(fetch_remote_base_valid)
     ,.remote_base_consumer_node_id_o(fetch_remote_base_consumer_node_id)
     ,.remote_base_edge_idx_o(fetch_remote_base_edge_idx)
     ,.remote_base_addr_o(fetch_remote_base_addr)
+    ,.remote_message_valid_o(fetch_remote_message_valid)
+    ,.remote_message_ready_i(fetch_remote_message_ready)
+    ,.remote_message_consumer_node_id_o(fetch_remote_message_consumer_node_id)
+    ,.remote_message_edge_idx_o(fetch_remote_message_edge_idx)
+    ,.remote_message_base_addr_o(fetch_remote_message_base_addr)
     ,.node_ready_o(ctrl_node_ready)
     ,.reset_valid_i(ctrl_reset_valid)
     ,.reset_node_id_i(ctrl_reset_node_id)
@@ -576,6 +639,7 @@ module gbp_pe
     ,.tx_fetch_req_target_x_o(fetch_tx_fetch_req_target_x)
     ,.tx_fetch_req_target_y_o(fetch_tx_fetch_req_target_y)
     ,.tx_fetch_req_txn_id_o(fetch_tx_fetch_req_txn_id)
+    ,.tx_fetch_req_ba_snapshot_o(fetch_tx_fetch_req_ba_snapshot)
     ,.tx_fetch_req_store_idx_o(fetch_tx_fetch_req_store_idx)
     ,.rx_fetch_resp_valid_i(rx_fetch_resp_valid_mux)
     ,.rx_fetch_resp_is_factor_i(rx_fetch_resp_is_factor_mux)
@@ -604,6 +668,7 @@ module gbp_pe
     ,.remote_data_o()
     ,.remote_last_o()
     ,.batch_done_i(comp_batch_done)
+    ,.idle_o(fetch_idle)
   );
 
   // ========================================================================
@@ -611,14 +676,21 @@ module gbp_pe
   // ========================================================================
   logic                 comp_cmd_valid;
   logic                 comp_cmd_ready;
+  logic                 linear_cmd_ready;
   logic [NODE_ID_W-1:0] comp_cmd_node_id;
   logic                 comp_cmd_is_factor;
+  logic                 comp_cmd_is_ba_factor;
   logic [DOF_W-1:0]     comp_cmd_dof;
-  logic [ADJ_COUNT_W-1:0] comp_cmd_adj_count;
+  logic [NODE_ADJ_COUNT_W-1:0] comp_cmd_adj_count;
   logic [STATE_WORDS_W-1:0] comp_cmd_state_words;
   logic [SPM_ADDR_W-1:0]  comp_cmd_state_base;
   logic [MAX_ADJ_COUNT-1:0][DOF_W-1:0] comp_cmd_neighbor_dofs;
   logic [MAX_ADJ_COUNT-1:0][SPM_ADDR_W-1:0] comp_cmd_msg_bases;
+  logic                 comp_cmd_stream_messages;
+  logic                 comp_stream_msg_valid;
+  logic                 comp_stream_msg_ready;
+  logic [SPM_ADDR_W-1:0] comp_stream_msg_base;
+  logic [15:0]          comp_stream_msg_nbeats;
 
   logic                 comp_spm_rd0_valid;
   logic                 comp_spm_rd0_ready;
@@ -636,15 +708,26 @@ module gbp_pe
   logic [BEAT_BITS-1:0] comp_spm_wr_data;
   logic [WSTRB_W-1:0]   comp_spm_wr_wstrb;
 
+  assign comp_cmd_ready = linear_cmd_ready;
+
 `ifdef GBP_WHITEBOX_TEST
   wire wb_cmd_sel = wb_cmd_valid_i;
   assign comp_cmd_valid        = wb_cmd_sel ? wb_cmd_valid_i       : ctrl_cmd_valid;
   assign comp_cmd_node_id      = wb_cmd_sel ? wb_cmd_node_id_i     : ctrl_cmd_node_id;
   assign comp_cmd_is_factor    = wb_cmd_sel ? wb_cmd_is_factor_i   : ctrl_cmd_is_factor;
+  assign comp_cmd_is_ba_factor = wb_cmd_sel
+                               ? (wb_cmd_is_factor_i
+                                  && (wb_cmd_neighbor_dofs_i[0] != wb_cmd_dof_i))
+                               : ctrl_cmd_is_ba_factor;
   assign comp_cmd_dof          = wb_cmd_sel ? wb_cmd_dof_i         : ctrl_cmd_dof;
   assign comp_cmd_adj_count    = wb_cmd_sel ? wb_cmd_adj_count_i   : ctrl_cmd_adj_count;
   assign comp_cmd_neighbor_dofs = wb_cmd_sel ? wb_cmd_neighbor_dofs_i : ctrl_cmd_neighbor_dofs;
   assign comp_cmd_msg_bases     = wb_cmd_sel ? wb_cmd_msg_bases_i     : ctrl_cmd_msg_bases;
+  assign comp_cmd_stream_messages = wb_cmd_sel ? 1'b0 : ctrl_cmd_stream_messages;
+  assign comp_stream_msg_valid = wb_cmd_sel ? 1'b0 : ctrl_stream_msg_valid;
+  assign comp_stream_msg_base = ctrl_stream_msg_base;
+  assign comp_stream_msg_nbeats = ctrl_stream_msg_nbeats;
+  assign ctrl_stream_msg_ready = wb_cmd_sel ? 1'b0 : comp_stream_msg_ready;
 
   assign comp_cmd_state_words  = wb_cmd_sel ? wb_cmd_state_words_i : ctrl_cmd_state_words;
   assign comp_cmd_state_base   = wb_cmd_sel ? (SPM_ADDR_W'(wb_cmd_node_id_i) << 4) : ctrl_cmd_state_base;
@@ -658,6 +741,7 @@ module gbp_pe
   assign rx_fetch_req_valid_o  = rx_fetch_req_valid;
   assign rx_fetch_resp_valid_o = rx_fetch_resp_valid;
   assign tx_fetch_req_valid_o  = tx_fetch_req_valid;
+  assign tx_fetch_req_ba_snapshot_o = tx_fetch_req_ba_snapshot;
   assign tx_fetch_resp_valid_o = tx_fetch_resp_valid;
 
   // Whitebox hybrid mode:
@@ -678,24 +762,32 @@ module gbp_pe
   // Fetch Response injection mux (testbench simulates pull_server)
   assign rx_fetch_resp_valid_mux        = rx_fetch_resp_valid | wb_inject_fetch_resp_valid_i;
   assign rx_fetch_resp_is_factor_mux    = wb_inject_fetch_resp_valid_i ? 1'b0 : rx_fetch_resp_is_factor;
-  assign rx_fetch_resp_state_words_mux  = wb_inject_fetch_resp_valid_i ? STATE_WORDS_W'(1) : rx_fetch_resp_state_words;
+  assign rx_fetch_resp_state_words_mux  = wb_inject_fetch_resp_valid_i
+                                         ? wb_inject_fetch_resp_state_words_i
+                                         : rx_fetch_resp_state_words;
   assign rx_fetch_resp_data_mux         = wb_inject_fetch_resp_data_valid_i ? wb_inject_fetch_resp_data_i : rx_fetch_resp_data;
   assign rx_fetch_resp_data_valid_mux   = rx_fetch_resp_data_valid | wb_inject_fetch_resp_data_valid_i;
   assign rx_fetch_resp_last_mux         = rx_fetch_resp_last | wb_inject_fetch_resp_last_i;
   assign rx_fetch_resp_done_valid_mux   = rx_fetch_resp_done_valid | wb_inject_fetch_resp_done_valid_i;
-  assign rx_fetch_resp_txn_id_mux       = wb_inject_fetch_resp_done_valid_i ? wb_inject_fetch_resp_txn_id_i : rx_fetch_resp_txn_id;
-  assign rx_fetch_resp_node_id_mux      = wb_inject_fetch_resp_done_valid_i ? wb_inject_fetch_resp_node_id_i : rx_fetch_resp_node_id;
-  assign rx_fetch_resp_consumer_node_id_mux = wb_inject_fetch_resp_done_valid_i ? wb_inject_fetch_resp_consumer_node_id_i : rx_fetch_resp_consumer_node_id;
+  assign rx_fetch_resp_txn_id_mux       = wb_inject_fetch_resp_valid_i ? wb_inject_fetch_resp_txn_id_i : rx_fetch_resp_txn_id;
+  assign rx_fetch_resp_node_id_mux      = wb_inject_fetch_resp_valid_i ? wb_inject_fetch_resp_node_id_i : rx_fetch_resp_node_id;
+  assign rx_fetch_resp_consumer_node_id_mux = wb_inject_fetch_resp_valid_i ? wb_inject_fetch_resp_consumer_node_id_i : rx_fetch_resp_consumer_node_id;
 `else
   assign comp_cmd_valid        = ctrl_cmd_valid;
   assign comp_cmd_node_id      = ctrl_cmd_node_id;
   assign comp_cmd_is_factor    = ctrl_cmd_is_factor;
+  assign comp_cmd_is_ba_factor = ctrl_cmd_is_ba_factor;
   assign comp_cmd_dof          = ctrl_cmd_dof;
   assign comp_cmd_adj_count    = ctrl_cmd_adj_count;
   assign comp_cmd_state_words  = ctrl_cmd_state_words;
   assign comp_cmd_state_base   = ctrl_cmd_state_base;
   assign comp_cmd_neighbor_dofs = ctrl_cmd_neighbor_dofs;
   assign comp_cmd_msg_bases     = ctrl_cmd_msg_bases;
+  assign comp_cmd_stream_messages = ctrl_cmd_stream_messages;
+  assign comp_stream_msg_valid = ctrl_stream_msg_valid;
+  assign comp_stream_msg_base = ctrl_stream_msg_base;
+  assign comp_stream_msg_nbeats = ctrl_stream_msg_nbeats;
+  assign ctrl_stream_msg_ready = comp_stream_msg_ready;
   assign ctrl_cmd_ready        = comp_cmd_ready;
   assign ctrl_wb_adj_count     = ctrl_wb_adj_count_ctrl;
   assign ctrl_wb_adj_is_local  = ctrl_wb_adj_is_local_ctrl;
@@ -719,16 +811,23 @@ module gbp_pe
   gbp_pe_compute_subsystem u_compute_subsystem (
     .clk(clk_i)
     ,.rst_n(rst_n)
+    ,.region_clear_i(sys_region_clear_i)
     ,.cmd_valid_i(comp_cmd_valid)
-    ,.cmd_ready_o(comp_cmd_ready)
+    ,.cmd_ready_o(linear_cmd_ready)
     ,.cmd_node_id_i(comp_cmd_node_id)
     ,.cmd_is_factor_i(comp_cmd_is_factor)
+    ,.cmd_is_ba_factor_i(comp_cmd_is_ba_factor)
     ,.cmd_dof_i(comp_cmd_dof)
     ,.cmd_adj_count_i(comp_cmd_adj_count)
     ,.cmd_state_words_i(comp_cmd_state_words)
     ,.cmd_state_base_i(comp_cmd_state_base)
     ,.cmd_neighbor_dofs_i(comp_cmd_neighbor_dofs)
     ,.cmd_msg_bases_i(comp_cmd_msg_bases)
+    ,.cmd_stream_messages_i(comp_cmd_stream_messages)
+    ,.stream_msg_valid_i(comp_stream_msg_valid)
+    ,.stream_msg_ready_o(comp_stream_msg_ready)
+    ,.stream_msg_base_i(comp_stream_msg_base)
+    ,.stream_msg_nbeats_i(comp_stream_msg_nbeats)
     ,.ns_valid_i(1'b0)
     ,.ns_ready_o()
     ,.ns_data_i('0)
@@ -747,13 +846,15 @@ module gbp_pe
     ,.spm_wr_data_o(comp_spm_wr_data)
     ,.spm_wr_wstrb_o(comp_spm_wr_wstrb)
     ,.done_valid_o(comp_done_valid)
+    ,.done_ready_i(walker_done_ready)
     ,.done_node_id_o(comp_done_node_id)
     ,.done_is_factor_o(comp_done_is_factor)
     ,.batch_done_o(comp_batch_done)
+    ,.idle_o(comp_idle)
   );
 
   // ========================================================================
-  // Writeback Controller
+  // Completed-node notification walker
   // ========================================================================
   logic wb_done_valid;
 `ifdef GBP_WHITEBOX_TEST
@@ -762,31 +863,52 @@ module gbp_pe
   assign wb_done_valid = comp_done_valid;
 `endif
 
-  writeback_controller u_writeback_controller (
+  completed_node_walker u_completed_node_walker (
     .clk_i(clk_i)
     ,.rst_n_i(rst_n)
     ,.done_valid_i(wb_done_valid)
+    ,.done_ready_o(walker_done_ready)
     ,.done_node_id_i(comp_done_node_id)
     ,.done_is_factor_i(comp_done_is_factor)
-    ,.adj_count_i(ctrl_wb_adj_count)
-    ,.adj_neighbor_ids_i(ctrl_wb_adj_neighbor_ids)
-    ,.adj_neighbor_xs_i(ctrl_wb_adj_neighbor_xs)
-    ,.adj_neighbor_ys_i(ctrl_wb_adj_neighbor_ys)
-    ,.adj_is_local_i(ctrl_wb_adj_is_local)
-    ,.tx_notif_valid_o(tx_notif_valid)
-    ,.tx_notif_ready_i(tx_notif_ready)
-    ,.tx_notif_source_node_id_o(tx_notif_source_node_id)
-    ,.tx_notif_target_node_id_o(tx_notif_target_node_id)
-    ,.tx_notif_is_factor_o(tx_notif_is_factor)
-    ,.tx_notif_target_x_o(tx_notif_target_x)
-    ,.tx_notif_target_y_o(tx_notif_target_y)
-    ,.reset_valid_o(ctrl_reset_valid)
-    ,.reset_node_id_o(ctrl_reset_node_id)
-    ,.reset_is_factor_o(ctrl_reset_is_factor)
-    ,.local_affected_valid_o(local_affected_valid)
-    ,.local_affected_node_id_o(local_affected_node_id)
-    ,.wb_done_o(ctrl_wb_done)
+    ,.done_generation_i('0)
+    ,.my_x_i(my_x_gbp)
+    ,.my_y_i(my_y_gbp)
+    ,.spm_rd_valid_o(walker_spm_rd_valid)
+    ,.spm_rd_ready_i(walker_spm_rd_ready)
+    ,.spm_rd_addr_o(walker_spm_rd_addr)
+    ,.spm_rd_data_i(walker_spm_rd_data)
+    ,.notif_valid_o(walker_notif_valid)
+    ,.notif_ready_i(walker_notif_is_local ? 1'b1 : tx_notif_ready)
+    ,.notif_source_node_id_o(walker_notif_source_node_id)
+    ,.notif_source_is_factor_o(walker_notif_source_is_factor)
+    ,.notif_generation_o()
+    ,.notif_target_node_id_o(walker_notif_target_node_id)
+    ,.notif_target_x_o(walker_notif_target_x)
+    ,.notif_target_y_o(walker_notif_target_y)
+    ,.notif_edge_idx_o(walker_notif_edge_idx)
+    ,.notif_target_is_local_o(walker_notif_is_local)
+    ,.drain_done_o(walker_drain_done)
+    ,.drain_node_id_o(walker_drain_node_id)
+    ,.drain_is_factor_o(walker_drain_is_factor)
+    ,.idle_o(writeback_idle)
+    ,.fifo_count_o()
   );
+
+  assign tx_notif_valid          = walker_notif_valid && !walker_notif_is_local;
+  assign tx_notif_source_node_id = walker_notif_source_node_id;
+  assign tx_notif_target_node_id = walker_notif_target_node_id;
+  assign tx_notif_is_factor      = walker_notif_source_is_factor;
+  assign tx_notif_target_x       = walker_notif_target_x;
+  assign tx_notif_target_y       = walker_notif_target_y;
+  assign local_affected_valid    = walker_notif_valid && walker_notif_is_local;
+  assign local_affected_node_id  = walker_notif_target_node_id;
+
+  // Reset fetch/scoreboard ownership when (and only when) the walker accepts
+  // a completed node.  Scheduler phase completion waits for drain_done.
+  assign ctrl_reset_valid     = wb_done_valid && walker_done_ready;
+  assign ctrl_reset_node_id   = comp_done_node_id;
+  assign ctrl_reset_is_factor = comp_done_is_factor;
+  assign ctrl_wb_done         = walker_drain_done;
 
   // ========================================================================
   // Memory Subsystem
@@ -800,7 +922,8 @@ module gbp_pe
   //   5: fetch wr
   //   6: reverse_index_lookup (rd)
   //   7: external DMA / loader (rd/wr)
-  localparam int MEM_CLIENTS = 8;
+  //   8: completed-node adjacency notification walker (rd)
+  localparam int MEM_CLIENTS = 9;
   logic [MEM_CLIENTS-1:0]                 mem_rd_valid;
   logic [MEM_CLIENTS-1:0]                 mem_rd_ready;
   logic [MEM_CLIENTS-1:0][SPM_ADDR_W-1:0] mem_rd_addr;
@@ -811,6 +934,21 @@ module gbp_pe
   logic [MEM_CLIENTS-1:0][SPM_ADDR_W-1:0] mem_wr_addr;
   logic [MEM_CLIENTS-1:0][BEAT_BITS-1:0]  mem_wr_data;
   logic [MEM_CLIENTS-1:0][WSTRB_W-1:0]   mem_wr_wstrb;
+  logic                                  mem_writes_idle;
+
+  // The control subsystem knows when scheduling has ended.  A region may only
+  // become externally quiescent once all PE-owned compute, fetch, writeback,
+  // NoC TX, and SPM clients have also drained.  Client 7 is external DMA and
+  // deliberately excluded: it is used after a region completes to store/load
+  // images and must not create a circular wait with this status bit.
+  wire pe_spm_idle_w = !(|mem_rd_valid[6:0]) && !mem_rd_valid[8]
+                    && !(|mem_wr_valid[6:0]);
+  assign sys_region_quiescent_o = ctrl_region_quiescent
+                               && comp_idle
+                               && fetch_idle
+                               && writeback_idle
+                               && !noc_tx_busy
+                               && pe_spm_idle_w;
 
   logic                 ps_spm_rd_valid;
   logic                 ps_spm_rd_ready;
@@ -868,6 +1006,18 @@ module gbp_pe
   assign mem_wr_data[6]  = '0;
   assign mem_wr_wstrb[6] = '0;
 
+  // Client 8: completed-node walker rereads the header and one adjacency
+  // entry at a time.  It is intentionally separate from the control reader
+  // so a long notification walk cannot retain metadata context state.
+  assign mem_rd_valid[8] = walker_spm_rd_valid;
+  assign walker_spm_rd_ready = mem_rd_ready[8];
+  assign mem_rd_addr[8] = walker_spm_rd_addr;
+  assign walker_spm_rd_data = mem_rd_data[8];
+  assign mem_wr_valid[8] = 1'b0;
+  assign mem_wr_addr[8] = '0;
+  assign mem_wr_data[8] = '0;
+  assign mem_wr_wstrb[8] = '0;
+
   // Client 7: external DMA / loader
   // One-entry write buffer removes the top-level combinational path from
   // dma_spm_wr_addr_i through SPM arbitration to dma_spm_wr_ready_o.
@@ -907,17 +1057,25 @@ module gbp_pe
   assign mem_wr_wstrb[7] = dma_spm_wr_wstrb_r;
 
   // ========================================================================
-  // Reverse Index Lookup (v3: Reverse CSR)
+  // BA Reverse Index Lookup (full remote-source key)
   // ========================================================================
-  reverse_index_lookup u_reverse_index_lookup (
+  logic ba_ri_error_valid;
+  logic [EDGE_IDX_W-1:0] ba_ri_affected_edge_idx;
+  ba_reverse_index_lookup u_ba_reverse_index_lookup (
     .clk_i(clk_i)
     ,.rst_n_i(rst_n)
-    ,.rx_notif_valid_i(rx_notif_valid)
-    ,.rx_notif_ready_o(/* unused: ready always 1 in S_IDLE */)
-    ,.rx_notif_source_node_id_i(rx_notif_source_node_id)
+    ,.lookup_valid_i(rx_notif_valid)
+    ,.lookup_ready_o(rx_notif_ready)
+    ,.source_x_i(X_CORD_W'(rx_notif_source_x))
+    ,.source_y_i(Y_CORD_W'(rx_notif_source_y))
+    ,.source_node_id_i(rx_notif_source_node_id)
+    ,.source_is_factor_i(rx_notif_is_factor)
     ,.affected_valid_o(ri_affected_valid)
     ,.affected_ready_i(1'b1)  // node_scheduler queue always ready to accept
     ,.affected_local_id_o(ri_affected_local_id)
+    ,.affected_edge_idx_o(ba_ri_affected_edge_idx)
+    ,.error_valid_o(ba_ri_error_valid)
+    ,.idle_o()
     ,.spm_rd_valid_o(ri_spm_rd_valid)
     ,.spm_rd_ready_i(ri_spm_rd_ready)
     ,.spm_rd_addr_o(ri_spm_rd_addr)
@@ -938,12 +1096,15 @@ module gbp_pe
     ,.wr_addr_i(mem_wr_addr)
     ,.wr_data_i(mem_wr_data)
     ,.wr_wstrb_i(mem_wr_wstrb)
+    ,.writes_idle_o(mem_writes_idle)
   );
 
   // ========================================================================
   // NoC fetch request mapping (fetch subsystem -> noc_adapter)
   // ========================================================================
   assign tx_fetch_req_valid           = fetch_tx_fetch_req_valid;
+  assign tx_fetch_req_active_o        = tx_fetch_req_valid;
+  assign tx_fetch_resp_active_o       = tx_fetch_resp_valid;
   assign fetch_tx_fetch_req_ready     = tx_fetch_req_ready;
   assign tx_fetch_req_target_node_id  = fetch_tx_fetch_req_target_node_id;
   assign tx_fetch_req_consumer_node_id= fetch_tx_fetch_req_consumer_node_id;
@@ -951,6 +1112,7 @@ module gbp_pe
   assign tx_fetch_req_target_x        = x_cord_width_p'(fetch_tx_fetch_req_target_x);
   assign tx_fetch_req_target_y        = y_cord_width_p'(fetch_tx_fetch_req_target_y);
   assign tx_fetch_req_txn_id          = fetch_tx_fetch_req_txn_id;
+  assign tx_fetch_req_ba_snapshot     = fetch_tx_fetch_req_ba_snapshot;
   assign tx_fetch_req_store_idx       = fetch_tx_fetch_req_store_idx;
 
   // ========================================================================
@@ -967,6 +1129,7 @@ module gbp_pe
     ,.req_fetch_src_x_i(X_CORD_W'(rx_fetch_req_src_x))
     ,.req_fetch_src_y_i(Y_CORD_W'(rx_fetch_req_src_y))
     ,.req_txn_id_i(rx_fetch_req_txn_id)
+    ,.req_ba_snapshot_i(rx_fetch_req_ba_snapshot)
     ,.spm_rd_valid_o(ps_spm_rd_valid)
     ,.spm_rd_addr_o(ps_spm_rd_addr)
     ,.spm_rd_ready_i(ps_spm_rd_ready)
@@ -985,9 +1148,13 @@ module gbp_pe
     ,.tx_fetch_resp_txn_id_o(tx_fetch_resp_txn_id)
   );
 
-  assign sys_done_valid_o     = comp_done_valid;
-  assign sys_done_node_id_o   = comp_done_node_id;
-  assign sys_done_is_factor_o = comp_done_is_factor;
+  // System-visible completion is a retirement event.  The compute completion
+  // may precede the final SPM write becoming observable to transition DMA;
+  // walker drain is also the commit point used by Region phase control.
+  assign sys_done_valid_o     = walker_drain_done;
+  assign sys_done_node_id_o   = walker_drain_node_id;
+  assign sys_done_is_factor_o = walker_drain_is_factor;
+  assign sys_spm_writes_idle_o = mem_writes_idle;
 
   // ========================================================================
   // Barrier (unused)

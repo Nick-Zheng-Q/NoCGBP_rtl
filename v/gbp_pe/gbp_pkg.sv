@@ -49,14 +49,16 @@ package gbp_pkg;
   parameter int unsigned REV_LEN_W   = NODE_ID_W;  // max affected nodes per neighbor
   parameter int unsigned EDGE_IDX_W  = NODE_ID_W;  // max edges in FwdEdgeArray
   parameter int unsigned REV_KEY_ENTRIES = 1024;   // hash table size (power of 2)
-  parameter int unsigned REV_MAX_KEYS    = 512;    // <= 50 percent occupancy
+  parameter int unsigned REV_MAX_KEYS    = 576;    // exact BA map peaks at 533/1024 entries
   parameter int unsigned REV_MAX_PROBE   = 32;     // max linear probes
 
   // -- Fetch / scoreboard parameters --
   parameter int unsigned SCOREBOARD_DEPTH = 64;
   parameter int unsigned TXN_ID_W         = $clog2(SCOREBOARD_DEPTH); // 6
   parameter int unsigned FETCH_SERVER_MAX_PER_CYCLE = 1;
-  parameter int unsigned STAGING_ENTRY_WORDS = 36;
+  // Largest remote record is the 33-word BA camera snapshot. Round it to one
+  // complete 64-bit beat; the prior 36-word stride wasted two words per slot.
+  parameter int unsigned STAGING_ENTRY_WORDS = 34;
   parameter int unsigned STAGING_ENTRIES     = 32;
   parameter int unsigned STAGING_REGION_WORDS = STAGING_ENTRY_WORDS * STAGING_ENTRIES;
   // Place staging at the top of the per-PE SPM address space.
@@ -67,6 +69,14 @@ package gbp_pkg;
   parameter int unsigned BA_CAMERA_STATE_WORDS   = 60;
   parameter int unsigned BA_LANDMARK_STATE_WORDS = 22;
   parameter int unsigned BA_FACTOR_STATE_WORDS   = 72;
+  // Remote BA variable snapshots contain only current belief and mean.  The
+  // old directed messages remain owned by the requesting factor record.
+  parameter int unsigned BA_REMOTE_CAMERA_SNAPSHOT_WORDS   = 33;
+  parameter int unsigned BA_REMOTE_LANDMARK_SNAPSHOT_WORDS = 12;
+  // Shared fx, fy, cx, cy record present in every BA PE image.
+  parameter int unsigned BA_INTRINSICS_BASE_WORD = 0;
+  parameter int unsigned BA_INTRINSICS_WORDS     = 4;
+  parameter int unsigned BA_GLOBAL_CONFIG_WORDS  = 8;
 
   // -- 64-bit node-header bit positions --
   // Bits [55:0] preserve the original four-bit adjacency-count layout.

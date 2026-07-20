@@ -45,13 +45,14 @@ static void reset_dut(Vfetch_response_flow_top* dut) {
   for (int i = 0; i < 3; ++i) tick(dut);
 }
 
-// Helper: construct NodeHeader beat for pull_server
-// Layout: node_id[9:0], dof[13:10], adj_count[17:14], adj_base[35:18],
-//         state_base[53:36], state_words[59:54]
+// Helper: construct the current 64-bit NodeHeader used by gbp_pkg.
+// Layout widths are NODE_ID=11, DOF=4, ADJ_COUNT_LO=4, SPM_ADDR=14.
 static uint64_t make_header(uint32_t state_base, uint32_t state_words) {
+  constexpr unsigned kStateBaseLsb = 11 + 4 + 4 + 14;
+  constexpr unsigned kStateWordsLsb = kStateBaseLsb + 14;
   uint64_t beat = 0;
-  beat |= (uint64_t)(state_words & 0x3F) << 54;
-  beat |= (uint64_t)(state_base & 0x3FFFF) << 36;
+  beat |= (uint64_t)(state_words & 0x1FF) << kStateWordsLsb;
+  beat |= (uint64_t)(state_base & 0x3FFF) << kStateBaseLsb;
   return beat;
 }
 

@@ -137,6 +137,7 @@ module control_subsystem_top #(
     .info_adj_count_o(info_adj_count),
     .info_state_base_o(info_state_base),
     .info_state_words_o(info_state_words),
+    .info_is_ba_factor_o(),
     .my_x_i(my_x),
     .my_y_i(my_y)
   );

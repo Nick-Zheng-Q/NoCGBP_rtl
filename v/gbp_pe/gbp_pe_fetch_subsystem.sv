@@ -8,7 +8,7 @@ module gbp_pe_fetch_subsystem
     parameter int NODE_ID_W     = gbp_pkg::NODE_ID_W,
     parameter int X_CORD_W      = gbp_pkg::X_CORD_W,
     parameter int Y_CORD_W      = gbp_pkg::Y_CORD_W,
-    parameter int ADJ_COUNT_W   = gbp_pkg::ADJ_COUNT_W,
+    parameter int ADJ_COUNT_W   = gbp_pkg::NODE_ADJ_COUNT_W,
     parameter int DOF_W         = gbp_pkg::DOF_W,
     parameter int STATE_WORDS_W = gbp_pkg::STATE_WORDS_W,
     parameter int TXN_ID_W      = gbp_pkg::TXN_ID_W,
@@ -42,11 +42,20 @@ module gbp_pe_fetch_subsystem
     input  logic [DOF_W-1:0]       adj_neighbor_dof_i,
     input  logic [NODE_ID_W-1:0] adj_current_node_id_i,
     input  logic                 adj_current_is_factor_i,
+    input  logic                 adj_current_is_ba_factor_i,
 
     output logic                 remote_base_valid_o,
     output logic [NODE_ID_W-1:0] remote_base_consumer_node_id_o,
     output logic [ADJ_COUNT_W-1:0] remote_base_edge_idx_o,
     output logic [SPM_ADDR_W-1:0] remote_base_addr_o,
+
+    // Descriptor base for a completed remote response.  Unlike
+    // remote_base_*, this is emitted only after the final staging write.
+    output logic                 remote_message_valid_o,
+    input  logic                 remote_message_ready_i,
+    output logic [NODE_ID_W-1:0] remote_message_consumer_node_id_o,
+    output logic [ADJ_COUNT_W-1:0] remote_message_edge_idx_o,
+    output logic [SPM_ADDR_W-1:0] remote_message_base_addr_o,
 
     // Node readiness to control subsystem
     output logic [NUM_NODES-1:0] node_ready_o,
@@ -66,6 +75,7 @@ module gbp_pe_fetch_subsystem
     output logic [X_CORD_W-1:0]  tx_fetch_req_target_x_o,
     output logic [Y_CORD_W-1:0]  tx_fetch_req_target_y_o,
     output logic [TXN_ID_W-1:0]  tx_fetch_req_txn_id_o,
+    output logic                 tx_fetch_req_ba_snapshot_o,
     output logic [1:0]           tx_fetch_req_store_idx_o,
 
     // NoC fetch response RX (from noc_adapter)
@@ -99,7 +109,10 @@ module gbp_pe_fetch_subsystem
     output logic                 remote_last_o,
 
     // Batch completion (from compute subsystem)
-    input  logic                 batch_done_i
+    input  logic                 batch_done_i,
+
+    // No queued/in-flight fetch, staging write, or response-collector work.
+    output logic                 idle_o
 );
 
   // ========================================================================
@@ -113,8 +126,10 @@ module gbp_pe_fetch_subsystem
   logic [X_CORD_W-1:0]  sp_fetch_req_target_x;
   logic [Y_CORD_W-1:0]  sp_fetch_req_target_y;
   logic [TXN_ID_W-1:0]  sp_fetch_req_txn_id;
+  logic                 sp_fetch_req_ba_snapshot;
 
   logic                 sp_complete_valid;
+  logic                 sp_complete_ready;
   logic [TXN_ID_W-1:0]  sp_complete_txn_id;
   logic [NODE_ID_W-1:0] sp_complete_node_id;
   logic [NODE_ID_W-1:0] sp_complete_consumer_node_id;
@@ -127,8 +142,11 @@ module gbp_pe_fetch_subsystem
   logic                 sp_staging_batch_closed;
 
   logic                 sp_adj_ready;
+  logic [$clog2(SCOREBOARD_DEPTH):0] scoreboard_occupancy;
 
-  scoreboard_prefetcher u_scoreboard (
+  scoreboard_prefetcher #(
+    .REMOTE_MESSAGE_HANDSHAKE(1'b1)
+  ) u_scoreboard (
     .clk_i(clk)
     ,.rst_n_i(rst_n)
     ,.rx_notif_valid_i(rx_notif_valid_i)
@@ -145,7 +163,9 @@ module gbp_pe_fetch_subsystem
     ,.fetch_req_target_x_o(sp_fetch_req_target_x)
     ,.fetch_req_target_y_o(sp_fetch_req_target_y)
     ,.fetch_req_txn_id_o(sp_fetch_req_txn_id)
+    ,.fetch_req_ba_snapshot_o(sp_fetch_req_ba_snapshot)
     ,.complete_valid_i(sp_complete_valid)
+    ,.complete_ready_o(sp_complete_ready)
     ,.complete_txn_id_i(sp_complete_txn_id)
     ,.complete_node_id_i(sp_complete_node_id)
     ,.complete_consumer_node_id_i(sp_complete_consumer_node_id)
@@ -167,20 +187,34 @@ module gbp_pe_fetch_subsystem
     ,.adj_neighbor_dof_i(adj_neighbor_dof_i)
     ,.adj_current_node_id_i(adj_current_node_id_i)
     ,.adj_current_is_factor_i(adj_current_is_factor_i)
+    ,.adj_current_is_ba_factor_i(adj_current_is_ba_factor_i)
     ,.remote_base_valid_o(remote_base_valid_o)
     ,.remote_base_consumer_node_id_o(remote_base_consumer_node_id_o)
     ,.remote_base_edge_idx_o(remote_base_edge_idx_o)
     ,.remote_base_addr_o(remote_base_addr_o)
+    ,.remote_message_valid_o(remote_message_valid_o)
+    ,.remote_message_ready_i(remote_message_ready_i)
+    ,.remote_message_consumer_node_id_o(remote_message_consumer_node_id_o)
+    ,.remote_message_edge_idx_o(remote_message_edge_idx_o)
+    ,.remote_message_base_addr_o(remote_message_base_addr_o)
     ,.reset_valid_i(reset_valid_i)
     ,.reset_node_id_i(reset_node_id_i)
     ,.reset_is_factor_i(reset_is_factor_i)
     ,.clear_staging_i(clear_staging_i)
     ,.node_ready_o(node_ready_o)
-    ,.scoreboard_occupancy_o()
+    ,.scoreboard_occupancy_o(scoreboard_occupancy)
     ,.scoreboard_full_o()
   );
 
   assign adj_ready_o = sp_adj_ready;
+  assign idle_o = (scoreboard_occupancy == '0)
+               && !sp_fetch_req_valid
+               && !sp_staging_reserve_valid
+               && !sp_complete_valid
+               && !tx_fetch_req_valid_o
+               && !spm_wr_valid_o
+               && !remote_message_valid_o
+               && !rx_fetch_resp_valid_i;
 
   // ========================================================================
   // Pull Client
@@ -198,6 +232,7 @@ module gbp_pe_fetch_subsystem
     ,.req_target_x_i(sp_fetch_req_target_x)
     ,.req_target_y_i(sp_fetch_req_target_y)
     ,.req_txn_id_i(sp_fetch_req_txn_id)
+    ,.req_ba_snapshot_i(sp_fetch_req_ba_snapshot)
     ,.tx_fetch_req_valid_o(tx_fetch_req_valid_o)
     ,.tx_fetch_req_ready_i(tx_fetch_req_ready_i)
     ,.tx_fetch_req_target_node_id_o(tx_fetch_req_target_node_id_o)
@@ -206,6 +241,7 @@ module gbp_pe_fetch_subsystem
     ,.tx_fetch_req_target_x_o(tx_fetch_req_target_x_o)
     ,.tx_fetch_req_target_y_o(tx_fetch_req_target_y_o)
     ,.tx_fetch_req_txn_id_o(tx_fetch_req_txn_id_o)
+    ,.tx_fetch_req_ba_snapshot_o(tx_fetch_req_ba_snapshot_o)
     ,.tx_fetch_req_store_idx_o(pc_tx_store_idx)
   );
 
@@ -245,6 +281,7 @@ module gbp_pe_fetch_subsystem
     ,.staging_batch_closed_o(sp_staging_batch_closed)
     ,.staging_batch_done_i(batch_done_i)
     ,.complete_valid_o(sp_complete_valid)
+    ,.complete_ready_i(sp_complete_ready)
     ,.complete_txn_id_o(sp_complete_txn_id)
     ,.complete_node_id_o(sp_complete_node_id)
     ,.complete_consumer_node_id_o(sp_complete_consumer_node_id)

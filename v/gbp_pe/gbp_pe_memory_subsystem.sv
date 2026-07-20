@@ -28,7 +28,10 @@ module gbp_pe_memory_subsystem
     output logic [NUM_CLIENTS-1:0]              wr_ready_o,
     input  logic [NUM_CLIENTS-1:0][SPM_ADDR_W-1:0] wr_addr_i,
     input  logic [NUM_CLIENTS-1:0][BEAT_BITS-1:0]   wr_data_i,
-    input  logic [NUM_CLIENTS-1:0][WSTRB_W-1:0] wr_wstrb_i
+    input  logic [NUM_CLIENTS-1:0][WSTRB_W-1:0] wr_wstrb_i,
+
+    // High only after every accepted write has reached the bank interface.
+    output logic writes_idle_o
 );
 
   // -------------------------------------------------------------------------
@@ -59,6 +62,8 @@ module gbp_pe_memory_subsystem
   logic [NUM_CLIENTS-1:0][SPM_ADDR_W-1:0]    wr_buf_addr_r;
   logic [NUM_CLIENTS-1:0][BEAT_BITS-1:0]     wr_buf_data_r;
   logic [NUM_CLIENTS-1:0][WSTRB_W-1:0]       wr_buf_wstrb_r;
+
+  assign writes_idle_o = !(|wr_buf_valid_r) && !(|wr_valid_i);
 
   for (genvar c = 0; c < NUM_CLIENTS; c++) begin : gen_wr_input_buffer
     wire arb_accept = arb_wr_valid[c] && arb_wr_ready[c];

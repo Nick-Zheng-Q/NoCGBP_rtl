@@ -29,6 +29,7 @@ module pull_server
     , input  logic [X_CORD_W-1:0]  req_fetch_src_x_i
     , input  logic [Y_CORD_W-1:0]  req_fetch_src_y_i
     , input  logic [TXN_ID_W-1:0]  req_txn_id_i
+    , input  logic                 req_ba_snapshot_i
 
     // SPM read port (to SPM Arbiter)
     , output logic                 spm_rd_valid_o
@@ -72,22 +73,84 @@ module pull_server
   logic [X_CORD_W-1:0]  src_x_r;
   logic [Y_CORD_W-1:0]  src_y_r;
   logic [TXN_ID_W-1:0]  txn_id_r;
+  logic                 ba_snapshot_r;
 
   // Latched header fields
   logic [SPM_ADDR_W-1:0]    state_base_r;
   logic [STATE_WORDS_W-1:0] state_words_r;
+  logic [DOF_W-1:0]         state_dof_r;
 
   // Data word counter
   logic [STATE_WORDS_W-1:0] data_cnt_r;
   logic [DATA_WIDTH-1:0] data_word_r;
+  logic [BEAT_BITS-1:0] beat_data_r;
+  logic [SPM_ADDR_W-1:0] beat_addr_r;
+
+  logic [STATE_WORDS_W-1:0] header_response_words;
+  logic header_response_supported;
+
+  always_comb begin
+    header_response_words =
+        spm_rd_data_i[HDR_STATE_WORDS_LSB +: STATE_WORDS_W];
+    header_response_supported = 1'b1;
+    if (is_factor_r && spm_rd_data_i[HDR_IS_BA_FACTOR_BIT]) begin
+      unique case (spm_rd_data_i[HDR_DOF_LSB +: DOF_W])
+        4'd6: header_response_words = STATE_WORDS_W'(27);
+        4'd3: header_response_words = STATE_WORDS_W'(9);
+        default: begin
+          header_response_words = '0;
+          header_response_supported = 1'b0;
+        end
+      endcase
+    end else if (ba_snapshot_r) begin
+      unique case (spm_rd_data_i[HDR_DOF_LSB +: DOF_W])
+        4'd6: header_response_words =
+            STATE_WORDS_W'(BA_REMOTE_CAMERA_SNAPSHOT_WORDS);
+        4'd3: header_response_words =
+            STATE_WORDS_W'(BA_REMOTE_LANDMARK_SNAPSHOT_WORDS);
+        default: begin
+          header_response_words = '0;
+          header_response_supported = 1'b0;
+        end
+      endcase
+    end
+  end
 
   // Header address from the latched request.  The ingress request can be a
   // one-cycle handshake; after S_IDLE accepts it, S_LOOKUP must not depend on
   // the live request input bus.
   wire [SPM_ADDR_W-1:0] header_addr_w = SPM_ADDR_W'(target_node_id_r) << 1;
 
-  // State data address: state_base + data_cnt
-  wire [SPM_ADDR_W-1:0] state_addr_w = state_base_r + SPM_ADDR_W'(data_cnt_r);
+  function automatic [SPM_ADDR_W-1:0] state_addr_for_index(
+      input logic [STATE_WORDS_W-1:0] word_idx);
+    logic [SPM_ADDR_W-1:0] addr;
+    begin
+      addr = state_base_r + SPM_ADDR_W'(word_idx);
+      if (ba_snapshot_r) begin
+        unique case (state_dof_r)
+          4'd6: begin
+            if (word_idx < 27)
+              addr = state_base_r + SPM_ADDR_W'(27) + SPM_ADDR_W'(word_idx);
+            else
+              addr = state_base_r + SPM_ADDR_W'(54) + SPM_ADDR_W'(word_idx - 27);
+          end
+          4'd3: begin
+            if (word_idx < 9)
+              addr = state_base_r + SPM_ADDR_W'(9) + SPM_ADDR_W'(word_idx);
+            else
+              addr = state_base_r + SPM_ADDR_W'(18) + SPM_ADDR_W'(word_idx - 9);
+          end
+          default: addr = state_base_r;
+        endcase
+      end
+      state_addr_for_index = addr;
+    end
+  endfunction
+
+  wire [SPM_ADDR_W-1:0] state_addr_w = state_addr_for_index(data_cnt_r);
+  wire [SPM_ADDR_W-1:0] next_state_addr_w = state_addr_for_index(data_cnt_r + 1'b1);
+  wire next_word_in_cached_beat_w =
+      (next_state_addr_w[SPM_ADDR_W-1:1] == beat_addr_r[SPM_ADDR_W-1:1]);
 
   // Output assignments
   assign req_ready_o = (state_r == S_IDLE);
@@ -119,10 +182,14 @@ module pull_server
       src_x_r <= '0;
       src_y_r <= '0;
       txn_id_r <= '0;
+      ba_snapshot_r <= 1'b0;
       state_base_r <= '0;
       state_words_r <= '0;
+      state_dof_r <= '0;
       data_cnt_r <= '0;
       data_word_r <= '0;
+      beat_data_r <= '0;
+      beat_addr_r <= '0;
     end else begin
       case (state_r)
         S_IDLE: begin
@@ -134,6 +201,8 @@ module pull_server
             src_x_r <= req_fetch_src_x_i;
             src_y_r <= req_fetch_src_y_i;
             txn_id_r <= req_txn_id_i;
+            ba_snapshot_r <= 1'b0;
+            if (req_ba_snapshot_i) ba_snapshot_r <= 1'b1;
             state_r <= S_LOOKUP;
           end
         end
@@ -158,9 +227,12 @@ module pull_server
             // [+: SPM_ADDR_W]                    state_base
             // [+: STATE_WORDS_W]                 state_words
             state_base_r  <= spm_rd_data_i[HDR_STATE_BASE_LSB +: SPM_ADDR_W];
-            state_words_r <= spm_rd_data_i[HDR_STATE_WORDS_LSB +: STATE_WORDS_W];
+            state_dof_r <= spm_rd_data_i[HDR_DOF_LSB +: DOF_W];
+            state_words_r <= header_response_words;
             data_cnt_r <= '0;
-            if (spm_rd_data_i[HDR_STATE_WORDS_OFF +: STATE_WORDS_W] == 0) begin
+            if (!header_response_supported) begin
+              state_r <= S_SEND_DONE;
+            end else if (header_response_words == '0) begin
               // No state words, go directly to DONE
               state_r <= S_SEND_DONE;
             end else begin
@@ -178,7 +250,9 @@ module pull_server
 
         S_WAIT_DATA: begin
           if (spm_rd_ready_i) begin
-            data_word_r <= data_cnt_r[0]
+            beat_data_r <= spm_rd_data_i;
+            beat_addr_r <= {state_addr_w[SPM_ADDR_W-1:1], 1'b0};
+            data_word_r <= state_addr_w[0]
                            ? spm_rd_data_i[2*DATA_WIDTH-1:DATA_WIDTH]
                            : spm_rd_data_i[DATA_WIDTH-1:0];
             state_r <= S_SEND_DATA;
@@ -191,8 +265,13 @@ module pull_server
           if (tx_fetch_resp_ready_i) begin
             if (data_cnt_r == state_words_r - 1) begin
               state_r <= S_SEND_DONE;
+            end else if (next_word_in_cached_beat_w) begin
+              data_cnt_r <= data_cnt_r + 1'b1;
+              data_word_r <= next_state_addr_w[0]
+                           ? beat_data_r[2*DATA_WIDTH-1:DATA_WIDTH]
+                           : beat_data_r[DATA_WIDTH-1:0];
             end else begin
-              data_cnt_r <= data_cnt_r + 1;
+              data_cnt_r <= data_cnt_r + 1'b1;
               state_r <= S_REQ_DATA;
             end
           end

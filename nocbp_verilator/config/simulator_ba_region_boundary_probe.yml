@@ -1,0 +1,105 @@
+dataset:
+  type: bal
+  path: /home/nick/Workspace/NoCGBP_rtl/nocbp_verilator/data/fr1desk_small.txt
+logging:
+  path: /tmp/gbpsim_ba_region_boundary_probe.log
+evaluation:
+  mode: fulleval
+  enable_trace: false
+noc_config:
+  mem_node_type: MemNode2
+  mapping: randmapping
+  vn_num: 4
+  vc_per_vn: 4
+  vc_priority_per_vn: 4
+  starvation_limit: 20
+  inport_flit_buffer_size: 4
+  outport_flit_buffer_size: 4
+  flit_length: 64
+  ni_max_send_per_cycle: 2
+  rinport_max_send_per_cycle: 4
+  link_time: 1
+  frequency: 2
+simulation:
+  pe_num_ops: 25
+  pe_freq_ratio: 10
+  compute_model: rtl_v1a
+  rtl_compute_issue_interval_cycles: 16
+  rtl_factor_latency_cycles: 134
+  rtl_variable_latency_cycles: 123
+  rtl_compute_pipeline_capacity: 9
+  mem_read_delay: 0.3125
+  pooling_delay: 10
+  cache_delay: 1
+  distribution_num: 20
+  print_interval: 50000
+  max_cycles: 600000
+  are_stop_threshold: 1.7
+  spm_capacity_bytes: 2MB
+  spm_meta_banks: 1
+  spm_vec_banks: 3
+  spm_msg_banks: 4
+  spm_unit_latency: 1
+  spm_stream_latency: 1
+  mc_load_latency: 10
+  mc_process_quota: 4
+dram:
+  config_file: /home/nick/Workspace/NoCBP/ramulator/configs/LPDDR4-3200-x32-nocgbp.cfg
+  cpu_tick: 5
+  mem_tick: 16
+features:
+  outPortNoInfinite: true
+  sync_mode: global
+  async_priority_switch: true
+  enable_residual_scheduling: true
+  residual_topk: 16
+  residual_warmup_iters: 6
+gbp:
+  precision: fp64
+  eta_damping: 0.4
+  beta: 0.01
+  num_undamped_iters: 6
+  min_linear_iters: 8
+  relin_damping_smoothing: false
+  gauss_noise_std: 2.0
+  loss: HUBER
+  mahalanobis_threshold: 3.0
+  factor_use_legacy_schedule: true
+  factor_use_ldlt_solve: false
+  damp_lambda_messages: false
+  message_lam_eigen_clip: false
+intervention:
+  message_stagger_range: 0
+  publication_phase_offset: 0
+  publication_pacing_scale: 0
+  message_protocol: pull
+mapping:
+  mode: load
+  file: /home/nick/Workspace/NoCGBP_rtl/nocbp_verilator/data/fr1desk_small_region_mapping_4x4.json
+  region_cross_edge_penalty: 5
+debug:
+  categories: timing
+region_scheduling:
+  enabled: true
+  algorithm: ba_camera_landmark
+  ba_camera_cap: 8
+  ba_budget_ratio: 0.65
+  halo_hops: 1
+  selector: round_robin
+  k_local: 1
+  model_mode: dynamic
+  model_refresh_period: 1
+  commit_alpha: 0.7
+  staged_model_refresh: true
+  warmup_commit_alpha: 0.7
+  freeze_trigger_are: 1.7
+  freeze_commit_alpha: 0.001
+  relin_displacement_cap: 1.5
+  relin_max_input_age_cycles: 0
+  relin_max_input_age_skew_cycles: 0
+  relin_warmup_reset_iters: "3,8"
+  resident_model_mode: per_step
+  boundary_notification_refresh: true
+  migration_state_flush: false
+  overlap_migration_io: true
+  migration_io_issue_per_cycle: 16

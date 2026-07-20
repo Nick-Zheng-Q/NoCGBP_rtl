@@ -1,0 +1,3 @@
+top: ba_reverse_index_lookup_top
+top_sv: tops/unit/ba_reverse_index_lookup_top.sv
+rtl_f: tests/unit/ba_reverse_index_lookup.f

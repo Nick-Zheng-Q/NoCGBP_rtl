@@ -23,10 +23,12 @@ ALLOWED_KEYS = {
     "rtl_f": "RTL_F",
     "rtl_sv": "RTL_SV",
     "incdirs": "INCDIRS",
+    "cxx_srcs": "CXX_SRCS",
     "defines": "DEFINES",
     "top": "TOP",
     "top_sv": "TOP_SV",
     "tb": "TB",
+    "sim_main": "SIM_MAIN",
     "verilator_warnings": "VERILATOR_WARNINGS",
 }
 
@@ -146,7 +148,7 @@ def validate_config(data: dict, path: str) -> bool:
         return False
     
     # 检查列表字段
-    list_fields = ["rtl_f", "rtl_sv", "incdirs", "defines"]
+    list_fields = ["rtl_f", "rtl_sv", "incdirs", "cxx_srcs", "defines"]
     for field in list_fields:
         if field in data:
             if not isinstance(data[field], (list, str)):

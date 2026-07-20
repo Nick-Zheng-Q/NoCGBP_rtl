@@ -77,7 +77,29 @@ module compute_unit_wrapper
     output logic        done_degree_mismatch_o,
     output logic        done_stream_error_o,
     output logic [31:0] done_residual_o,
-    output logic [31:0] done_min_pivot_o
+    output logic [31:0] done_min_pivot_o,
+
+    output logic        belief_msg_phase_o,
+
+    input logic [11:0] ba_fma_valid_i,
+    output logic [11:0] ba_fma_ready_o,
+    input logic [12*3-1:0] ba_fma_op_flat_i,
+    input logic [12*32-1:0] ba_fma_a_flat_i,
+    input logic [12*32-1:0] ba_fma_b_flat_i,
+    input logic [12*32-1:0] ba_fma_c_flat_i,
+    input logic [12*8-1:0] ba_fma_tag_flat_i,
+    output logic [11:0] ba_fma_valid_o,
+    output logic [12*32-1:0] ba_fma_z_flat_o,
+    output logic [12*8-1:0] ba_fma_tag_flat_o,
+    input logic ba_div_valid_i,
+    output logic ba_div_ready_o,
+    input logic ba_div_sqrt_i,
+    input fp32_t ba_div_a_i,
+    input fp32_t ba_div_b_i,
+    input logic [7:0] ba_div_tag_i,
+    output logic ba_div_valid_o,
+    output fp32_t ba_div_z_o,
+    output logic [7:0] ba_div_tag_o
 );
 
   localparam int DESC_COUNT = 9;
@@ -116,6 +138,32 @@ module compute_unit_wrapper
 
   logic       rd_req_valid_r;
   cu_rd_req_t rd_req_r;
+  logic current_desc_valid;
+  operand_stream_kind_e current_desc_kind;
+  logic [31:0] current_desc_base_addr;
+  logic [15:0] current_desc_nbeats;
+
+  // Keep the descriptor array statically indexed. Besides producing a bounded
+  // mux in hardware, this avoids Verilator generating C++ boolean operators on
+  // an unpacked struct when a variable indexes a struct-member array.
+  always_comb begin
+    current_desc_valid = 1'b0;
+    current_desc_kind = OST_MSG_STATIC;
+    current_desc_base_addr = '0;
+    current_desc_nbeats = '0;
+    unique case (desc_idx_r)
+      4'd0: begin current_desc_valid = cmd_r.operand_desc[0].valid; current_desc_kind = cmd_r.operand_desc[0].kind; current_desc_base_addr = cmd_r.operand_desc[0].base_addr; current_desc_nbeats = cmd_r.operand_desc[0].nbeats; end
+      4'd1: begin current_desc_valid = cmd_r.operand_desc[1].valid; current_desc_kind = cmd_r.operand_desc[1].kind; current_desc_base_addr = cmd_r.operand_desc[1].base_addr; current_desc_nbeats = cmd_r.operand_desc[1].nbeats; end
+      4'd2: begin current_desc_valid = cmd_r.operand_desc[2].valid; current_desc_kind = cmd_r.operand_desc[2].kind; current_desc_base_addr = cmd_r.operand_desc[2].base_addr; current_desc_nbeats = cmd_r.operand_desc[2].nbeats; end
+      4'd3: begin current_desc_valid = cmd_r.operand_desc[3].valid; current_desc_kind = cmd_r.operand_desc[3].kind; current_desc_base_addr = cmd_r.operand_desc[3].base_addr; current_desc_nbeats = cmd_r.operand_desc[3].nbeats; end
+      4'd4: begin current_desc_valid = cmd_r.operand_desc[4].valid; current_desc_kind = cmd_r.operand_desc[4].kind; current_desc_base_addr = cmd_r.operand_desc[4].base_addr; current_desc_nbeats = cmd_r.operand_desc[4].nbeats; end
+      4'd5: begin current_desc_valid = cmd_r.operand_desc[5].valid; current_desc_kind = cmd_r.operand_desc[5].kind; current_desc_base_addr = cmd_r.operand_desc[5].base_addr; current_desc_nbeats = cmd_r.operand_desc[5].nbeats; end
+      4'd6: begin current_desc_valid = cmd_r.operand_desc[6].valid; current_desc_kind = cmd_r.operand_desc[6].kind; current_desc_base_addr = cmd_r.operand_desc[6].base_addr; current_desc_nbeats = cmd_r.operand_desc[6].nbeats; end
+      4'd7: begin current_desc_valid = cmd_r.operand_desc[7].valid; current_desc_kind = cmd_r.operand_desc[7].kind; current_desc_base_addr = cmd_r.operand_desc[7].base_addr; current_desc_nbeats = cmd_r.operand_desc[7].nbeats; end
+      4'd8: begin current_desc_valid = cmd_r.operand_desc[8].valid; current_desc_kind = cmd_r.operand_desc[8].kind; current_desc_base_addr = cmd_r.operand_desc[8].base_addr; current_desc_nbeats = cmd_r.operand_desc[8].nbeats; end
+      default: begin end
+    endcase
+  end
 
   gbp_core_req_t core_cmd;
   operand_stream_beat_t core_operand;
@@ -191,8 +239,52 @@ module compute_unit_wrapper
   assign core_operand_valid = active_r && cmd_sent_r && operand_valid_i;
   assign operand_ready_o    = active_r && cmd_sent_r && core_operand_ready;
 
+  logic [11:0] core_fma_req_valid, core_fma_rsp_valid;
+  logic [2:0] core_fma_req_op [12], ba_fma_req_op [12];
+  fp32_t core_fma_req_a [12], core_fma_req_b [12], core_fma_req_c [12];
+  fp32_t core_fma_rsp_z [12];
+  fp32_t ba_fma_req_a [12], ba_fma_req_b [12], ba_fma_req_c [12];
+  fp32_t ba_fma_rsp_z [12];
+  logic [7:0] ba_fma_req_tag [12], ba_fma_rsp_tag [12];
+  logic core_div_req_valid, core_div_req_ready, core_div_rsp_valid;
+  fp32_t core_div_req_a, core_div_req_b, core_div_rsp_z;
+
+  always_comb begin
+    for (int lane = 0; lane < 12; lane++) begin
+      ba_fma_req_op[lane] = ba_fma_op_flat_i[lane*3 +: 3];
+      ba_fma_req_a[lane] = ba_fma_a_flat_i[lane*32 +: 32];
+      ba_fma_req_b[lane] = ba_fma_b_flat_i[lane*32 +: 32];
+      ba_fma_req_c[lane] = ba_fma_c_flat_i[lane*32 +: 32];
+      ba_fma_req_tag[lane] = ba_fma_tag_flat_i[lane*8 +: 8];
+      ba_fma_z_flat_o[lane*32 +: 32] = ba_fma_rsp_z[lane];
+      ba_fma_tag_flat_o[lane*8 +: 8] = ba_fma_rsp_tag[lane];
+    end
+  end
+
+  gbp_shared_fp_fabric u_shared_fp_fabric (
+      .clk_i(clk_i), .reset_i(reset_i),
+      .core_fma_valid_i(core_fma_req_valid),
+      .core_fma_op_i(core_fma_req_op), .core_fma_a_i(core_fma_req_a),
+      .core_fma_b_i(core_fma_req_b), .core_fma_c_i(core_fma_req_c),
+      .core_fma_valid_o(core_fma_rsp_valid), .core_fma_z_o(core_fma_rsp_z),
+      .ba_fma_valid_i(ba_fma_valid_i), .ba_fma_ready_o(ba_fma_ready_o),
+      .ba_fma_op_i(ba_fma_req_op), .ba_fma_a_i(ba_fma_req_a),
+      .ba_fma_b_i(ba_fma_req_b), .ba_fma_c_i(ba_fma_req_c),
+      .ba_fma_tag_i(ba_fma_req_tag), .ba_fma_valid_o(ba_fma_valid_o),
+      .ba_fma_z_o(ba_fma_rsp_z), .ba_fma_tag_o(ba_fma_rsp_tag),
+      .core_div_valid_i(core_div_req_valid), .core_div_ready_o(core_div_req_ready),
+      .core_div_sqrt_i(1'b0), .core_div_a_i(core_div_req_a),
+      .core_div_b_i(core_div_req_b), .core_div_valid_o(core_div_rsp_valid),
+      .core_div_z_o(core_div_rsp_z), .ba_div_valid_i(ba_div_valid_i),
+      .ba_div_ready_o(ba_div_ready_o), .ba_div_sqrt_i(ba_div_sqrt_i),
+      .ba_div_a_i(ba_div_a_i), .ba_div_b_i(ba_div_b_i),
+      .ba_div_tag_i(ba_div_tag_i), .ba_div_valid_o(ba_div_valid_o),
+      .ba_div_z_o(ba_div_z_o), .ba_div_tag_o(ba_div_tag_o)
+  );
+
   gbp_compute_core #(
-      .EXTERNAL_LDLT_P(1'b0)
+      .EXTERNAL_LDLT_P(1'b0),
+      .EXTERNAL_SHARED_ARITH_P(1'b1)
   ) u_core (
       .clk_i          (clk_i),
       .reset_i        (reset_i),
@@ -205,6 +297,7 @@ module compute_unit_wrapper
       .rsp_valid_o    (core_rsp_valid),
       .rsp_ready_i    (core_rsp_ready),
       .rsp_o          (core_rsp),
+      .belief_msg_phase_o(belief_msg_phase_o),
       .ext_ldlt_req_valid_o(),
       .ext_ldlt_req_ready_i(1'b0),
       .ext_ldlt_req_dim_o(),
@@ -220,7 +313,20 @@ module compute_unit_wrapper
       .ext_ldlt_rsp_fail_i(1'b0),
       .ext_ldlt_rsp_regularized_i(1'b0),
       .ext_ldlt_rsp_nan_guard_i(1'b0),
-      .ext_ldlt_rsp_min_pivot_i('0)
+      .ext_ldlt_rsp_min_pivot_i('0),
+      .shared_fma_valid_o(core_fma_req_valid),
+      .shared_fma_op_o(core_fma_req_op),
+      .shared_fma_a_o(core_fma_req_a),
+      .shared_fma_b_o(core_fma_req_b),
+      .shared_fma_c_o(core_fma_req_c),
+      .shared_fma_valid_i(core_fma_rsp_valid),
+      .shared_fma_z_i(core_fma_rsp_z),
+      .shared_div_valid_o(core_div_req_valid),
+      .shared_div_ready_i(core_div_req_ready),
+      .shared_div_a_o(core_div_req_a),
+      .shared_div_b_o(core_div_req_b),
+      .shared_div_valid_i(core_div_rsp_valid),
+      .shared_div_z_i(core_div_rsp_z)
   );
 
   always_comb begin
@@ -348,13 +454,13 @@ module compute_unit_wrapper
       end else if (active_r && cmd_sent_r && !desc_done_r && !rd_req_valid_r) begin
         if (desc_idx_r >= 4'(DESC_COUNT)) begin
           desc_done_r <= 1'b1;
-        end else if (cmd_r.operand_desc[desc_idx_r].valid) begin
+        end else if (current_desc_valid) begin
           rd_req_valid_r <= 1'b1;
           rd_req_r.op_id <= cmd_r.op_id;
           rd_req_r.op <= cmd_r.op;
-          rd_req_r.base_addr <= cmd_r.operand_desc[desc_idx_r].base_addr;
-          rd_req_r.nbeats <= cmd_r.operand_desc[desc_idx_r].nbeats;
-          rd_req_r.kind <= cmd_r.operand_desc[desc_idx_r].kind;
+          rd_req_r.base_addr <= current_desc_base_addr;
+          rd_req_r.nbeats <= current_desc_nbeats;
+          rd_req_r.kind <= current_desc_kind;
         end else if (desc_idx_r >= 4'(DESC_COUNT-1)) begin
           desc_idx_r <= 4'(DESC_COUNT);
           desc_done_r <= 1'b1;

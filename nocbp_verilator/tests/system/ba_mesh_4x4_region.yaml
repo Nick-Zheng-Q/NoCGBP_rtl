@@ -1,0 +1,13 @@
+top: ba_mesh_4x4_region_top
+top_sv: tops/system/ba_mesh_4x4_region_top.sv
+rtl_f: tests/system/mesh_2x2_gbp_interconnect.f
+tb: tests/system/ba_mesh_4x4_region.cc
+sim_main: ""
+incdirs:
+  - ../basejump_stl/imports/ramulator/src
+cxx_srcs:
+  - ../basejump_stl/imports/ramulator/src/Config.cpp
+  - ../basejump_stl/imports/ramulator/src/DDR4.cpp
+  - ../basejump_stl/imports/ramulator/src/StatType.cpp
+verilator_warnings: none
+defines: []

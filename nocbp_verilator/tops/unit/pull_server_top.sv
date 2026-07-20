@@ -7,21 +7,22 @@ module pull_server_top (
 
     // Request
     , input  logic        req_valid_i
-    , input  logic [9:0] req_target_node_id_i
-    , input  logic [9:0] req_consumer_node_id_i
+    , input  logic [10:0] req_target_node_id_i
+    , input  logic [10:0] req_consumer_node_id_i
     , input  logic        req_is_factor_i
     , input  logic [5:0]  req_fetch_src_x_i
     , input  logic [4:0]  req_fetch_src_y_i
     , input  logic [5:0]  req_txn_id_i
+    , input  logic        req_ba_snapshot_i
     , output logic        req_ready_o
 
     // TX response
     , output logic        tx_fetch_resp_valid_o
     , input  logic        tx_fetch_resp_ready_i
-    , output logic [9:0] tx_fetch_resp_node_id_o
-    , output logic [9:0] tx_fetch_resp_consumer_node_id_o
+    , output logic [10:0] tx_fetch_resp_node_id_o
+    , output logic [10:0] tx_fetch_resp_consumer_node_id_o
     , output logic        tx_fetch_resp_is_factor_o
-    , output logic [3:0]  tx_fetch_resp_state_words_o
+    , output logic [8:0]  tx_fetch_resp_state_words_o
     , output logic [31:0] tx_fetch_resp_data_o
     , output logic        tx_fetch_resp_data_valid_o
     , output logic        tx_fetch_resp_last_o
@@ -30,7 +31,7 @@ module pull_server_top (
 
   // SPM read port
   logic         spm_rd_valid;
-  logic [17:0]  spm_rd_addr;
+  logic [13:0]  spm_rd_addr;
   logic         spm_rd_ready;
   logic [63:0] spm_rd_data;
 
@@ -38,7 +39,7 @@ module pull_server_top (
   // pulses rd_ready one cycle after accepting rd_valid, with rd_data for the
   // accepted address.
   logic        spm_rd_ready_r;
-  logic [17:0] spm_rd_addr_r;
+  logic [13:0] spm_rd_addr_r;
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -54,60 +55,60 @@ module pull_server_top (
 
   assign spm_rd_ready = spm_rd_ready_r;
 
+  function automatic logic [31:0] snapshot_word(input logic [13:0] addr);
+    begin
+      snapshot_word = '0;
+      if ((addr >= 14'h31B) && (addr <= 14'h335))
+        snapshot_word = 32'hC0000000 + (addr - 14'h31B);
+      else if ((addr >= 14'h336) && (addr <= 14'h33B))
+        snapshot_word = 32'hC000001B + (addr - 14'h336);
+      else if ((addr >= 14'h409) && (addr <= 14'h411))
+        snapshot_word = 32'hD0000000 + (addr - 14'h409);
+      else if ((addr >= 14'h412) && (addr <= 14'h414))
+        snapshot_word = 32'hD0000009 + (addr - 14'h412);
+      else if ((addr >= 14'h500) && (addr <= 14'h51A))
+        snapshot_word = 32'hE0000000 + (addr - 14'h500);
+    end
+  endfunction
+
   always_comb begin
     spm_rd_data = '0;
     case (spm_rd_addr_r)
       // Node headers live at node_id * 2.
       // Node 0x10 header: 2 state words at state_base=0x100
-      18'h020: begin
-        spm_rd_data[9:0]    = 10'h010;
-        spm_rd_data[13:10]  = 4'd3;
-        spm_rd_data[17:14]  = 4'd2;
-        spm_rd_data[35:18]  = 18'd4;
-        spm_rd_data[53:36]  = 18'h100;
-        spm_rd_data[59:54]  = 6'd2;
-      end
+      14'h020: spm_rd_data = gbp_pkg::pack_node_header(11'h010, 4'd3, 11'd2, 14'd4, 14'h100, 9'd2, 1'b0);
       // Node 0x11 header: 0 state words
-      18'h022: begin
-        spm_rd_data[9:0]    = 10'h011;
-        spm_rd_data[13:10]  = 4'd3;
-        spm_rd_data[17:14]  = 4'd2;
-        spm_rd_data[35:18]  = 18'd4;
-        spm_rd_data[53:36]  = 18'h000;
-        spm_rd_data[59:54]  = 6'd0;
-      end
+      14'h022: spm_rd_data = gbp_pkg::pack_node_header(11'h011, 4'd3, 11'd2, 14'd4, 14'h000, 9'd0, 1'b0);
       // Node 0x12 header: 4 state words at state_base=0x200
-      18'h024: begin
-        spm_rd_data[9:0]    = 10'h012;
-        spm_rd_data[13:10]  = 4'd3;
-        spm_rd_data[17:14]  = 4'd2;
-        spm_rd_data[35:18]  = 18'd4;
-        spm_rd_data[53:36]  = 18'h200;
-        spm_rd_data[59:54]  = 6'd4;
-      end
+      14'h024: spm_rd_data = gbp_pkg::pack_node_header(11'h012, 4'd3, 11'd2, 14'd4, 14'h200, 9'd4, 1'b0);
+      // Node 0x13 header: 6D camera record at state_base=0x300.
+      14'h026: spm_rd_data = gbp_pkg::pack_node_header(11'h013, 4'd6, 11'd1, 14'd4, 14'h300, 9'd60, 1'b0);
+      // Node 0x14 header: 3D landmark record at state_base=0x400.
+      14'h028: spm_rd_data = gbp_pkg::pack_node_header(11'h014, 4'd3, 11'd1, 14'd4, 14'h400, 9'd22, 1'b0);
+      // Node 0x15 header: directed 6D BA factor at state_base=0x500.
+      14'h02A: spm_rd_data = gbp_pkg::pack_node_header(11'h015, 4'd6, 11'd2, 14'd4, 14'h500, 9'd72, 1'b1);
       // State words for node 0x10.  Address 0x100 and 0x101 return the same
       // 64-bit beat; pull_server selects low/high half by data_cnt[0].
-      18'h100,
-      18'h101: spm_rd_data = {32'hBEEF0001, 32'hDEAD0000};
+      14'h100,
+      14'h101: spm_rd_data = {32'hBEEF0001, 32'hDEAD0000};
       // State words for node 0x12.
-      18'h200,
-      18'h201: spm_rd_data = {32'hA0000001, 32'hA0000000};
-      18'h202,
-      18'h203: spm_rd_data = {32'hA0000003, 32'hA0000002};
+      14'h200,
+      14'h201: spm_rd_data = {32'hA0000001, 32'hA0000000};
+      14'h202,
+      14'h203: spm_rd_data = {32'hA0000003, 32'hA0000002};
       default: spm_rd_data = '0;
     endcase
+    // A real SPM response always contains both halves of the aligned beat,
+    // independent of which word address selected the read.
+    if (((spm_rd_addr_r >= 14'h31A) && (spm_rd_addr_r <= 14'h33B))
+        || ((spm_rd_addr_r >= 14'h408) && (spm_rd_addr_r <= 14'h415))
+        || ((spm_rd_addr_r >= 14'h500) && (spm_rd_addr_r <= 14'h51A))) begin
+      spm_rd_data[31:0] = snapshot_word({spm_rd_addr_r[13:1], 1'b0});
+      spm_rd_data[63:32] = snapshot_word({spm_rd_addr_r[13:1], 1'b0} + 14'd1);
+    end
   end
 
-  pull_server #(
-    .NODE_ID_W(10)
-    ,.STATE_WORDS_W(6)
-    ,.SPM_ADDR_W(18)
-    ,.BEAT_BITS(gbp_pkg::BEAT_BITS)
-    ,.X_CORD_W(6)
-    ,.Y_CORD_W(5)
-    ,.TXN_ID_W(6)
-    ,.DATA_WIDTH(32)
-  ) dut (
+  pull_server dut (
     .clk_i(clk)
     ,.rst_n_i(rst_n)
     ,.req_valid_i(req_valid_i)
@@ -118,6 +119,7 @@ module pull_server_top (
     ,.req_fetch_src_x_i(req_fetch_src_x_i)
     ,.req_fetch_src_y_i(req_fetch_src_y_i)
     ,.req_txn_id_i(req_txn_id_i)
+    ,.req_ba_snapshot_i(req_ba_snapshot_i)
     ,.spm_rd_valid_o(spm_rd_valid)
     ,.spm_rd_addr_o(spm_rd_addr)
     ,.spm_rd_ready_i(spm_rd_ready)

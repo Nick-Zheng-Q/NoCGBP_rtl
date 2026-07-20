@@ -1,0 +1,3 @@
+top: completed_node_walker_top
+top_sv: tops/unit/completed_node_walker_top.sv
+rtl_f: tests/unit/completed_node_walker.f

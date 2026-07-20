@@ -56,9 +56,12 @@ module belief_operand_unpacker
   assign e_i = 5'(E(d_i));
 
   logic [ 5:0] prior_total;  // eta/L packed plus mu_old (max 33)
-  logic [15:0] msg_total;  // degree_i * e_i
+  // A degree-2047 DIM_6 node carries 67,551 message scalars.  Keep the
+  // transport count wider than the 16-bit command degree so a contiguous
+  // high-degree stream cannot wrap before its final message.
+  logic [16:0] msg_total;
   assign prior_total = 6'(e_i + d_i);
-  assign msg_total   = degree_i * 16'(e_i);
+  assign msg_total   = {1'b0, degree_i} * 17'(e_i);
 
   // ----------------------------------------------------------
   // Scalar buffer
@@ -69,7 +72,7 @@ module belief_operand_unpacker
 
   // Counters for total scalars accepted in each phase
   logic [5:0] prior_cnt_r;
-  logic [15:0] msg_in_cnt_r;
+  logic [16:0] msg_in_cnt_r;
   logic [15:0] msg_out_cnt_r;
 
   // Position within the current message (0..e_i-1).  In V0 each
@@ -229,7 +232,7 @@ module belief_operand_unpacker
               end
               wr_ptr_r     <= wr_ptr_r + PTR_W'(msg_rem);
               buf_cnt_r    <= buf_cnt_r + OPERAND_STREAM_WIDTH'(msg_rem);
-              msg_in_cnt_r <= msg_in_cnt_r + 16'(msg_rem);
+              msg_in_cnt_r <= msg_in_cnt_r + 17'(msg_rem);
               if (msg_subcnt_r + msg_rem >= e_i)
                 msg_subcnt_r <= '0;
               else

@@ -11,6 +11,7 @@ module gbp_pe_control_subsystem_top (
     , input logic        comp_cmd_ready_i
     , input logic        adj_ready_i
     , input logic        local_ready_i
+    , input logic        stream_msg_ready_i
 
     // External start instruction
     , input logic        start_valid_i
@@ -22,10 +23,15 @@ module gbp_pe_control_subsystem_top (
     , output logic       comp_cmd_valid_o
     , output logic [gbp_pkg::NODE_ID_W-1:0] comp_cmd_node_id_o
     , output logic       comp_cmd_is_factor_o
+    , output logic       comp_cmd_is_ba_factor_o
     , output logic [gbp_pkg::DOF_W-1:0]     comp_cmd_dof_o
-    , output logic [gbp_pkg::ADJ_COUNT_W-1:0] comp_cmd_adj_count_o
+    , output logic [gbp_pkg::NODE_ADJ_COUNT_W-1:0] comp_cmd_adj_count_o
     , output logic [gbp_pkg::STATE_WORDS_W-1:0] comp_cmd_state_words_o
     , output logic [gbp_pkg::SPM_ADDR_W-1:0]  comp_cmd_state_base_o
+    , output logic       comp_cmd_stream_messages_o
+    , output logic       stream_msg_valid_o
+    , output logic [gbp_pkg::SPM_ADDR_W-1:0] stream_msg_base_o
+    , output logic [15:0] stream_msg_nbeats_o
 
     , output logic       adj_valid_o
     , output logic [gbp_pkg::NODE_ID_W-1:0] adj_neighbor_id_o
@@ -33,14 +39,14 @@ module gbp_pe_control_subsystem_top (
     , output logic [gbp_pkg::Y_CORD_W-1:0]  adj_neighbor_y_o
     , output logic       adj_is_local_o
     , output logic       adj_last_o
-    , output logic [gbp_pkg::ADJ_COUNT_W-1:0] adj_edge_idx_o
+    , output logic [gbp_pkg::NODE_ADJ_COUNT_W-1:0] adj_edge_idx_o
 
     , output logic       local_valid_o
     , output logic [gbp_pkg::FP32_W-1:0]   local_data_o
     , output logic       local_last_o
 
     , output logic [gbp_pkg::MAX_ADJ_COUNT-1:0][gbp_pkg::DOF_W-1:0] comp_cmd_neighbor_dofs_o
-    , output logic [gbp_pkg::ADJ_COUNT_W-1:0] wb_adj_count_o
+    , output logic [gbp_pkg::NODE_ADJ_COUNT_W-1:0] wb_adj_count_o
     , output logic       phase_factor_first_o
     , output logic       phase_switch_pulse_o
     , output logic       no_schedulable_nodes_o
@@ -100,6 +106,52 @@ module gbp_pe_control_subsystem_top (
       end
       default: spm_rd_data = '0;
     endcase
+
+    // High-degree variable node 300 has nine local neighbors.  This isolates
+    // the dynamic descriptor path from the legacy eight-entry command arrays.
+    if (spm_rd_addr == gbp_pkg::SPM_ADDR_W'(600)) begin
+      spm_rd_data = gbp_pkg::pack_node_header(
+          gbp_pkg::NODE_ID_W'(300), gbp_pkg::DOF_W'(3),
+          gbp_pkg::NODE_ADJ_COUNT_W'(9), gbp_pkg::SPM_ADDR_W'(1024),
+          gbp_pkg::SPM_ADDR_W'(1100), gbp_pkg::STATE_WORDS_W'(2), 1'b0);
+    end else if (spm_rd_addr == gbp_pkg::SPM_ADDR_W'(602)) begin
+      spm_rd_data = gbp_pkg::pack_node_header(
+          gbp_pkg::NODE_ID_W'(301), gbp_pkg::DOF_W'(3),
+          gbp_pkg::NODE_ADJ_COUNT_W'(287), gbp_pkg::SPM_ADDR_W'(2048),
+          gbp_pkg::SPM_ADDR_W'(6100), gbp_pkg::STATE_WORDS_W'(2), 1'b0);
+    end else if ((spm_rd_addr >= gbp_pkg::SPM_ADDR_W'(800))
+                 && (spm_rd_addr <= gbp_pkg::SPM_ADDR_W'(816))
+                 && !spm_rd_addr[0]) begin
+      spm_rd_data = gbp_pkg::pack_node_header(
+          gbp_pkg::NODE_ID_W'(400 + ((spm_rd_addr - gbp_pkg::SPM_ADDR_W'(800)) >> 1)),
+          gbp_pkg::DOF_W'(3), '0, '0,
+          gbp_pkg::SPM_ADDR_W'(1200), gbp_pkg::STATE_WORDS_W'(2), 1'b0);
+    end else if ((spm_rd_addr >= gbp_pkg::SPM_ADDR_W'(1200))
+                 && (spm_rd_addr <= gbp_pkg::SPM_ADDR_W'(1772))
+                 && !spm_rd_addr[0]) begin
+      spm_rd_data = gbp_pkg::pack_node_header(
+          gbp_pkg::NODE_ID_W'(600 + ((spm_rd_addr - gbp_pkg::SPM_ADDR_W'(1200)) >> 1)),
+          gbp_pkg::DOF_W'(3), '0, '0,
+          gbp_pkg::SPM_ADDR_W'(6000), gbp_pkg::STATE_WORDS_W'(2), 1'b0);
+    end else if ((spm_rd_addr >= gbp_pkg::SPM_ADDR_W'(1024))
+                 && (spm_rd_addr <= gbp_pkg::SPM_ADDR_W'(1040))
+                 && !spm_rd_addr[0]) begin
+      spm_rd_data[gbp_pkg::NODE_ID_W-1:0] = gbp_pkg::NODE_ID_W'(400 + ((spm_rd_addr - gbp_pkg::SPM_ADDR_W'(1024)) >> 1));
+      spm_rd_data[gbp_pkg::NODE_ID_W +: gbp_pkg::X_CORD_W] = gbp_pkg::X_CORD_W'(1);
+      spm_rd_data[gbp_pkg::NODE_ID_W + gbp_pkg::X_CORD_W +: gbp_pkg::Y_CORD_W] = gbp_pkg::Y_CORD_W'(0);
+      spm_rd_data[gbp_pkg::NODE_ID_W + gbp_pkg::X_CORD_W + gbp_pkg::Y_CORD_W +: gbp_pkg::DOF_W] = gbp_pkg::DOF_W'(3);
+      spm_rd_data[gbp_pkg::NODE_ID_W + gbp_pkg::X_CORD_W + gbp_pkg::Y_CORD_W + gbp_pkg::DOF_W +: gbp_pkg::NODE_ADJ_COUNT_W] =
+          gbp_pkg::NODE_ADJ_COUNT_W'((spm_rd_addr - gbp_pkg::SPM_ADDR_W'(1024)) >> 1);
+    end else if ((spm_rd_addr >= gbp_pkg::SPM_ADDR_W'(2048))
+                 && (spm_rd_addr <= gbp_pkg::SPM_ADDR_W'(2620))
+                 && !spm_rd_addr[0]) begin
+      spm_rd_data[gbp_pkg::NODE_ID_W-1:0] = gbp_pkg::NODE_ID_W'(600 + ((spm_rd_addr - gbp_pkg::SPM_ADDR_W'(2048)) >> 1));
+      spm_rd_data[gbp_pkg::NODE_ID_W +: gbp_pkg::X_CORD_W] = gbp_pkg::X_CORD_W'(1);
+      spm_rd_data[gbp_pkg::NODE_ID_W + gbp_pkg::X_CORD_W +: gbp_pkg::Y_CORD_W] = gbp_pkg::Y_CORD_W'(0);
+      spm_rd_data[gbp_pkg::NODE_ID_W + gbp_pkg::X_CORD_W + gbp_pkg::Y_CORD_W +: gbp_pkg::DOF_W] = gbp_pkg::DOF_W'(3);
+      spm_rd_data[gbp_pkg::NODE_ID_W + gbp_pkg::X_CORD_W + gbp_pkg::Y_CORD_W + gbp_pkg::DOF_W +: gbp_pkg::NODE_ADJ_COUNT_W] =
+          gbp_pkg::NODE_ADJ_COUNT_W'((spm_rd_addr - gbp_pkg::SPM_ADDR_W'(2048)) >> 1);
+    end
   end
 
   gbp_pe_control_subsystem #(
@@ -138,12 +190,18 @@ module gbp_pe_control_subsystem_top (
     ,.cmd_ready_i(comp_cmd_ready_i)
     ,.cmd_node_id_o(comp_cmd_node_id_o)
     ,.cmd_is_factor_o(comp_cmd_is_factor_o)
+    ,.cmd_is_ba_factor_o(comp_cmd_is_ba_factor_o)
     ,.cmd_dof_o(comp_cmd_dof_o)
     ,.cmd_adj_count_o(comp_cmd_adj_count_o)
     ,.cmd_state_words_o(comp_cmd_state_words_o)
     ,.cmd_state_base_o(comp_cmd_state_base_o)
     ,.cmd_neighbor_dofs_o(comp_cmd_neighbor_dofs_o)
     ,.cmd_msg_bases_o()
+    ,.cmd_stream_messages_o(comp_cmd_stream_messages_o)
+    ,.stream_msg_valid_o(stream_msg_valid_o)
+    ,.stream_msg_ready_i(stream_msg_ready_i)
+    ,.stream_msg_base_o(stream_msg_base_o)
+    ,.stream_msg_nbeats_o(stream_msg_nbeats_o)
     ,.wb_adj_count_o(wb_adj_count_o)
     ,.wb_adj_neighbor_ids_o()
     ,.wb_adj_neighbor_xs_o()
@@ -165,6 +223,11 @@ module gbp_pe_control_subsystem_top (
     ,.remote_base_consumer_node_id_i((last_start_node_r != '0) ? last_start_node_r : comp_cmd_node_id_o)
     ,.remote_base_edge_idx_i(adj_edge_idx_o)
     ,.remote_base_addr_i(gbp_pkg::SPM_ADDR_W'(gbp_pkg::STAGING_BASE_WORD))
+    ,.remote_message_valid_i(1'b0)
+    ,.remote_message_ready_o()
+    ,.remote_message_consumer_node_id_i('0)
+    ,.remote_message_edge_idx_i('0)
+    ,.remote_message_base_addr_i('0)
     ,.node_ready_i({gbp_pkg::NUM_NODES_PER_PE{1'b1}})
     ,.affected_valid_i(1'b0)
     ,.affected_local_id_i('0)

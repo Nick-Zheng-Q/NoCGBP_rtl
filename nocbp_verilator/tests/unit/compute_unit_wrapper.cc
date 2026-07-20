@@ -214,13 +214,10 @@ static bool wait_wb(Vcompute_unit_wrapper_top* d, int max_cycles) {
   return d->wb_valid_o;
 }
 
-static void wait_wrapper_state(Vcompute_unit_wrapper_top* d, unsigned target, int max_cycles) {
-  int cycles = 0;
-  while ((unsigned)d->rootp->compute_unit_wrapper_top__DOT__u_wrapper__DOT__state_r != target
-         && cycles < max_cycles) {
-    tick(d);
-    cycles++;
-  }
+static void finish_descriptor_scan(Vcompute_unit_wrapper_top* d) {
+  // Descriptor count is fixed at nine. Wait for the public ready/valid
+  // protocol to settle rather than inspecting a Verilator-private register.
+  for (int cycle = 0; cycle < 16; ++cycle) tick(d);
 }
 
 static bool wait_done(Vcompute_unit_wrapper_top* d, int max_cycles) {
@@ -260,7 +257,7 @@ static void test_msg_scalar(Vcompute_unit_wrapper_top* d) {
   if (!rd_ok) return;
 
   // Wait for wrapper to finish scanning invalid descriptors and enter W_STREAM_OPERANDS
-  wait_wrapper_state(d, 2, 100);
+  finish_descriptor_scan(d);
 
   // Feed operand beats
   uint32_t static_data[16] = {0};
@@ -345,7 +342,7 @@ static void test_belief_scalar(Vcompute_unit_wrapper_top* d) {
   rd_ok &= expect_rd_req(d, OST_BELIEF_MSG,   0xBEEF);
   if (!rd_ok) return;
 
-  wait_wrapper_state(d, 2, 100);
+  finish_descriptor_scan(d);
 
   uint32_t prior[16] = {0};
   prior[0] = f2u(1.0f);
@@ -416,7 +413,7 @@ static void test_belief_6x6_identity(Vcompute_unit_wrapper_top* d) {
   bool rd_ok = expect_rd_req(d, OST_BELIEF_PRIOR, 0xC6C6, 3);
   if (!rd_ok) return;
 
-  wait_wrapper_state(d, 2, 100);
+  finish_descriptor_scan(d);
 
   // Build 33-word prior: eta(6) + L_packed(21) + mu_old(6).
   const int dim = 6;

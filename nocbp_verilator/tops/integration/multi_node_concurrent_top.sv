@@ -80,12 +80,20 @@ module multi_node_concurrent_top (
   logic [gbp_pkg::X_CORD_W-1:0]  sb_fetch_req_target_x;
   logic [gbp_pkg::Y_CORD_W-1:0]  sb_fetch_req_target_y;
   logic [gbp_pkg::TXN_ID_W-1:0]  sb_fetch_req_txn_id;
+  logic                  sb_fetch_req_ba_snapshot;
 
   // Response Collector -> Scoreboard
   logic                  rc_complete_valid;
+  logic                  rc_complete_ready;
   logic [gbp_pkg::TXN_ID_W-1:0] rc_complete_txn_id;
   logic [gbp_pkg::NODE_ID_W-1:0] rc_complete_node_id;
   logic [gbp_pkg::NODE_ID_W-1:0] rc_complete_consumer_node_id;
+  logic                  staging_reserve_valid;
+  logic [gbp_pkg::STATE_WORDS_W-1:0] staging_reserve_words;
+  logic [gbp_pkg::TXN_ID_W-1:0] staging_reserve_txn_id;
+  logic [gbp_pkg::SPM_ADDR_W-1:0] staging_reserve_base;
+  logic                  staging_reserve_ready;
+  logic                  staging_batch_closed;
 
   scoreboard_prefetcher u_scoreboard (
     .clk_i(clk)
@@ -104,14 +112,18 @@ module multi_node_concurrent_top (
     ,.fetch_req_target_x_o(sb_fetch_req_target_x)
     ,.fetch_req_target_y_o(sb_fetch_req_target_y)
     ,.fetch_req_txn_id_o(sb_fetch_req_txn_id)
+    ,.fetch_req_ba_snapshot_o(sb_fetch_req_ba_snapshot)
     ,.complete_valid_i(rc_complete_valid)
+    ,.complete_ready_o(rc_complete_ready)
     ,.complete_txn_id_i(rc_complete_txn_id)
     ,.complete_node_id_i(rc_complete_node_id)
     ,.complete_consumer_node_id_i(rc_complete_consumer_node_id)
-    ,.staging_reserve_valid_o()
-    ,.staging_reserve_words_o()
-    ,.staging_reserve_ready_i(1'b1)
-    ,.staging_batch_closed_i(1'b0)
+    ,.staging_reserve_valid_o(staging_reserve_valid)
+    ,.staging_reserve_words_o(staging_reserve_words)
+    ,.staging_reserve_txn_id_o(staging_reserve_txn_id)
+    ,.staging_reserve_base_o(staging_reserve_base)
+    ,.staging_reserve_ready_i(staging_reserve_ready)
+    ,.staging_batch_closed_i(staging_batch_closed)
     ,.adj_valid_i(adj_valid)
     ,.adj_ready_o(adj_ready)
     ,.adj_neighbor_id_i(adj_neighbor_id)
@@ -120,10 +132,24 @@ module multi_node_concurrent_top (
     ,.adj_is_local_i(adj_is_local)
     ,.adj_last_i(1'b1)
     ,.adj_edge_idx_i('0)
+    ,.adj_msg_slot_i('0)
+    ,.adj_neighbor_dof_i(4'd1)
     ,.adj_current_node_id_i(adj_current_node_id)
+    ,.adj_current_is_factor_i(1'b0)
+    ,.adj_current_is_ba_factor_i(1'b0)
+    ,.remote_base_valid_o()
+    ,.remote_base_consumer_node_id_o()
+    ,.remote_base_edge_idx_o()
+    ,.remote_base_addr_o()
+    ,.remote_message_valid_o()
+    ,.remote_message_ready_i(1'b1)
+    ,.remote_message_consumer_node_id_o()
+    ,.remote_message_edge_idx_o()
+    ,.remote_message_base_addr_o()
     ,.reset_valid_i(1'b0)
     ,.reset_node_id_i('0)
     ,.reset_is_factor_i(1'b0)
+    ,.clear_staging_i(1'b0)
     ,.node_ready_o(node_ready)
     ,.scoreboard_occupancy_o(scoreboard_occupancy)
     ,.scoreboard_full_o(scoreboard_full)
@@ -140,6 +166,7 @@ module multi_node_concurrent_top (
     ,.req_target_x_i(sb_fetch_req_target_x)
     ,.req_target_y_i(sb_fetch_req_target_y)
     ,.req_txn_id_i(sb_fetch_req_txn_id)
+    ,.req_ba_snapshot_i(sb_fetch_req_ba_snapshot)
     ,.tx_fetch_req_valid_o(fetch_req_valid)
     ,.tx_fetch_req_ready_i(fetch_req_ready)
     ,.tx_fetch_req_target_node_id_o(fetch_req_target_node_id)
@@ -148,6 +175,7 @@ module multi_node_concurrent_top (
     ,.tx_fetch_req_target_x_o(fetch_req_target_x)
     ,.tx_fetch_req_target_y_o(fetch_req_target_y)
     ,.tx_fetch_req_txn_id_o(fetch_req_txn_id)
+    ,.tx_fetch_req_ba_snapshot_o()
     ,.tx_fetch_req_store_idx_o()
   );
 
@@ -169,16 +197,20 @@ module multi_node_concurrent_top (
     ,.staging_wr_ready_i(1'b1)
     ,.staging_wr_addr_o()
     ,.staging_wr_data_o()
+    ,.staging_wr_wstrb_o()
     ,.remote_valid_o(remote_valid)
     ,.remote_ready_i(remote_ready)
     ,.remote_data_o(remote_data)
     ,.remote_last_o(remote_last)
-    ,.staging_reserve_valid_i(1'b0)
-    ,.staging_reserve_words_i('0)
-    ,.staging_reserve_ready_o()
-    ,.staging_batch_closed_o()
+    ,.staging_reserve_valid_i(staging_reserve_valid)
+    ,.staging_reserve_words_i(staging_reserve_words)
+    ,.staging_reserve_txn_id_i(staging_reserve_txn_id)
+    ,.staging_reserve_base_i(staging_reserve_base)
+    ,.staging_reserve_ready_o(staging_reserve_ready)
+    ,.staging_batch_closed_o(staging_batch_closed)
     ,.staging_batch_done_i(1'b0)
     ,.complete_valid_o(rc_complete_valid)
+    ,.complete_ready_i(rc_complete_ready)
     ,.complete_txn_id_o(rc_complete_txn_id)
     ,.complete_node_id_o(rc_complete_node_id)
     ,.complete_consumer_node_id_o(rc_complete_consumer_node_id)

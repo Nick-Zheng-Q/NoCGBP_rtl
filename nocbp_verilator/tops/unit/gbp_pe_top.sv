@@ -36,10 +36,12 @@ module gbp_pe_top (
   , output logic rx_fetch_req_valid_o
   , output logic rx_fetch_resp_valid_o
   , output logic tx_fetch_req_valid_o
+  , output logic tx_fetch_req_ba_snapshot_o
   , output logic tx_fetch_resp_valid_o
 
   // Fetch response injection (tied off in normal test mode)
   , input logic wb_inject_fetch_resp_valid_i
+  , input logic [gbp_pkg::STATE_WORDS_W-1:0] wb_inject_fetch_resp_state_words_i
   , input logic wb_inject_fetch_resp_data_valid_i
   , input logic [31:0] wb_inject_fetch_resp_data_i
   , input logic wb_inject_fetch_resp_last_i
@@ -144,6 +146,7 @@ module gbp_pe_top (
     ,.sys_done_valid_o(sys_done_valid_o)
     ,.sys_done_node_id_o(sys_done_node_id_o)
     ,.sys_done_is_factor_o(sys_done_is_factor_o)
+    ,.sys_spm_writes_idle_o()
     ,.dma_spm_rd_valid_i(1'b0)
     ,.dma_spm_rd_ready_o()
     ,.dma_spm_rd_addr_i('0)
@@ -175,8 +178,12 @@ module gbp_pe_top (
     ,.rx_fetch_req_valid_o(rx_fetch_req_valid_o)
     ,.rx_fetch_resp_valid_o(rx_fetch_resp_valid_o)
     ,.tx_fetch_req_valid_o(tx_fetch_req_valid_o)
+    ,.tx_fetch_req_ba_snapshot_o(tx_fetch_req_ba_snapshot_o)
+    ,.tx_fetch_req_active_o()
     ,.tx_fetch_resp_valid_o(tx_fetch_resp_valid_o)
+    ,.tx_fetch_resp_active_o()
     ,.wb_inject_fetch_resp_valid_i(wb_inject_fetch_resp_valid_i)
+    ,.wb_inject_fetch_resp_state_words_i(wb_inject_fetch_resp_state_words_i)
     ,.wb_inject_fetch_resp_data_valid_i(wb_inject_fetch_resp_data_valid_i)
     ,.wb_inject_fetch_resp_data_i(wb_inject_fetch_resp_data_i)
     ,.wb_inject_fetch_resp_last_i(wb_inject_fetch_resp_last_i)

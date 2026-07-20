@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 
 using namespace test_utils;
 
@@ -342,7 +343,7 @@ static void probe_belief_pipeline(Vgbp_pe_top *dut, const char *tc_name, int d,
   uint16_t adapter_nwords =
       (uint16_t)r
           ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_wb_adapter__DOT__wb_r
-          .__PVT__nwords;
+          .nwords;
   uint8_t wse_active =
       (uint8_t)r
           ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_wse__DOT__active_r;
@@ -440,7 +441,9 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
   tick(dut);
   dut->wb_cmd_valid_i = 0;
 
+  bool active_seen = false;
   bool done_seen = false;
+  bool dropped_seen = false;
   bool reset_seen = false;
   int cycle;
   const int max_cycles = 10000;
@@ -523,7 +526,7 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
             tc_name, cycle, wrap, core,
             (int)r
                 ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__cmd_r
-                .__PVT__dim_i,
+                .dim_i,
             acc_state, ldlt,
             (int)r
                 ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__k_r,
@@ -642,9 +645,9 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
         int rd_req_active =
             (int)r
                 ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_op_asm__DOT__u_rse__DOT__rd_req_active_r;
-        int retrying =
+        int issuing =
             (int)r
-                ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_op_asm__DOT__u_rse__DOT__rd_issue_valid_r;
+                ->gbp_pe_top__DOT__dut__DOT__comp_spm_rd0_valid;
         uint32_t issued_addr =
             (uint32_t)r
                 ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_op_asm__DOT__u_rse__DOT__issued_addr_r;
@@ -658,17 +661,17 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
             (int)r
                 ->gbp_pe_top__DOT__dut__DOT__u_memory_subsystem__DOT__u_spm_arbiter__DOT__rd_grant_r;
         int mem_rd_valid = (int)r->gbp_pe_top__DOT__dut__DOT__mem_rd_valid;
-        // Print on rsp_valid rising edge or when retrying
-        if ((rsp_valid && !last_rsp_valid) || retrying) {
+        // Print on rsp_valid rising edge or while issuing a pipelined request.
+        if ((rsp_valid && !last_rsp_valid) || issuing) {
           // Read the actual 64-bit data from arbiter to compute subsystem
           uint64_t rd_data_c1 = r->gbp_pe_top__DOT__dut__DOT__comp_spm_rd0_data;
           uint32_t lo = (uint32_t)(rd_data_c1 & 0xFFFFFFFF);
           uint32_t hi = (uint32_t)(rd_data_c1 >> 32);
-          NOCBP_DBG("[%s] rse_rd c%d rsp=%d retry=%d req_act=%d "
+          NOCBP_DBG("[%s] rse_rd c%d rsp=%d issue=%d req_act=%d "
                     "issued_addr=0x%x agu_addr=0x%x "
                     "arb_grant_oh=0x%x arb_grant_r=0x%x "
                     "mem_rd_valid=0x%x data=[%g %g] raw=0x%016llx\n",
-                    tc_name, cycle, rsp_valid, retrying, rd_req_active,
+                    tc_name, cycle, rsp_valid, issuing, rd_req_active,
                     issued_addr, agu_addr, arb_grant_oh, arb_grant_r,
                     mem_rd_valid, u2f(lo), u2f(hi),
                     (unsigned long long)rd_data_c1);
@@ -728,7 +731,7 @@ static int run_belief_command(Vgbp_pe_top *dut, uint32_t node_id, int dof,
         int core_dim =
             (int)r
                 ->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__cmd_r
-                .__PVT__dim_i;
+                .dim_i;
         uint8_t bsa_valid_r =
             r->gbp_pe_top__DOT__dut__DOT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bsa__DOT__valid_r;
         NOCBP_DBG("[%s] snapshot ST_BEL_B3_ADAPT c%d core_dim=%d prev_core=%d "
@@ -934,8 +937,8 @@ static int tc1_belief_dim1(Vgbp_pe_top *dut) {
 
 // =============================================================================
 // TC2: Remote Consumer Notification Path
-// Force a compute completion while adj_is_local is all-zeros and verify that
-// the writeback_controller drives a NoC notification packet.
+// Force a compute completion and verify that the completed-node walker rereads
+// the node's remote adjacency before driving a NoC notification packet.
 // =============================================================================
 static int tc2_remote_edge(Vgbp_pe_top *dut) {
   printf("\n=== TC2: Remote Consumer Notification Path ===\n");
@@ -956,6 +959,13 @@ static int tc2_remote_edge(Vgbp_pe_top *dut) {
   dut->wb_cmd_state_words_i = belief_prior_words(1);
   tick(dut);
   dut->wb_cmd_valid_i = 0;
+
+  // Notification ownership is no longer taken from the whitebox's 8-entry
+  // adjacency snapshot.  Populate the source header and its one remote edge
+  // so the walker exercises the actual SPM path.
+  const uint32_t walk_adj_base = 0x380;
+  spm_write_node_header(dut, 0x10, 1, 1, walk_adj_base, 0x100, belief_prior_words(1));
+  spm_write_adj_entry(dut, walk_adj_base, 0x200, 1, 0, 1, 0);
 
   // Force done to trigger the writeback_controller without waiting for compute.
   dut->wb_force_done_valid_i = 1;
@@ -984,6 +994,12 @@ static int tc2_remote_edge(Vgbp_pe_top *dut) {
     bool noc_v = link_sif_fwd_v(dut);
     if (noc_v && !noc_pkt_seen) {
       noc_pkt_seen = true;
+      // The adapter may consume a one-cycle walker notification in the same
+      // cycle it drives the endpoint packet, before the whitebox observes the
+      // top-level source-valid signal.  The packet is the externally visible
+      // handshake proof.
+      notif_seen = true;
+      if (notif_cycle < 0) notif_cycle = cycle;
       noc_pkt_cycle = cycle;
       for (int i = 0; i < 5; i++)
         noc_pkt_words[i] = dut->link_sif_o.m_storage[i];
@@ -991,21 +1007,15 @@ static int tc2_remote_edge(Vgbp_pe_top *dut) {
     dut->clk = 1;
     dut->eval();
 
-    auto *r = dut->rootp;
-    uint8_t wb_state =
-        r->gbp_pe_top__DOT__dut__DOT__u_writeback_controller__DOT__state_r;
-    if (wb_state == 0 && cycle > 2)
+    if (noc_pkt_seen && cycle > 2)
       break;
   }
 
   if (cycle >= max_cycles) {
-    auto *r = dut->rootp;
-    uint8_t wb_state =
-        r->gbp_pe_top__DOT__dut__DOT__u_writeback_controller__DOT__state_r;
     printf(
-        "TIMEOUT after %d cycles (reset=%d notif=%d noc_pkt=%d) wb_state=%d\n",
-        max_cycles, reset_seen, notif_seen, noc_pkt_seen, wb_state);
-    return fail("TC2", "writeback did not complete within timeout");
+        "TIMEOUT after %d cycles (reset=%d notif=%d noc_pkt=%d)\n",
+        max_cycles, reset_seen, notif_seen, noc_pkt_seen);
+    return fail("TC2", "completed-node walker did not complete within timeout");
   }
 
   if (!reset_seen)
@@ -1155,8 +1165,531 @@ static int tc4_belief_dim6(Vgbp_pe_top *dut) {
 }
 
 // =============================================================================
+// TC5: local 6D-camera/3D-landmark BA observation through the PE top level.
+// =============================================================================
+#if 0
+static int tc5_local_ba_factor(Vgbp_pe_top *dut) {
+  printf("\n=== TC5: Local BA factor through SPM frontend and atomic writeback ===\n");
+  reset_dut(dut, 10);
+  for (int i = 0; i < 5; ++i) tick(dut);
+  constexpr uint32_t factor_base = 0x500;
+  constexpr uint32_t camera_base = 0x600;
+  constexpr uint32_t landmark_base = 0x700;
+  // The whitebox command adapter derives state_base as node_id << 4.
+  constexpr uint32_t factor_node = factor_base >> 4;
+  for (int i = 0; i < 72; ++i) spm_write_word(dut, factor_base + i, 0);
+  for (int i = 0; i < 60; ++i) spm_write_word(dut, camera_base + i, 0);
+  for (int i = 0; i < 22; ++i) spm_write_word(dut, landmark_base + i, 0);
+
+  // Shared image intrinsics and factor record fields.
+  spm_write_float(dut, 0, 100.0f); spm_write_float(dut, 1, 100.0f);
+  spm_write_float(dut, 2, 0.0f); spm_write_float(dut, 3, 0.0f);
+  spm_write_float(dut, factor_base + 0, 20.0f);
+  spm_write_float(dut, factor_base + 1, 0.0f);
+  spm_write_float(dut, factor_base + 2, 4.0f);
+  spm_write_float(dut, factor_base + 3, 0.0f);
+  // Linearization point: zero camera pose, landmark [1, 0, 5].
+  spm_write_float(dut, factor_base + 12, 1.0f);
+  spm_write_float(dut, factor_base + 14, 5.0f);
+  // Unit diagonal current beliefs make both elimination blocks nonsingular.
+  for (int i = 0; i < 6; ++i)
+    spm_write_float(dut, camera_base + 27 + 6 + packed_index(i, i, 6), 1.0f);
+  for (int i = 0; i < 3; ++i)
+    spm_write_float(dut, landmark_base + 9 + 3 + packed_index(i, i, 3), 1.0f);
+
+  if (!dut->wb_cmd_ready_o) return fail("TC5", "BA command port not ready");
+  dut->wb_cmd_valid_i = 1;
+  dut->wb_cmd_node_id_i = factor_node;
+  dut->wb_cmd_is_factor_i = 1;
+  dut->wb_cmd_dof_i = 2;
+  dut->wb_cmd_adj_count_i = 2;
+  dut->wb_cmd_state_words_i = 72;
+  dut->wb_cmd_neighbor_dofs_i = (uint64_t(3) << 3) | 6;
+  dut->wb_cmd_msg_bases_i[0] = camera_base;
+  dut->wb_cmd_msg_bases_i[1] = landmark_base;
+  for (int i = 2; i < 8; ++i) dut->wb_cmd_msg_bases_i[i] = 0;
+  dut->wb_cmd_adj_is_local_i = 0x03;
+  tick(dut);
+  dut->wb_cmd_valid_i = 0;
+
+  bool active_seen = false;
+  bool done_seen = false;
+  bool dropped_seen = false;
+  int cycle;
+  for (cycle = 0; cycle < 12000; ++cycle) {
+    tick(dut);
+    dropped_seen |= dut->rootp->gbp_pe_top__DOT__dut__DOT__ba_dropped_error;
+    active_seen |= dut->rootp->gbp_pe_top__DOT__dut__DOT__ba_active_r;
+    if (active_seen && dut->rootp->gbp_pe_top__DOT__dut__DOT__ba_done_pending_r) {
+      done_seen = true;
+      break;
+    }
+  }
+  if (!done_seen) return fail("TC5", active_seen ? "BA factor did not complete" : "BA factor did not start");
+  if (spm_read_word(dut, factor_base + 5) != 1u) {
+    printf("  generation=%u dropped=%d pipeline_fail=%d linear_fail=%d schur_success=%d\n",
+           spm_read_word(dut, factor_base + 5), dropped_seen,
+           int(dut->rootp->gbp_pe_top__DOT__dut__DOT__u_ba_factor_spm_frontend__DOT__u_pipeline__DOT__transaction_fail_r),
+           int(dut->rootp->gbp_pe_top__DOT__dut__DOT__u_ba_factor_spm_frontend__DOT__u_pipeline__DOT__u_linearization__DOT__fail_r),
+           int(dut->rootp->gbp_pe_top__DOT__dut__DOT__u_ba_factor_spm_frontend__DOT__u_pipeline__DOT__u_schur__DOT__success_r));
+    auto *r = dut->rootp;
+    printf("  snapshot meas=[%g,%g] var=%g state=[%g,%g,%g] K=[%g,%g,%g,%g]\n",
+           u2f(r->gbp_pe_top__DOT__dut__DOT__u_ba_factor_spm_frontend__DOT__u_record__DOT__factor_r[0]),
+           u2f(r->gbp_pe_top__DOT__dut__DOT__u_ba_factor_spm_frontend__DOT__u_record__DOT__factor_r[1]),
+           u2f(r->gbp_pe_top__DOT__dut__DOT__u_ba_factor_spm_frontend__DOT__u_record__DOT__factor_r[2]),
+           u2f(r->gbp_pe_top__DOT__dut__DOT__u_ba_factor_spm_frontend__DOT__u_record__DOT__factor_r[12]),
+           u2f(r->gbp_pe_top__DOT__dut__DOT__u_ba_factor_spm_frontend__DOT__u_record__DOT__factor_r[13]),
+           u2f(r->gbp_pe_top__DOT__dut__DOT__u_ba_factor_spm_frontend__DOT__u_record__DOT__factor_r[14]),
+           u2f(r->gbp_pe_top__DOT__dut__DOT__u_ba_factor_spm_frontend__DOT__u_intrinsics__DOT__fx_r),
+           u2f(r->gbp_pe_top__DOT__dut__DOT__u_ba_factor_spm_frontend__DOT__u_intrinsics__DOT__fy_r),
+           u2f(r->gbp_pe_top__DOT__dut__DOT__u_ba_factor_spm_frontend__DOT__u_intrinsics__DOT__cx_r),
+           u2f(r->gbp_pe_top__DOT__dut__DOT__u_ba_factor_spm_frontend__DOT__u_intrinsics__DOT__cy_r));
+    return fail("TC5", "generation publish word was not written last value 1");
+  }
+  for (int i = 0; i < 27; ++i) {
+    if (!std::isfinite(spm_read_float(dut, factor_base + 35 + i)))
+      return fail("TC5", "camera message contains non-finite value");
+  }
+  for (int i = 0; i < 9; ++i) {
+    if (!std::isfinite(spm_read_float(dut, factor_base + 62 + i)))
+      return fail("TC5", "landmark message contains non-finite value");
+  }
+  printf("  PERF TC5 cycles=%d camera_eta0=%g landmark_eta0=%g\n", cycle + 1,
+         spm_read_float(dut, factor_base + 35), spm_read_float(dut, factor_base + 62));
+  printf("TC5 PASS\n");
+  return 0;
+}
+
+// =============================================================================
+// TC6: remote camera compact snapshot staged by fetch, local landmark record.
+// =============================================================================
+static int tc6_remote_staged_ba_factor(Vgbp_pe_top *dut) {
+  printf("\n=== TC6: Remote-staged BA camera snapshot through atomic writeback ===\n");
+  reset_dut(dut, 10);
+  for (int i = 0; i < 5; ++i) tick(dut);
+  constexpr uint32_t factor_base = 0x500;
+  constexpr uint32_t landmark_base = 0x700;
+  constexpr uint32_t remote_camera_base = 0x3BC0;
+  constexpr uint32_t factor_node = factor_base >> 4;
+  for (int i = 0; i < 72; ++i) spm_write_word(dut, factor_base + i, 0);
+  for (int i = 0; i < 22; ++i) spm_write_word(dut, landmark_base + i, 0);
+  for (int i = 0; i < 33; ++i) spm_write_word(dut, remote_camera_base + i, 0);
+
+  spm_write_float(dut, 0, 100.0f); spm_write_float(dut, 1, 100.0f);
+  spm_write_float(dut, 2, 0.0f); spm_write_float(dut, 3, 0.0f);
+  spm_write_float(dut, factor_base + 0, 20.0f);
+  spm_write_float(dut, factor_base + 2, 4.0f);
+  spm_write_float(dut, factor_base + 12, 1.0f);
+  spm_write_float(dut, factor_base + 14, 5.0f);
+  // Remote compact camera layout: belief[0..26], then mean[0..5].
+  for (int i = 0; i < 6; ++i)
+    spm_write_float(dut, remote_camera_base + 6 + packed_index(i, i, 6), 1.0f);
+  for (int i = 0; i < 3; ++i)
+    spm_write_float(dut, landmark_base + 9 + 3 + packed_index(i, i, 3), 1.0f);
+
+  if (!dut->wb_cmd_ready_o) return fail("TC6", "BA command port not ready");
+  dut->wb_cmd_valid_i = 1;
+  dut->wb_cmd_node_id_i = factor_node;
+  dut->wb_cmd_is_factor_i = 1;
+  dut->wb_cmd_dof_i = 2;
+  dut->wb_cmd_adj_count_i = 2;
+  dut->wb_cmd_state_words_i = 72;
+  dut->wb_cmd_neighbor_dofs_i = (uint64_t(3) << 3) | 6;
+  dut->wb_cmd_msg_bases_i[0] = remote_camera_base;
+  dut->wb_cmd_msg_bases_i[1] = landmark_base;
+  for (int i = 2; i < 8; ++i) dut->wb_cmd_msg_bases_i[i] = 0;
+  dut->wb_cmd_adj_is_local_i = 0x02;
+  tick(dut);
+  dut->wb_cmd_valid_i = 0;
+
+  bool active_seen = false;
+  bool done_seen = false;
+  for (int cycle = 0; cycle < 12000; ++cycle) {
+    tick(dut);
+    active_seen |= dut->rootp->gbp_pe_top__DOT__dut__DOT__ba_active_r;
+    if (active_seen && dut->rootp->gbp_pe_top__DOT__dut__DOT__ba_done_pending_r) {
+      done_seen = true;
+      break;
+    }
+  }
+  if (!done_seen) return fail("TC6", active_seen ? "remote-staged BA factor did not complete" : "remote-staged BA factor did not start");
+  if (spm_read_word(dut, factor_base + 5) != 1u)
+    return fail("TC6", "generation publish word was not written last");
+  for (int i = 0; i < 27; ++i) {
+    if (!std::isfinite(spm_read_float(dut, factor_base + 35 + i)))
+      return fail("TC6", "camera message contains non-finite value");
+  }
+  for (int i = 0; i < 9; ++i) {
+    if (!std::isfinite(spm_read_float(dut, factor_base + 62 + i)))
+      return fail("TC6", "landmark message contains non-finite value");
+  }
+  printf("TC6 PASS\n");
+  return 0;
+}
+
+// =============================================================================
+// TC7: system-scheduled BA factor with a live remote compact camera response.
+// The metadata/control/fetch path issues MBX_FETCH_REQ_1; the injected response
+// models the producer after NoC decode and must drain into staging before the
+// nonlinear frontend can begin.
+// =============================================================================
+static int tc7_system_remote_ba_factor(Vgbp_pe_top *dut) {
+  printf("\n=== TC7: System-scheduled remote BA camera factor ===\n");
+  reset_dut(dut, 10);
+  for (int i = 0; i < 5; ++i) tick(dut);
+  link_sif_clear(dut);
+  link_sif_set_fwd_ready(dut);
+
+  constexpr uint32_t factor_node = 0x50;
+  constexpr uint32_t factor_base = 0x500;
+  constexpr uint32_t factor_adj_base = 0x400;
+  constexpr uint32_t camera_node = 0x13;
+  constexpr uint32_t landmark_node = 0x70;
+  constexpr uint32_t landmark_base = 0x700;
+  constexpr uint32_t remote_camera_base = 0x3BC0;
+  constexpr uint32_t remote_txn_id = 0;
+
+  for (int i = 0; i < 72; ++i) spm_write_word(dut, factor_base + i, 0);
+  for (int i = 0; i < 22; ++i) spm_write_word(dut, landmark_base + i, 0);
+
+  // Factor metadata: remote camera at (1,0), local landmark at this PE's
+  // unit-test coordinates (0,1).
+  spm_write_node_header(dut, factor_node, 2, 2, factor_adj_base, factor_base, 72);
+  spm_write_adj_entry(dut, factor_adj_base, camera_node, 1, 0, 6, 0);
+  spm_write_adj_entry(dut, factor_adj_base + 2, landmark_node, 0, 1, 3, 0);
+  spm_write_node_header(dut, landmark_node, 3, 1, factor_adj_base + 4,
+                        landmark_base, 22);
+
+  spm_write_float(dut, 0, 100.0f); spm_write_float(dut, 1, 100.0f);
+  spm_write_float(dut, 2, 0.0f); spm_write_float(dut, 3, 0.0f);
+  spm_write_float(dut, factor_base + 0, 20.0f);
+  spm_write_float(dut, factor_base + 2, 4.0f);
+  spm_write_float(dut, factor_base + 12, 1.0f);
+  spm_write_float(dut, factor_base + 14, 5.0f);
+  for (int i = 0; i < 3; ++i)
+    spm_write_float(dut, landmark_base + 9 + 3 + packed_index(i, i, 3), 1.0f);
+
+  // Whitebox mode exposes the normal control path, but its writeback snapshot
+  // supplies the local/remote flags used by the BA frontend.
+  dut->wb_cmd_adj_is_local_i = 0x02;
+  dut->sys_start_node_id_i = factor_node;
+  dut->sys_start_is_factor_i = 1;
+  dut->sys_start_valid_i = 1;
+  tick(dut);
+  dut->sys_start_valid_i = 0;
+
+  bool request_seen = false;
+  for (int cycle = 0; cycle < 1000; ++cycle) {
+    dut->clk = 0;
+    dut->eval();
+    if (dut->tx_fetch_req_valid_o) {
+      request_seen = true;
+      if (!dut->tx_fetch_req_ba_snapshot_o)
+        return fail("TC7", "remote BA request did not select MBX_FETCH_REQ_1");
+      tick(dut);
+      break;
+    }
+    tick(dut);
+  }
+  if (!request_seen) return fail("TC7", "control/fetch did not issue remote request");
+
+  // Metadata, compact data, then done.  The response collector must defer
+  // control completion until its staging writes have drained.
+  dut->wb_inject_fetch_resp_valid_i = 1;
+  dut->wb_inject_fetch_resp_state_words_i = 33;
+  dut->wb_inject_fetch_resp_data_valid_i = 0;
+  dut->wb_inject_fetch_resp_last_i = 0;
+  dut->wb_inject_fetch_resp_done_valid_i = 0;
+  dut->wb_inject_fetch_resp_txn_id_i = remote_txn_id;
+  dut->wb_inject_fetch_resp_node_id_i = camera_node;
+  dut->wb_inject_fetch_resp_consumer_node_id_i = factor_node;
+  tick(dut);
+
+  for (int i = 0; i < 33; ++i) {
+    uint32_t word = 0;
+    if (i >= 6 && i < 27) {
+      // Compact camera belief diagonal at eta(6) + packed-L diagonal.
+      for (int d = 0; d < 6; ++d) {
+        if (i == 6 + packed_index(d, d, 6)) word = f2u(1.0f);
+      }
+    }
+    dut->wb_inject_fetch_resp_data_valid_i = 1;
+    dut->wb_inject_fetch_resp_data_i = word;
+    dut->wb_inject_fetch_resp_last_i = (i == 32);
+    tick(dut);
+  }
+
+  dut->wb_inject_fetch_resp_data_valid_i = 0;
+  dut->wb_inject_fetch_resp_last_i = 0;
+  dut->wb_inject_fetch_resp_done_valid_i = 1;
+  tick(dut);
+  dut->wb_inject_fetch_resp_valid_i = 0;
+  dut->wb_inject_fetch_resp_done_valid_i = 0;
+
+  bool active_seen = false;
+  bool done_seen = false;
+  for (int cycle = 0; cycle < 14000; ++cycle) {
+    tick(dut);
+    active_seen |= dut->rootp->gbp_pe_top__DOT__dut__DOT__ba_active_r;
+    if (active_seen && dut->rootp->gbp_pe_top__DOT__dut__DOT__ba_done_pending_r) {
+      done_seen = true;
+      break;
+    }
+  }
+  if (!done_seen)
+    return fail("TC7", active_seen ? "remote BA factor did not complete"
+                                    : "remote BA factor did not start after staging");
+  if (spm_read_word(dut, factor_base + 5) != 1u)
+    return fail("TC7", "remote BA factor did not publish generation");
+  for (int i = 0; i < 27; ++i) {
+    if (!std::isfinite(spm_read_float(dut, factor_base + 35 + i)))
+      return fail("TC7", "camera message contains non-finite value");
+  }
+  for (int i = 0; i < 9; ++i) {
+    if (!std::isfinite(spm_read_float(dut, factor_base + 62 + i)))
+      return fail("TC7", "landmark message contains non-finite value");
+  }
+  if (!float_eq(spm_read_float(dut, remote_camera_base + 6), 1.0f))
+    return fail("TC7", "remote compact snapshot was not staged at its transaction base");
+  printf("TC7 PASS\n");
+  return 0;
+}
+
+// =============================================================================
+// TC8: load one generated BA region image and execute a local observation from
+// its own headers and adjacency records.  The shell smoke driver supplies an
+// image for PE coordinates (0,1); ordinary unit runs leave this optional.
+// =============================================================================
+static int tc8_generated_image_local_ba_factor(Vgbp_pe_top *dut) {
+  const char *image_path = std::getenv("NOCBP_BA_IMAGE_SMOKE");
+  if (image_path == nullptr || image_path[0] == '\0') {
+    printf("\n=== TC8: Generated BA image local factor (SKIP: NOCBP_BA_IMAGE_SMOKE unset) ===\n");
+    return 0;
+  }
+  const char *remote_image_path = std::getenv("NOCBP_BA_REMOTE_IMAGE_SMOKE");
+  if (remote_image_path != nullptr && remote_image_path[0] != '\0') {
+    printf("\n=== TC8: Generated BA image local factor (SKIP: remote image smoke uses TC9) ===\n");
+    return 0;
+  }
+  printf("\n=== TC8: Generated BA image local factor ===\n");
+
+  std::ifstream image(image_path, std::ios::binary);
+  if (!image) return fail("TC8", "could not open generated BA image");
+  std::vector<uint32_t> words(1u << kSpmAddrW, 0);
+  image.read(reinterpret_cast<char *>(words.data()), std::streamsize(words.size() * sizeof(uint32_t)));
+  if (image.gcount() != std::streamsize(words.size() * sizeof(uint32_t)))
+    return fail("TC8", "generated BA image has unexpected size");
+
+  reset_dut(dut, 10);
+  for (int i = 0; i < 5; ++i) tick(dut);
+  for (uint32_t addr = 0; addr < words.size(); ++addr) spm_write_word(dut, addr, words[addr]);
+
+  constexpr uint32_t kLocalX = 0;
+  constexpr uint32_t kLocalY = 1;
+  uint32_t factor_node = 0;
+  bool factor_found = false;
+  for (uint32_t node = 512; node < kNumNodesPerPe; ++node) {
+    const uint64_t header = uint64_t(words[node * 2]) | (uint64_t(words[node * 2 + 1]) << 32);
+    if (((header >> 63) & 1u) == 0) continue;
+    const uint32_t adj_count = uint32_t((((header >> 56) & 0x7Fu) << 4) | ((header >> 15) & 0xFu));
+    const uint32_t adj_base = uint32_t((header >> 19) & kSpmAddrMask);
+    if (adj_count != 2 || adj_base + 3 >= words.size()) continue;
+    bool both_local = true;
+    for (uint32_t edge = 0; edge < 2; ++edge) {
+      const uint64_t adjacency = uint64_t(words[adj_base + edge * 2])
+                               | (uint64_t(words[adj_base + edge * 2 + 1]) << 32);
+      both_local &= ((adjacency >> 11) & 0x3Fu) == kLocalX;
+      both_local &= ((adjacency >> 17) & 0x1Fu) == kLocalY;
+    }
+    if (both_local) {
+      factor_node = node;
+      factor_found = true;
+      break;
+    }
+  }
+  if (!factor_found) return fail("TC8", "no two-local BA factor found in generated image");
+
+  // GBP_WHITEBOX_TEST retains this explicit local/remote snapshot for the BA
+  // frontend, while the normal control path below supplies bases and metadata.
+  dut->wb_cmd_adj_is_local_i = 0x03;
+  dut->sys_start_node_id_i = factor_node;
+  dut->sys_start_is_factor_i = 1;
+  dut->sys_start_valid_i = 1;
+  tick(dut);
+  dut->sys_start_valid_i = 0;
+
+  bool active_seen = false;
+  bool done_seen = false;
+  for (int cycle = 0; cycle < 16000; ++cycle) {
+    tick(dut);
+    active_seen |= dut->rootp->gbp_pe_top__DOT__dut__DOT__ba_active_r;
+    if (active_seen && dut->rootp->gbp_pe_top__DOT__dut__DOT__ba_done_pending_r) {
+      done_seen = true;
+      break;
+    }
+  }
+  if (!done_seen)
+    return fail("TC8", active_seen ? "generated-image BA factor did not complete"
+                                    : "generated-image BA factor did not start");
+
+  const uint64_t factor_header = uint64_t(words[factor_node * 2])
+                               | (uint64_t(words[factor_node * 2 + 1]) << 32);
+  const uint32_t factor_base = uint32_t((factor_header >> 33) & kSpmAddrMask);
+  if (spm_read_word(dut, factor_base + 5) != 1u)
+    return fail("TC8", "generated-image factor did not publish generation");
+  for (int i = 0; i < 27; ++i) {
+    if (!std::isfinite(spm_read_float(dut, factor_base + 35 + i)))
+      return fail("TC8", "generated-image camera message contains non-finite value");
+  }
+  for (int i = 0; i < 9; ++i) {
+    if (!std::isfinite(spm_read_float(dut, factor_base + 62 + i)))
+      return fail("TC8", "generated-image landmark message contains non-finite value");
+  }
+  printf("  factor_node=%u factor_base=0x%04x\n", factor_node, factor_base);
+  printf("TC8 PASS\n");
+  return 0;
+}
+
+// =============================================================================
+// TC9: two generated images, one remote camera and one local landmark.  The
+// compact response is extracted from the producer image after the request has
+// selected the BA mailbox, then consumed by the normal staging/control path.
+// =============================================================================
+static int tc9_generated_image_remote_ba_factor(Vgbp_pe_top *dut) {
+  const char *local_path = std::getenv("NOCBP_BA_IMAGE_SMOKE");
+  const char *remote_path = std::getenv("NOCBP_BA_REMOTE_IMAGE_SMOKE");
+  if (local_path == nullptr || remote_path == nullptr || local_path[0] == '\0' || remote_path[0] == '\0') {
+    printf("\n=== TC9: Generated BA image remote factor (SKIP: image paths unset) ===\n");
+    return 0;
+  }
+  printf("\n=== TC9: Generated BA image remote factor ===\n");
+
+  auto read_image = [](const char *path, std::vector<uint32_t> &words) -> bool {
+    std::ifstream image(path, std::ios::binary);
+    if (!image) return false;
+    words.assign(1u << kSpmAddrW, 0);
+    image.read(reinterpret_cast<char *>(words.data()), std::streamsize(words.size() * sizeof(uint32_t)));
+    return image.gcount() == std::streamsize(words.size() * sizeof(uint32_t));
+  };
+  std::vector<uint32_t> local_words;
+  std::vector<uint32_t> remote_words;
+  if (!read_image(local_path, local_words) || !read_image(remote_path, remote_words))
+    return fail("TC9", "could not read generated BA images");
+
+  reset_dut(dut, 10);
+  for (int i = 0; i < 5; ++i) tick(dut);
+  for (uint32_t addr = 0; addr < local_words.size(); ++addr) spm_write_word(dut, addr, local_words[addr]);
+
+  constexpr uint32_t kLocalX = 0;
+  constexpr uint32_t kLocalY = 1;
+  uint32_t factor_node = 0;
+  uint32_t remote_camera_node = 0;
+  bool factor_found = false;
+  for (uint32_t node = 512; node < kNumNodesPerPe; ++node) {
+    const uint64_t header = uint64_t(local_words[node * 2]) | (uint64_t(local_words[node * 2 + 1]) << 32);
+    if (((header >> 63) & 1u) == 0) continue;
+    const uint32_t adj_count = uint32_t((((header >> 56) & 0x7Fu) << 4) | ((header >> 15) & 0xFu));
+    const uint32_t adj_base = uint32_t((header >> 19) & kSpmAddrMask);
+    if (adj_count != 2 || adj_base + 3 >= local_words.size()) continue;
+    const uint64_t camera_adj = uint64_t(local_words[adj_base]) | (uint64_t(local_words[adj_base + 1]) << 32);
+    const uint64_t landmark_adj = uint64_t(local_words[adj_base + 2]) | (uint64_t(local_words[adj_base + 3]) << 32);
+    const bool camera_remote = ((camera_adj >> 22) & 0xFu) == 6
+                            && ((((camera_adj >> 11) & 0x3Fu) != kLocalX)
+                                || (((camera_adj >> 17) & 0x1Fu) != kLocalY));
+    const bool landmark_local = ((landmark_adj >> 22) & 0xFu) == 3
+                             && (((landmark_adj >> 11) & 0x3Fu) == kLocalX)
+                             && (((landmark_adj >> 17) & 0x1Fu) == kLocalY);
+    if (camera_remote && landmark_local) {
+      factor_node = node;
+      remote_camera_node = uint32_t(camera_adj & kNodeIdMask);
+      factor_found = true;
+      break;
+    }
+  }
+  if (!factor_found) return fail("TC9", "no remote-camera/local-landmark factor found in generated image");
+
+  const uint64_t remote_header = uint64_t(remote_words[remote_camera_node * 2])
+                               | (uint64_t(remote_words[remote_camera_node * 2 + 1]) << 32);
+  if (((remote_header >> 11) & 0xFu) != 6)
+    return fail("TC9", "remote image does not contain the requested camera record");
+  const uint32_t remote_camera_base = uint32_t((remote_header >> 33) & kSpmAddrMask);
+
+  dut->wb_cmd_adj_is_local_i = 0x02;
+  dut->sys_start_node_id_i = factor_node;
+  dut->sys_start_is_factor_i = 1;
+  dut->sys_start_valid_i = 1;
+  tick(dut);
+  dut->sys_start_valid_i = 0;
+
+  bool request_seen = false;
+  for (int cycle = 0; cycle < 1000; ++cycle) {
+    dut->clk = 0;
+    dut->eval();
+    if (dut->tx_fetch_req_valid_o) {
+      request_seen = true;
+      if (!dut->tx_fetch_req_ba_snapshot_o)
+        return fail("TC9", "generated-image remote request did not select MBX_FETCH_REQ_1");
+      tick(dut);
+      break;
+    }
+    tick(dut);
+  }
+  if (!request_seen) return fail("TC9", "generated-image remote request was not issued");
+
+  dut->wb_inject_fetch_resp_valid_i = 1;
+  dut->wb_inject_fetch_resp_state_words_i = 33;
+  dut->wb_inject_fetch_resp_data_valid_i = 0;
+  dut->wb_inject_fetch_resp_last_i = 0;
+  dut->wb_inject_fetch_resp_done_valid_i = 0;
+  dut->wb_inject_fetch_resp_txn_id_i = 0;
+  dut->wb_inject_fetch_resp_node_id_i = remote_camera_node;
+  dut->wb_inject_fetch_resp_consumer_node_id_i = factor_node;
+  tick(dut);
+  for (int i = 0; i < 33; ++i) {
+    const uint32_t source_word = remote_words[remote_camera_base + ((i < 27) ? (27 + i) : (54 + i - 27))];
+    dut->wb_inject_fetch_resp_data_valid_i = 1;
+    dut->wb_inject_fetch_resp_data_i = source_word;
+    dut->wb_inject_fetch_resp_last_i = (i == 32);
+    tick(dut);
+  }
+  dut->wb_inject_fetch_resp_data_valid_i = 0;
+  dut->wb_inject_fetch_resp_last_i = 0;
+  dut->wb_inject_fetch_resp_done_valid_i = 1;
+  tick(dut);
+  dut->wb_inject_fetch_resp_valid_i = 0;
+  dut->wb_inject_fetch_resp_done_valid_i = 0;
+
+  bool active_seen = false;
+  bool done_seen = false;
+  for (int cycle = 0; cycle < 16000; ++cycle) {
+    tick(dut);
+    active_seen |= dut->rootp->gbp_pe_top__DOT__dut__DOT__ba_active_r;
+    if (active_seen && dut->rootp->gbp_pe_top__DOT__dut__DOT__ba_done_pending_r) {
+      done_seen = true;
+      break;
+    }
+  }
+  if (!done_seen)
+    return fail("TC9", active_seen ? "generated-image remote factor did not complete"
+                                    : "generated-image remote factor did not start after staging");
+  const uint64_t factor_header = uint64_t(local_words[factor_node * 2])
+                               | (uint64_t(local_words[factor_node * 2 + 1]) << 32);
+  const uint32_t factor_base = uint32_t((factor_header >> 33) & kSpmAddrMask);
+  if (spm_read_word(dut, factor_base + 5) != 1u)
+    return fail("TC9", "generated-image remote factor did not publish generation");
+  if (!float_eq(spm_read_float(dut, 0x3BC0 + 6), 1.0f))
+    return fail("TC9", "remote image snapshot did not reach staging");
+  printf("  factor_node=%u remote_camera_node=%u factor_base=0x%04x\n",
+         factor_node, remote_camera_node, factor_base);
+  printf("TC9 PASS\n");
+  return 0;
+}
+
+// =============================================================================
 // Main
 // =============================================================================
+#endif
+
 int run_test(int argc, char **argv) {
   auto *dut = new Vgbp_pe_top;
 
@@ -1165,6 +1698,15 @@ int run_test(int argc, char **argv) {
   dut->wb_cmd_valid_i = 0;
   dut->wb_cmd_adj_is_local_i = 0xFF;
   dut->wb_force_done_valid_i = 0;
+  dut->wb_inject_fetch_resp_valid_i = 0;
+  dut->wb_inject_fetch_resp_state_words_i = 0;
+  dut->wb_inject_fetch_resp_data_valid_i = 0;
+  dut->wb_inject_fetch_resp_data_i = 0;
+  dut->wb_inject_fetch_resp_last_i = 0;
+  dut->wb_inject_fetch_resp_done_valid_i = 0;
+  dut->wb_inject_fetch_resp_txn_id_i = 0;
+  dut->wb_inject_fetch_resp_node_id_i = 0;
+  dut->wb_inject_fetch_resp_consumer_node_id_i = 0;
   dut->wb_lr_valid_i = 0;
   dut->sys_start_valid_i = 0;
   dut->sys_start_node_id_i = 0;

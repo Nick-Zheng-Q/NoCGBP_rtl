@@ -45,7 +45,9 @@
 ../v/gbp_pe/pull_client.sv
 ../v/gbp_pe/response_collector.sv
 ../v/gbp_pe/writeback_controller.sv
+../v/gbp_pe/completed_node_walker.sv
 ../v/gbp_pe/reverse_index_lookup.sv
+../v/gbp_pe/ba_reverse_index_lookup.sv
 
 ../v/gbp_pe/agu.sv
 ../v/gbp_pe/read_stream_engine.sv
@@ -60,6 +62,7 @@
 ../v/gbp_pe/compute_core/rhs_builder_for_message.sv
 ../v/gbp_pe/compute_core/cavity_builder.sv
 ../v/gbp_pe/compute_core/ldlt_solve_core.sv
+../v/gbp_pe/compute_core/gbp_shared_fp_fabric.sv
 ../v/gbp_pe/compute_core/belief_operand_unpacker.sv
 ../v/gbp_pe/compute_core/belief_solve_adapter.sv
 ../v/gbp_pe/compute_core/belief_result_builder.sv
@@ -70,9 +73,19 @@
 ../v/gbp_pe/compute_core/wb_to_wse_adapter.sv
 ../v/gbp_pe/compute_core/compute_unit_wrapper.sv
 
+../v/gbp_pe/ba_so3_rotation.sv
+../v/gbp_pe/ba_so3_point_jacobian.sv
+../v/gbp_pe/ba_reprojection_jacobian.sv
+../v/gbp_pe/ba_projection.sv
+../v/gbp_pe/ba_huber_variance.sv
+../v/gbp_pe/ba_canonical_builder.sv
+../v/gbp_pe/ba_relinearize_policy.sv
+../v/gbp_pe/ba_linearization_frontend.sv
+
 ../v/gbp_pe/spm_arbiter.sv
 sim/spm_bank_dpi.sv
 ../v/gbp_pe/dma_engine.sv
+../v/gbp_pe/region_transition_dma_scheduler.sv
 ../v/gbp_pe/global_scheduler_dma_v0.sv
 ../v/gbp_pe/global_region_controller_v0.sv
 ../v/gbp_pe/global_region_descriptor_walker_v0.sv

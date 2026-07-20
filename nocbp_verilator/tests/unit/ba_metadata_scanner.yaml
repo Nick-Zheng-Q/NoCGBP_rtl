@@ -1,0 +1,3 @@
+top: ba_metadata_scanner_top
+top_sv: tops/unit/ba_metadata_scanner_top.sv
+rtl_f: tests/unit/ba_metadata_scanner.f

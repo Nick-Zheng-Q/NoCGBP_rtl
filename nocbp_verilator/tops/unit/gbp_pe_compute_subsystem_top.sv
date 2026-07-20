@@ -10,12 +10,18 @@ module gbp_pe_compute_subsystem_top (
     , input logic        cmd_valid_i
     , input logic [gbp_pkg::NODE_ID_W-1:0] cmd_node_id_i
     , input logic        cmd_is_factor_i
+    , input logic        cmd_is_ba_factor_i
     , input logic [gbp_pkg::DOF_W-1:0]     cmd_dof_i
     , input logic [gbp_pkg::ADJ_COUNT_W-1:0] cmd_adj_count_i
     , input logic [gbp_pkg::STATE_WORDS_W-1:0] cmd_state_words_i
     , input logic [gbp_pkg::SPM_ADDR_W-1:0]  cmd_state_base_i
     , input logic [gbp_pkg::MAX_ADJ_COUNT-1:0][gbp_pkg::DOF_W-1:0] cmd_neighbor_dofs_i
     , input logic [gbp_pkg::MAX_ADJ_COUNT-1:0][gbp_pkg::SPM_ADDR_W-1:0] cmd_msg_bases_i
+    , input logic        cmd_stream_messages_i
+    , input logic        stream_msg_valid_i
+    , output logic       stream_msg_ready_o
+    , input logic [gbp_pkg::SPM_ADDR_W-1:0] stream_msg_base_i
+    , input logic [15:0] stream_msg_nbeats_i
     , output logic       cmd_ready_o
 
     // SPM read backpressure
@@ -29,6 +35,7 @@ module gbp_pe_compute_subsystem_top (
     , output logic [gbp_pkg::BEAT_BITS-1:0] spm_backdoor_rd_data_o
 
     // Done / batch done
+    , input logic        done_ready_i
     , output logic       done_valid_o
     , output logic [gbp_pkg::NODE_ID_W-1:0] done_node_id_o
     , output logic       done_is_factor_o
@@ -82,16 +89,23 @@ module gbp_pe_compute_subsystem_top (
   gbp_pe_compute_subsystem u_dut (
     .clk(clk)
     ,.rst_n(rst_n)
+    ,.region_clear_i(1'b0)
     ,.cmd_valid_i(cmd_valid_i)
     ,.cmd_ready_o(cmd_ready_o)
     ,.cmd_node_id_i(cmd_node_id_i)
     ,.cmd_is_factor_i(cmd_is_factor_i)
+    ,.cmd_is_ba_factor_i(cmd_is_ba_factor_i)
     ,.cmd_dof_i(cmd_dof_i)
     ,.cmd_adj_count_i(cmd_adj_count_i)
     ,.cmd_state_words_i(cmd_state_words_i)
     ,.cmd_state_base_i(cmd_state_base_i)
     ,.cmd_neighbor_dofs_i(cmd_neighbor_dofs_i)
     ,.cmd_msg_bases_i(cmd_msg_bases_i)
+    ,.cmd_stream_messages_i(cmd_stream_messages_i)
+    ,.stream_msg_valid_i(stream_msg_valid_i)
+    ,.stream_msg_ready_o(stream_msg_ready_o)
+    ,.stream_msg_base_i(stream_msg_base_i)
+    ,.stream_msg_nbeats_i(stream_msg_nbeats_i)
     ,.ns_valid_i(1'b0)
     ,.ns_ready_o()
     ,.ns_data_i('0)
@@ -110,9 +124,11 @@ module gbp_pe_compute_subsystem_top (
     ,.spm_wr_data_o(spm_wr_data)
     ,.spm_wr_wstrb_o(spm_wr_wstrb)
     ,.done_valid_o(done_valid_o)
+    ,.done_ready_i(done_ready_i)
     ,.done_node_id_o(done_node_id_o)
     ,.done_is_factor_o(done_is_factor_o)
     ,.batch_done_o(batch_done_o)
+    ,.idle_o()
   );
 
   // -------------------------------------------------------------------------

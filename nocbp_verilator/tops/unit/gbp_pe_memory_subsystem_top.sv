@@ -179,6 +179,7 @@ module gbp_pe_memory_subsystem_top (
     ,.wr_addr_i(wr_addr)
     ,.wr_data_i(wr_data)
     ,.wr_wstrb_i(wr_wstrb)
+    ,.writes_idle_o()
   );
 
   // Expose internal bank enables for test observation

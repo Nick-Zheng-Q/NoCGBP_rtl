@@ -44,6 +44,7 @@ module noc_adapter_top (
     , output logic [2:0]  rx_notif_source_y_o
 
     , output logic        rx_fetch_req_valid_o
+    , input  logic        rx_fetch_req_ready_i
     , output logic [12:0] rx_fetch_req_target_node_id_o
     , output logic [12:0] rx_fetch_req_consumer_node_id_o
     , output logic        rx_fetch_req_is_factor_o
@@ -210,7 +211,7 @@ module noc_adapter_top (
     ,.rx_notif_source_y_o(rx_notif_source_y_o)
 
     ,.rx_fetch_req_valid_o(rx_fetch_req_valid_o)
-    ,.rx_fetch_req_ready_i(1'b0)  // not ready by default - tests will pulse when needed
+    ,.rx_fetch_req_ready_i(rx_fetch_req_ready_i)
     ,.rx_fetch_req_target_node_id_o(rx_fetch_req_target_node_id_o)
     ,.rx_fetch_req_consumer_node_id_o(rx_fetch_req_consumer_node_id_o)
     ,.rx_fetch_req_is_factor_o(rx_fetch_req_is_factor_o)

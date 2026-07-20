@@ -1,7 +1,51 @@
 # Global Scheduler & DMA Spec
 
 > 版本：2026-06-11
-> 状态：Draft，V0 decisions updated 2026-06-22
+> 状态：Draft，V0 decisions updated 2026-07-19
+
+## 0. Region transition overlap target
+
+The Region-transition path separates policy from execution:
+
+- The host/image builder decides which next-Region ranges must be preloaded and
+  programs their DRAM/SPM descriptors before the current Region finishes.
+- RTL observes the final node retirement pulse and autonomously starts the
+  matching result-store descriptor. Retirement is later than compute
+  completion: the write stream has been accepted and the completed-node walker
+  has drained every notification. A matched store remains gated until the
+  corresponding PE reports that all accepted SPM writes have reached the SRAM
+  banks. The host does not issue per-node stores at run time.
+- RTL starts a programmed preload only after its destination range's release
+  condition is true. An immediate preload has no dependency; a node-dependent
+  preload waits for that node's notification drain and result store; a
+  Region-dependent preload waits for current-Region quiescence.
+- One existing DMA is retained per 2x2 tile. Store and preload descriptors share
+  it and may be interleaved at descriptor boundaries while GBP compute remains
+  active. There is no second data mover or GBP arithmetic unit.
+- At Region quiescence, each tile drains every programmed store before issuing
+  a Region-triggered preload. This prevents preload from overwriting SPM data
+  before the final value reaches DRAM.
+
+`gbp_pe.sys_done_*` is the retirement interface consumed by transition DMA.
+It is a one-cycle pulse with stable node id/type in that cycle. The earlier
+backpressured `gbp_pe_compute_subsystem.done_*` interface remains internal and
+must not trigger an SPM-to-DRAM store.
+
+`sys_spm_writes_idle_o` closes the final write-buffer visibility gap. The SPM
+write input is decoupled, so `write_stream_engine.done_valid_o` alone only
+proves acceptance into that buffer. Transition DMA may read a matched node only
+after its completion has been seen and this idle signal is high.
+
+The integration wrapper latches `region_final_round` per PE for the current
+Region epoch. A final node may retire in the same cycle that Region completion
+deasserts the live final-round signal, so node-trigger matching uses this
+latched bit. `region_clear` clears the bit before the next epoch.
+
+For the first BA implementation, result stores preserve the complete variable
+record and complete 72-word physical-factor record. The two directed nodes of a
+physical factor share one store descriptor, which becomes ready only after both
+final directed completions. This preserves nonlinear cache, relinearization,
+and damping state across Regions.
 
 ---
 
@@ -165,11 +209,33 @@ V0 使用 4 个 PE 共用 1 个 DMA。DMA 由 Global Scheduler / host-side contr
 ### 3.2 设计约束
 
 - **Scheduler/host-side control 触发**：V0 不让 PE 自己知道 DRAM layout。
-- **AXI 接口**：64-bit AXI4 memory-mapped master。V0 支持 read 和 write，但只允许 one outstanding beat/burst。
+- **AXI 接口**：64-bit AXI4 memory-mapped master。Read 最多允许 16 个
+  outstanding burst；write 允许一个 outstanding burst。
 - **SPM 访问**：直接访问每个 PE 的 SPM DMA client port，不走 NoC。
 - **传输粒度**：descriptor 长度使用 32-bit word count；AXI/SPM 传输使用 64-bit beat；奇数 word 的最后一个 beat 使用 byte strobe。
 - **调度粒度**：V0 一次只执行一个 descriptor；多个 PE 的 descriptor 由 scheduler/host-side control 顺序下发。
-- **不做 overlap**：V0 不做 DMA 和 PE compute overlap，先完成 load → run → dump。
+- **V0 legacy mode**：保留先 load → run → dump 的顺序模式用于回归。
+- **Region transition mode**：允许 RTL 自动 store 和 host-programmed preload
+  在 GBP compute 期间执行；同一 tile 内仍一次只执行一个 descriptor。
+
+### 3.2.1 SPM 到 DRAM burst 规则
+
+- Store 与 load 互斥复用同一个 beat FIFO，不实例化第二套数据缓冲。
+- 一个 store burst 最多包含 8 个 64-bit beat，且不得跨越 64-byte
+  cacheline 边界。
+- SPM `ready` 是上一拍 read request 的 response-valid，而不是当前拍的
+  request-accept。DMA 保存已发地址；未收到 response 时重发该地址，收到
+  response 的同拍可发下一个地址。无争用时，FIFO 填充阶段每拍接收一个
+  beat，且不会重复请求。
+- DMA 在发 AW 前收齐本 burst 的全部 SPM beat；AW payload 在 stall 期间
+  保持稳定。
+- W 按 SPM 地址递增顺序发送，`wlast` 只随本 burst 最后一个 beat 置位；
+  W payload、strobe 和 `wlast` 在 stall 期间保持稳定。
+- descriptor 为奇数个 32-bit word 时，仅整个 descriptor 的最后一个
+  beat 使用低四字节 strobe；其他 beat 使用全字节 strobe。
+- 一个 burst 的 B response 被接受后才可开始下一 burst。descriptor 的
+  最后一个 B response 被接受后才报告完成。
+- Reset 清空 FIFO valid/count、burst fill/send 计数以及 descriptor 状态。
 
 ### 3.3 DMA 请求格式
 
@@ -456,6 +522,16 @@ Current verified behavior:
 - AXI read and SPM write backpressure during load
 - sequential descriptors targeting all 4 PE ports
 
+The DRAM-to-SPM read path groups contiguous 64-bit beats into AXI bursts of up
+to 64 bytes. A burst never crosses a 64-byte cacheline boundary. Up to 16
+ordered read bursts may be outstanding for one descriptor.
+AXI read data is decoupled from the selected PE's SPM write port by an eight-beat
+FIFO; `axi_rready_o` deasserts when that FIFO is full. Responses use one ordered
+AXI ID, so the bridge must return bursts in request order and assert `rlast`
+exactly on the final beat of each accepted burst. An early or missing `rlast`
+terminates the descriptor with `error_o=1`. Descriptor completion is reported
+only after the final accepted read beat has been written to SPM.
+
 Unit tests:
 
 ```sh
@@ -476,13 +552,45 @@ NOCBP_USE_DMA_LOAD=1 NOCBP_USE_DMA_DUMP=1 NOCBP_SYNTHETIC_DATASET=/tmp/line1000_
 
 With `NOCBP_USE_DMA_LOAD=1`, the C++ loader writes a host-side SPM image, packs it into a DRAM BFM, issues DMA load descriptors through `mesh_2x2_gbp_system_top`, and starts PE compute only after DMA completion. The default path still uses direct DPI SPM writes for compatibility.
 
+The same path can use the checked-in Ramulator DDR4-2400 timing model. Ramulator
+controls request completion; the existing testbench DRAM array still supplies
+functional data:
+
+```sh
+NOCBP_USE_DMA_LOAD=1 \
+NOCBP_DMA_RAMULATOR=1 \
+NOCBP_RAMULATOR_CPU_TICKS=1 \
+NOCBP_RAMULATOR_DRAM_TICKS=1 \
+  make -C nocbp_verilator LEVEL=system TEST=mesh_small_gbp_10node \
+  VERILATOR_WARNINGS=none run
+```
+
+On 2026-07-19, the `small_local` load moved 382 32-bit words in 23
+descriptors. Both modes transferred 191 64-bit beats in 44 cacheline-bounded
+bursts.
+
+| Read timing model | DMA load cycles | Factor latency avg | Variable latency avg |
+|---|---:|---:|---:|
+| zero-latency ordered BFM | 428 | 218.20 | 156.40 |
+| Ramulator DDR4, CPU:DRAM 1:1 | 1000 | 218.20 | 156.40 |
+
+Ramulator added 572 cold-load cycles (2.34x load time). The 44 completion
+latencies averaged 29.34 system cycles; there were no rejected requests, and
+the ordered response head waited for 582 cycles. GBP compute latency was
+unchanged after the image became resident. Charge this cost to region reload or
+migration, not to every resident node execution.
+
 With `NOCBP_USE_DMA_DUMP=1`, the testbench issues SPM → DRAM descriptors after compute and verifies the DRAM BFM contents against the final SPM contents. The C++ path now checks both directions at the system top.
 
 The system test does not dump one large min-to-max SPM span. It builds descriptor ranges from explicit loader sections for dataset loads.  For the current dim=1 synthetic datasets, the loader places variable state, factor state, variable adjacency, and factor adjacency in compact per-PE sections, so DMA load uses a small number of long descriptors instead of many small sparse descriptors. Current observed examples:
 
-- small local 10-node test: load 23 descriptors / 182 words / 296 cycles; dump 23 descriptors / 192 words / 599 cycles.
-- line1000 1D one iteration: load 12 descriptors / 75930 words / 113920 cycles through the shared DMA path.
-- lattice1000 1D one iteration: load 12 descriptors / 140422 words / 210658 cycles through the shared DMA path.
+- small local 10-node test: load 23 descriptors / 382 words / 428 cycles.
+- Historical pre-burst V0 line1000: 12 descriptors / 75930 words / 113920 cycles.
+- Historical pre-burst V0 lattice1000: 12 descriptors / 140422 words / 210658 cycles.
+
+The line1000 and lattice1000 cycle counts predate the burst/outstanding read
+path and are retained only as old baselines; they require remeasurement before
+being used as current performance numbers.
 
 SPM -> DRAM dump remains available for functional checking, but the current synthetic-dataset flow does not need to dump results back before subgraph scheduling is implemented.
 

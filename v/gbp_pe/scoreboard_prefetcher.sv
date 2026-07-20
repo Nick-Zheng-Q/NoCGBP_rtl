@@ -8,7 +8,7 @@ module scoreboard_prefetcher
     parameter int NODE_ID_W       = gbp_pkg::NODE_ID_W
     , parameter int X_CORD_W      = gbp_pkg::X_CORD_W
     , parameter int Y_CORD_W      = gbp_pkg::Y_CORD_W
-    , parameter int ADJ_COUNT_W   = gbp_pkg::ADJ_COUNT_W
+    , parameter int ADJ_COUNT_W   = gbp_pkg::NODE_ADJ_COUNT_W
     , parameter int DOF_W         = gbp_pkg::DOF_W
     , parameter int TXN_ID_W      = gbp_pkg::TXN_ID_W
     , parameter int STATE_WORDS_W = gbp_pkg::STATE_WORDS_W
@@ -18,6 +18,8 @@ module scoreboard_prefetcher
     , parameter int STAGING_ENTRIES = gbp_pkg::STAGING_ENTRIES
     , parameter int STAGING_ENTRY_WORDS = gbp_pkg::STAGING_ENTRY_WORDS
     , parameter int STAGING_ENTRY_ID_W = gbp_pkg::STAGING_ENTRY_ID_W
+    , parameter bit REMOTE_MESSAGE_HANDSHAKE = 1'b0
+    , parameter int MAX_OUTSTANDING = 8
 ) (
     input  logic clk_i
     , input  logic rst_n_i
@@ -37,8 +39,10 @@ module scoreboard_prefetcher
     , output logic [X_CORD_W-1:0]  fetch_req_target_x_o
     , output logic [Y_CORD_W-1:0]  fetch_req_target_y_o
     , output logic [TXN_ID_W-1:0]  fetch_req_txn_id_o
+    , output logic                 fetch_req_ba_snapshot_o
 
     , input  logic                 complete_valid_i
+    , output logic                 complete_ready_o
     , input  logic [TXN_ID_W-1:0]  complete_txn_id_i
     , input  logic [NODE_ID_W-1:0] complete_node_id_i
     , input  logic [NODE_ID_W-1:0] complete_consumer_node_id_i
@@ -62,11 +66,18 @@ module scoreboard_prefetcher
     , input  logic [DOF_W-1:0]       adj_neighbor_dof_i
     , input  logic [NODE_ID_W-1:0] adj_current_node_id_i
     , input  logic                 adj_current_is_factor_i
+    , input  logic                 adj_current_is_ba_factor_i
 
     , output logic                 remote_base_valid_o
     , output logic [NODE_ID_W-1:0] remote_base_consumer_node_id_o
     , output logic [ADJ_COUNT_W-1:0] remote_base_edge_idx_o
     , output logic [SPM_ADDR_W-1:0] remote_base_addr_o
+
+    , output logic                 remote_message_valid_o
+    , input  logic                 remote_message_ready_i
+    , output logic [NODE_ID_W-1:0] remote_message_consumer_node_id_o
+    , output logic [ADJ_COUNT_W-1:0] remote_message_edge_idx_o
+    , output logic [SPM_ADDR_W-1:0] remote_message_base_addr_o
 
     , input  logic                 reset_valid_i
     , input  logic [NODE_ID_W-1:0] reset_node_id_i
@@ -91,9 +102,12 @@ module scoreboard_prefetcher
     logic [X_CORD_W-1:0]          target_x;
     logic [Y_CORD_W-1:0]          target_y;
     logic [TXN_ID_W-1:0]          txn_id;
+    logic                         ba_snapshot;
   } fetch_desc_t;
 
   fetch_desc_t fetch_fifo [SCOREBOARD_DEPTH];
+  logic [SCOREBOARD_DEPTH-1:0][ADJ_COUNT_W-1:0] fetch_edge_fifo_r;
+  logic [SCOREBOARD_DEPTH-1:0][SPM_ADDR_W-1:0] fetch_offset_fifo_r;
 
   logic [TXN_ID_W-1:0] fifo_wr_ptr_r;
   logic [TXN_ID_W-1:0] fifo_rd_ptr_r;
@@ -131,16 +145,34 @@ module scoreboard_prefetcher
   logic [DOF_W-1:0]       adj_neighbor_dof_r;
   logic [NODE_ID_W-1:0] adj_current_node_id_r;
   logic                 adj_current_is_factor_r;
+  logic                 adj_current_is_ba_factor_r;
 
   logic fetch_pending_r;
   logic fetch_reserve_valid_r;
   logic fetch_reserved_r;
   fetch_desc_t fetch_pending_desc_r;
+  logic [ADJ_COUNT_W-1:0] fetch_pending_edge_idx_r;
+  logic [SPM_ADDR_W-1:0] fetch_pending_offset_r;
 
   logic remote_base_valid_r;
   logic [NODE_ID_W-1:0] remote_base_consumer_node_id_r;
   logic [ADJ_COUNT_W-1:0] remote_base_edge_idx_r;
   logic [SPM_ADDR_W-1:0] remote_base_addr_r;
+
+  logic remote_message_valid_r;
+  logic [NODE_ID_W-1:0] remote_message_consumer_node_id_r;
+  logic [ADJ_COUNT_W-1:0] remote_message_edge_idx_r;
+  logic [SPM_ADDR_W-1:0] remote_message_base_addr_r;
+  logic [SCOREBOARD_DEPTH-1:0] inflight_valid_r;
+  fetch_desc_t inflight_desc_r [SCOREBOARD_DEPTH];
+  logic [SCOREBOARD_DEPTH-1:0][ADJ_COUNT_W-1:0] inflight_edge_idx_r;
+  logic [SCOREBOARD_DEPTH-1:0][SPM_ADDR_W-1:0] inflight_offset_r;
+
+  logic issue_found;
+  logic [TXN_ID_W-1:0] issue_offset;
+  fetch_desc_t issue_desc;
+  logic [ADJ_COUNT_W-1:0] issue_edge_idx;
+  logic [SPM_ADDR_W-1:0] issue_offset_words;
 
   wire [$clog2(SCOREBOARD_DEPTH):0] total_used_w = fifo_count_r + in_flight_count_r;
   wire fifo_full_w = (total_used_w >= SCOREBOARD_DEPTH[$clog2(SCOREBOARD_DEPTH):0]);
@@ -151,7 +183,10 @@ module scoreboard_prefetcher
                      && (adj_ctx_found || ctx_free_found);
   wire reserve_accept_w = fetch_reserve_valid_r && staging_reserve_ready_i;
   wire fetch_accept_w = fetch_pending_r && fetch_reserved_r && fetch_req_ready_i;
-  wire complete_process_w = complete_buf_valid_r;
+  wire remote_message_accept_w = remote_message_valid_r
+                              && (!REMOTE_MESSAGE_HANDSHAKE || remote_message_ready_i);
+  wire complete_process_w = complete_buf_valid_r
+                         && (!REMOTE_MESSAGE_HANDSHAKE || !remote_message_valid_r);
 
   always_comb begin
     adj_ctx_found = 1'b0;
@@ -170,14 +205,54 @@ module scoreboard_prefetcher
         ctx_free_idx = FETCH_CONTEXT_W'(i);
       end
       if (!complete_ctx_found && complete_buf_valid_r && ctx_valid_r[i]
-          && (ctx_node_id_r[i] == complete_consumer_node_id_r)) begin
+          && inflight_valid_r[complete_txn_id_r]
+          && (ctx_node_id_r[i] == inflight_desc_r[complete_txn_id_r].consumer_node)) begin
         complete_ctx_found = 1'b1;
         complete_ctx_idx = FETCH_CONTEXT_W'(i);
       end
     end
   end
 
+  // Select the oldest request whose physical staging slot and remote source are
+  // both free.  The per-source limit bounds pressure on the producer request
+  // FIFO and preserves its serialized META/DATA/DONE response contract.
+  // Requests skipped for either reason retain their relative order.
+  always_comb begin
+    issue_found = 1'b0;
+    issue_offset = '0;
+    issue_desc = '0;
+    issue_edge_idx = '0;
+    issue_offset_words = '0;
+    for (int q = 0; q < SCOREBOARD_DEPTH; q++) begin
+      logic [TXN_ID_W-1:0] q_idx;
+      logic q_slot_busy;
+      logic q_source_busy;
+      q_idx = fifo_rd_ptr_r + TXN_ID_W'(q);
+      q_slot_busy = 1'b0;
+      q_source_busy = 1'b0;
+      for (int t = 0; t < SCOREBOARD_DEPTH; t++) begin
+        if (inflight_valid_r[t]) begin
+          if (inflight_desc_r[t].txn_id[STAGING_ENTRY_ID_W-1:0]
+              == fetch_fifo[q_idx].txn_id[STAGING_ENTRY_ID_W-1:0])
+            q_slot_busy = 1'b1;
+          if ((inflight_desc_r[t].target_x == fetch_fifo[q_idx].target_x)
+              && (inflight_desc_r[t].target_y == fetch_fifo[q_idx].target_y))
+            q_source_busy = 1'b1;
+        end
+      end
+      if (!issue_found && (q < fifo_count_r) && !q_slot_busy
+          && !q_source_busy) begin
+        issue_found = 1'b1;
+        issue_offset = TXN_ID_W'(q);
+        issue_desc = fetch_fifo[q_idx];
+        issue_edge_idx = fetch_edge_fifo_r[q_idx];
+        issue_offset_words = fetch_offset_fifo_r[q_idx];
+      end
+    end
+  end
+
   assign rx_notif_ready_o = 1'b1;
+  assign complete_ready_o = !complete_buf_valid_r || complete_process_w;
   assign scoreboard_occupancy_o = in_flight_count_r;
   assign scoreboard_full_o = fifo_full_w;
 
@@ -188,21 +263,28 @@ module scoreboard_prefetcher
   assign fetch_req_target_x_o = fetch_pending_desc_r.target_x;
   assign fetch_req_target_y_o = fetch_pending_desc_r.target_y;
   assign fetch_req_txn_id_o = fetch_pending_desc_r.txn_id;
+  assign fetch_req_ba_snapshot_o = fetch_pending_desc_r.ba_snapshot;
 
   assign staging_reserve_valid_o = fetch_reserve_valid_r;
   assign staging_reserve_words_o = STATE_WORDS_W'(STAGING_ENTRY_WORDS);
   assign staging_reserve_txn_id_o = fetch_pending_desc_r.txn_id;
-  assign staging_reserve_base_o = gbp_pkg::SPM_ADDR_W'(gbp_pkg::STAGING_BASE_WORD)
-                                + (SPM_ADDR_W'(fetch_pending_desc_r.txn_id) * SPM_ADDR_W'(STAGING_ENTRY_WORDS));
+  assign staging_reserve_base_o = staging_base_for_txn(fetch_pending_desc_r.txn_id);
 
   assign remote_base_valid_o = remote_base_valid_r;
   assign remote_base_consumer_node_id_o = remote_base_consumer_node_id_r;
   assign remote_base_edge_idx_o = remote_base_edge_idx_r;
   assign remote_base_addr_o = remote_base_addr_r;
+  assign remote_message_valid_o = remote_message_valid_r;
+  assign remote_message_consumer_node_id_o = remote_message_consumer_node_id_r;
+  assign remote_message_edge_idx_o = remote_message_edge_idx_r;
+  assign remote_message_base_addr_o = remote_message_base_addr_r;
 
   assign node_ready_o = node_ready_r;
 
-  assign adj_ready_o = !adj_buf_valid_r;
+  // The one-entry input buffer may be refilled in the same cycle its current
+  // entry is consumed.  This removes the former bubble between adjacency
+  // records while preserving backpressure when processing is blocked.
+  assign adj_ready_o = !adj_buf_valid_r || adj_process_w;
 
   function automatic [SPM_ADDR_W-1:0] compact_words_for_dof(input logic [DOF_W-1:0] dof);
     case (dof)
@@ -212,13 +294,21 @@ module scoreboard_prefetcher
     endcase
   endfunction
 
+  function automatic [SPM_ADDR_W-1:0] staging_base_for_txn(
+      input logic [TXN_ID_W-1:0] txn_id);
+    staging_base_for_txn = gbp_pkg::SPM_ADDR_W'(gbp_pkg::STAGING_BASE_WORD)
+        + (SPM_ADDR_W'(txn_id[STAGING_ENTRY_ID_W-1:0])
+           * SPM_ADDR_W'(STAGING_ENTRY_WORDS));
+  endfunction
+
   function automatic fetch_desc_t make_desc(
     input logic [NODE_ID_W-1:0] target_node,
     input logic [NODE_ID_W-1:0] consumer_node,
     input logic source_is_factor,
     input logic [X_CORD_W-1:0] target_x,
     input logic [Y_CORD_W-1:0] target_y,
-    input logic [TXN_ID_W-1:0] txn_id
+    input logic [TXN_ID_W-1:0] txn_id,
+    input logic ba_snapshot
   );
     fetch_desc_t d;
     d.target_node = target_node;
@@ -227,6 +317,7 @@ module scoreboard_prefetcher
     d.target_x = target_x;
     d.target_y = target_y;
     d.txn_id = txn_id;
+    d.ba_snapshot = ba_snapshot;
     return d;
   endfunction
 
@@ -257,16 +348,29 @@ module scoreboard_prefetcher
       adj_neighbor_dof_r <= '0;
       adj_current_node_id_r <= '0;
       adj_current_is_factor_r <= 1'b0;
+      adj_current_is_ba_factor_r <= 1'b0;
       fetch_pending_r <= 1'b0;
       fetch_reserve_valid_r <= 1'b0;
       fetch_reserved_r <= 1'b0;
       fetch_pending_desc_r <= '0;
+      fetch_pending_edge_idx_r <= '0;
+      fetch_pending_offset_r <= '0;
       remote_base_valid_r <= 1'b0;
       remote_base_consumer_node_id_r <= '0;
       remote_base_edge_idx_r <= '0;
       remote_base_addr_r <= '0;
+      remote_message_valid_r <= 1'b0;
+      remote_message_consumer_node_id_r <= '0;
+      remote_message_edge_idx_r <= '0;
+      remote_message_base_addr_r <= '0;
+      inflight_valid_r <= '0;
+      inflight_edge_idx_r <= '0;
+      inflight_offset_r <= '0;
       for (int i = 0; i < SCOREBOARD_DEPTH; i++) begin
         fetch_fifo[i] <= '0;
+        inflight_desc_r[i] <= '0;
+        fetch_edge_fifo_r[i] <= '0;
+        fetch_offset_fifo_r[i] <= '0;
       end
     end else begin
       logic [$clog2(SCOREBOARD_DEPTH):0] fifo_count_next;
@@ -274,6 +378,7 @@ module scoreboard_prefetcher
       logic [FETCH_CONTEXT_W-1:0] use_ctx_idx;
       logic [PENDING_W-1:0] pending_after_complete;
       logic source_is_factor_w;
+      logic ba_snapshot_w;
       logic [SPM_ADDR_W-1:0] entry_base_w;
       logic [SPM_ADDR_W-1:0] source_offset_w;
 
@@ -281,7 +386,13 @@ module scoreboard_prefetcher
       in_flight_count_next = in_flight_count_r;
       use_ctx_idx = adj_ctx_found ? adj_ctx_idx : ctx_free_idx;
       source_is_factor_w = !adj_current_is_factor_r;
+      ba_snapshot_w = 1'b0;
+      if (adj_current_is_ba_factor_r) ba_snapshot_w = 1'b1;
       remote_base_valid_r <= 1'b0;
+
+      if (REMOTE_MESSAGE_HANDSHAKE && remote_message_accept_w) begin
+        remote_message_valid_r <= 1'b0;
+      end
 
       if (clear_staging_i) begin
         fifo_wr_ptr_r <= '0;
@@ -294,10 +405,14 @@ module scoreboard_prefetcher
         fetch_reserve_valid_r <= 1'b0;
         fetch_reserved_r <= 1'b0;
         fetch_pending_desc_r <= '0;
+        fetch_pending_edge_idx_r <= '0;
+        fetch_pending_offset_r <= '0;
         ctx_valid_r <= '0;
         ctx_adj_done_r <= '0;
         ctx_pending_r <= '0;
         complete_buf_valid_r <= 1'b0;
+        remote_message_valid_r <= 1'b0;
+        inflight_valid_r <= '0;
       end else begin
         if (adj_process_w) begin
           adj_buf_valid_r <= 1'b0;
@@ -316,15 +431,20 @@ module scoreboard_prefetcher
                                                    source_is_factor_w,
                                                    adj_neighbor_x_r,
                                                    adj_neighbor_y_r,
-                                                   next_txn_id_r);
+                                                   next_txn_id_r,
+                                                   ba_snapshot_w);
+            fetch_edge_fifo_r[fifo_wr_ptr_r] <= adj_edge_idx_r;
+            fetch_offset_fifo_r[fifo_wr_ptr_r] <= ba_snapshot_w ? '0
+                                                 : SPM_ADDR_W'(adj_msg_slot_r)
+                                                   * compact_words_for_dof(adj_neighbor_dof_r);
             fifo_wr_ptr_r <= fifo_wr_ptr_r + 1'b1;
             fifo_count_next = fifo_count_next + 1'b1;
             next_txn_id_r <= next_txn_id_r + 1'b1;
             ctx_pending_r[use_ctx_idx] <= ctx_pending_r[use_ctx_idx] + PENDING_W'(1);
 
-            entry_base_w = gbp_pkg::SPM_ADDR_W'(gbp_pkg::STAGING_BASE_WORD)
-                         + (SPM_ADDR_W'(next_txn_id_r) * SPM_ADDR_W'(STAGING_ENTRY_WORDS));
-            source_offset_w = SPM_ADDR_W'(adj_msg_slot_r) * compact_words_for_dof(adj_neighbor_dof_r);
+            entry_base_w = staging_base_for_txn(next_txn_id_r);
+            source_offset_w = ba_snapshot_w ? '0
+                            : SPM_ADDR_W'(adj_msg_slot_r) * compact_words_for_dof(adj_neighbor_dof_r);
             remote_base_valid_r <= 1'b1;
             remote_base_consumer_node_id_r <= adj_current_node_id_r;
             remote_base_edge_idx_r <= adj_edge_idx_r;
@@ -350,27 +470,59 @@ module scoreboard_prefetcher
           fetch_reserve_valid_r <= 1'b0;
           fetch_reserved_r <= 1'b0;
           in_flight_count_next = in_flight_count_next + 1'b1;
+          inflight_valid_r[fetch_pending_desc_r.txn_id] <= 1'b1;
+          inflight_desc_r[fetch_pending_desc_r.txn_id] <= fetch_pending_desc_r;
+          inflight_edge_idx_r[fetch_pending_desc_r.txn_id] <= fetch_pending_edge_idx_r;
+          inflight_offset_r[fetch_pending_desc_r.txn_id] <= fetch_pending_offset_r;
         end
 
-        if (!fetch_pending_r && !fifo_empty_w && (in_flight_count_next == '0) && !staging_batch_closed_i) begin
-          fetch_pending_desc_r <= fetch_fifo[fifo_rd_ptr_r];
+        if (!fetch_pending_r && !fifo_empty_w
+            && (in_flight_count_next < MAX_OUTSTANDING)
+            && issue_found
+            && !staging_batch_closed_i
+            && (!REMOTE_MESSAGE_HANDSHAKE
+                || (!complete_buf_valid_r && !remote_message_valid_r))) begin
+          fetch_pending_desc_r <= issue_desc;
+          fetch_pending_edge_idx_r <= issue_edge_idx;
+          fetch_pending_offset_r <= issue_offset_words;
           fetch_pending_r <= 1'b1;
           fetch_reserve_valid_r <= 1'b1;
           fetch_reserved_r <= 1'b0;
+          // Close the selected hole while preserving pending request order.
+          for (int q = 1; q < SCOREBOARD_DEPTH; q++) begin
+            if (q <= issue_offset) begin
+              fetch_fifo[fifo_rd_ptr_r + TXN_ID_W'(q)]
+                  <= fetch_fifo[fifo_rd_ptr_r + TXN_ID_W'(q - 1)];
+              fetch_edge_fifo_r[fifo_rd_ptr_r + TXN_ID_W'(q)]
+                  <= fetch_edge_fifo_r[fifo_rd_ptr_r + TXN_ID_W'(q - 1)];
+              fetch_offset_fifo_r[fifo_rd_ptr_r + TXN_ID_W'(q)]
+                  <= fetch_offset_fifo_r[fifo_rd_ptr_r + TXN_ID_W'(q - 1)];
+            end
+          end
           fifo_rd_ptr_r <= fifo_rd_ptr_r + 1'b1;
           fifo_count_next = fifo_count_next - 1'b1;
         end
 
         if (complete_process_w) begin
-          if (in_flight_count_next > 0) begin
-            in_flight_count_next = in_flight_count_next - 1'b1;
-          end
-          if (complete_ctx_found && (ctx_pending_r[complete_ctx_idx] > 0)) begin
-            pending_after_complete = ctx_pending_r[complete_ctx_idx] - PENDING_W'(1);
-            ctx_pending_r[complete_ctx_idx] <= pending_after_complete;
-            if (ctx_adj_done_r[complete_ctx_idx] && (pending_after_complete == '0)) begin
-              node_ready_r[ctx_node_id_r[complete_ctx_idx]] <= 1'b1;
-              ctx_valid_r[complete_ctx_idx] <= 1'b0;
+          if (inflight_valid_r[complete_txn_id_r]) begin
+            if (in_flight_count_next > 0) begin
+              in_flight_count_next = in_flight_count_next - 1'b1;
+            end
+            inflight_valid_r[complete_txn_id_r] <= 1'b0;
+            if (complete_ctx_found && (ctx_pending_r[complete_ctx_idx] > 0)) begin
+              pending_after_complete = ctx_pending_r[complete_ctx_idx] - PENDING_W'(1);
+              ctx_pending_r[complete_ctx_idx] <= pending_after_complete;
+              if (ctx_adj_done_r[complete_ctx_idx] && (pending_after_complete == '0)) begin
+                node_ready_r[ctx_node_id_r[complete_ctx_idx]] <= 1'b1;
+                ctx_valid_r[complete_ctx_idx] <= 1'b0;
+              end
+            end
+            if (REMOTE_MESSAGE_HANDSHAKE) begin
+              remote_message_valid_r <= 1'b1;
+              remote_message_consumer_node_id_r <= inflight_desc_r[complete_txn_id_r].consumer_node;
+              remote_message_edge_idx_r <= inflight_edge_idx_r[complete_txn_id_r];
+              remote_message_base_addr_r <= staging_base_for_txn(complete_txn_id_r)
+                                          + inflight_offset_r[complete_txn_id_r];
             end
           end
         end
@@ -395,7 +547,7 @@ module scoreboard_prefetcher
           complete_buf_valid_r <= 1'b0;
         end
 
-        if (complete_valid_i) begin
+        if (complete_valid_i && complete_ready_o) begin
           complete_buf_valid_r <= 1'b1;
           complete_txn_id_r <= complete_txn_id_i;
           complete_node_id_r <= complete_node_id_i;
@@ -414,6 +566,7 @@ module scoreboard_prefetcher
           adj_neighbor_dof_r <= adj_neighbor_dof_i;
           adj_current_node_id_r <= adj_current_node_id_i;
           adj_current_is_factor_r <= adj_current_is_factor_i;
+          adj_current_is_ba_factor_r <= adj_current_is_ba_factor_i;
         end
       end
 

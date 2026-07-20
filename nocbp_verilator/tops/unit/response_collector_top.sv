@@ -33,6 +33,8 @@ module response_collector_top (
     // STAGING reservation
     , input  logic        staging_reserve_valid_i
     , input  logic [3:0]  staging_reserve_words_i
+    , input  logic [5:0]  staging_reserve_txn_id_i
+    , input  logic [15:0] staging_reserve_base_i
     , output logic        staging_reserve_ready_o
 
     // Batch control
@@ -41,6 +43,7 @@ module response_collector_top (
 
     // Completion
     , output logic        complete_valid_o
+    , input  logic        complete_ready_i
     , output logic [5:0]  complete_txn_id_o
     , output logic [12:0] complete_node_id_o
     , output logic [12:0] complete_consumer_node_id_o
@@ -70,16 +73,20 @@ module response_collector_top (
     ,.staging_wr_ready_i(staging_wr_ready_i)
     ,.staging_wr_addr_o(staging_wr_addr_o)
     ,.staging_wr_data_o(staging_wr_data_o)
+    ,.staging_wr_wstrb_o()
     ,.remote_valid_o(remote_valid_o)
     ,.remote_ready_i(remote_ready_i)
     ,.remote_data_o(remote_data_o)
     ,.remote_last_o(remote_last_o)
     ,.staging_reserve_valid_i(staging_reserve_valid_i)
     ,.staging_reserve_words_i(staging_reserve_words_i)
+    ,.staging_reserve_txn_id_i(staging_reserve_txn_id_i)
+    ,.staging_reserve_base_i(staging_reserve_base_i)
     ,.staging_reserve_ready_o(staging_reserve_ready_o)
     ,.staging_batch_closed_o(staging_batch_closed_o)
     ,.staging_batch_done_i(staging_batch_done_i)
     ,.complete_valid_o(complete_valid_o)
+    ,.complete_ready_i(complete_ready_i)
     ,.complete_txn_id_o(complete_txn_id_o)
     ,.complete_node_id_o(complete_node_id_o)
     ,.complete_consumer_node_id_o(complete_consumer_node_id_o)

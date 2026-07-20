@@ -357,6 +357,49 @@ static void test_belief_scalar_degree2(Vgbp_compute_core_top* d) {
 }
 
 // ============================================================
+// A high-degree belief must be represented as a stream, not as one descriptor
+// or one storage slot per neighbor.  This drives all 2047 scalar messages
+// through the core's ordinary operand channel.
+static void test_belief_scalar_degree2047(Vgbp_compute_core_top* d) {
+  constexpr uint16_t kDegree = 2047;
+  std::printf("\n=== OP_BELIEF scalar degree=%u streamed ===\n", kDegree);
+  reset(d);
+  d->rsp_ready_i = 0;
+
+  issue_cmd(d, OP_BELIEF, FACTOR_SCALAR, DIM_1, DIM_1, 0,
+            0xB2FF, 0x22FF, 0.0f, 0.0f, 1e-12f, 0, kDegree);
+
+  uint32_t prior[16] = {0};
+  prior[0] = f2u(1.0f);
+  prior[1] = f2u(1.0f);
+  prior[2] = f2u(0.0f);
+  send_operand_beat(d, OST_BELIEF_PRIOR, prior, 1, 0xB2FF, 0);
+
+  uint32_t msg[16] = {0};
+  msg[0] = f2u(1.0f);
+  msg[1] = f2u(1.0f);
+  for (uint16_t i = 0; i < kDegree; ++i)
+    send_operand_beat(d, OST_BELIEF_MSG, msg, i + 1 == kDegree,
+                      0xB2FF, i);
+
+  bool ok = wait_rsp(d, 200000);
+  check(ok, "belief degree2047: rsp_valid_o");
+  if (!ok) return;
+  check(d->rsp_fail_o == 0, "belief degree2047: fail=0");
+  check(d->rsp_stream_error_o == 0, "belief degree2047: stream_error=0");
+  check(d->rsp_degree_mismatch_o == 0, "belief degree2047: degree_mismatch=0");
+  float eta = u2f(d->rsp_bel_eta_flat_o[0]);
+  float L = u2f(d->rsp_bel_L_flat_o[0]);
+  float mu = u2f(d->rsp_bel_mu_flat_o[0]);
+  check(std::fabs(eta - float(kDegree + 1)) < 0.5f,
+        "belief degree2047: accumulated eta");
+  check(std::fabs(L - float(kDegree + 1)) < 0.5f,
+        "belief degree2047: accumulated lambda");
+  check(std::fabs(mu - 1.0f) < 0.01f, "belief degree2047: mu=1");
+  consume_rsp(d);
+}
+
+// ============================================================
 static void test_illegal_cmd(Vgbp_compute_core_top* d) {
   std::printf("\n=== illegal command ===\n");
   reset(d);
@@ -757,6 +800,63 @@ static void test_belief_degree_mismatch(Vgbp_compute_core_top* d) {
 }
 
 // ============================================================
+// Exercise the two legal FACTOR_BA dimension directions through the full
+// operand window, cavity solve, Schur, and damping path.  The cross block is
+// rectangular (not merely a symmetric 3x3/6x6 compatibility case).
+static void test_msg_ba_asymmetric(Vgbp_compute_core_top* d, int dim_i, int dim_o,
+                                   int direction, uint32_t op_id) {
+  std::printf("\n=== OP_MSG_F2V BA %d->%d ===\n", dim_i, dim_o);
+  reset(d);
+  d->rsp_ready_i = 0;
+  profile_start();
+  issue_cmd(d, OP_MSG_F2V, FACTOR_BA,
+            dim_i == 6 ? DIM_6 : DIM_3, dim_o == 6 ? DIM_6 : DIM_3,
+            direction, op_id, 0x7000, 0.0f, 0.0f, 1e-12f, 0, 0);
+
+  auto packed_identity = [](int dim) {
+    std::vector<uint32_t> values;
+    for (int row = 0; row < dim; ++row)
+      for (int col = row; col < dim; ++col)
+        values.push_back(f2u(row == col ? 1.0f : 0.0f));
+    return values;
+  };
+  std::vector<uint32_t> stat;
+  for (int i = 0; i < dim_i; ++i) stat.push_back(f2u(i == 0 ? 1.0f : 0.0f));
+  auto target_i = packed_identity(dim_i);
+  stat.insert(stat.end(), target_i.begin(), target_i.end());
+  for (int row = 0; row < dim_i; ++row)
+    for (int col = 0; col < dim_o; ++col)
+      stat.push_back(f2u(row == col ? 0.5f : 0.0f));
+  for (int i = 0; i < dim_i + dim_i * (dim_i + 1) / 2; ++i) stat.push_back(f2u(0.0f));
+  send_operand_stream(d, OST_MSG_STATIC, stat, op_id);
+
+  std::vector<uint32_t> cavity;
+  for (int i = 0; i < dim_o; ++i) cavity.push_back(f2u(float(i + 1)));
+  auto cavity_i = packed_identity(dim_o);
+  cavity.insert(cavity.end(), cavity_i.begin(), cavity_i.end());
+  std::vector<uint32_t> zero(cavity.size(), f2u(0.0f));
+  // cavity = factor + belief - old = identity precision with the chosen eta.
+  send_operand_stream(d, OST_CAV_FACTOR_O, zero, op_id);
+  send_operand_stream(d, OST_CAV_BELIEF_O, cavity, op_id);
+  send_operand_stream(d, OST_CAV_OLD_TO_O, zero, op_id);
+
+  bool ok = wait_rsp(d, 10000);
+  profile_stop();
+  profile_print(dim_i == 6 ? "ba_msg_6_to_3" : "ba_msg_3_to_6");
+  check(ok, "BA asymmetric: rsp_valid_o");
+  if (!ok) return;
+  check(d->rsp_fail_o == 0, "BA asymmetric: fail=0");
+  check(d->rsp_stream_error_o == 0, "BA asymmetric: stream_error=0");
+  check(d->rsp_msg_dim_o == (dim_i == 6 ? DIM_6 : DIM_3), "BA asymmetric: produced dim");
+  for (int i = 0; i < dim_i; ++i) {
+    float expected = i == 0 ? 0.5f : (i < dim_o ? -0.5f * float(i + 1) : 0.0f);
+    float actual = u2f(d->rsp_msg_eta_flat_o[i]);
+    check(std::fabs(actual - expected) < 0.08f, "BA asymmetric: Schur eta");
+  }
+  consume_rsp(d);
+}
+
+// ============================================================
 int run_test(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
   auto* dut = new Vgbp_compute_core_top;
@@ -768,6 +868,7 @@ int run_test(int argc, char** argv) {
   test_msg_scalar(dut);
   test_belief_scalar(dut);
   test_belief_scalar_degree2(dut);
+  test_belief_scalar_degree2047(dut);
   test_illegal_cmd(dut);
   test_stream_error_msg(dut);
   test_pivot_fail_msg(dut);
@@ -777,6 +878,8 @@ int run_test(int argc, char** argv) {
   test_msg_6x6_identity_perf(dut);
   test_msg_damped(dut);
   test_belief_degree_mismatch(dut);
+  test_msg_ba_asymmetric(dut, 6, 3, 0, 0xBA63);
+  test_msg_ba_asymmetric(dut, 3, 6, 1, 0xBA36);
 
   std::printf("\n========================================\n");
   std::printf("Test Summary: %d tests, %d errors\n", test_count, error_count);

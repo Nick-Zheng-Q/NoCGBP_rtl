@@ -54,6 +54,7 @@ module write_stream_engine
   // Signals declared before the sequential control block because DC requires
   // declarations before use.
   logic [WORDS_PER_BEAT-1:0][FP32_W-1:0] beat_assembler_r;
+  logic [BEAT_BYTES-1:0]                 beat_wstrb_r;
   logic [WORD_IDX_W-1:0]                 word_idx_r;
   logic [15:0]                           word_cnt_r;
   logic                                  beat_full;
@@ -108,19 +109,28 @@ module write_stream_engine
       word_idx_r   <= '0;
       word_cnt_r   <= '0;
       beat_assembler_r <= '0;
+      beat_wstrb_r <= '0;
     end else begin
       if (desc_valid_i && desc_ready_o && !(word_valid_i && word_ready_o)) begin
-        word_idx_r   <= '0;
+        // A descriptor may begin on either 32-bit half of an SPM beat.
+        // Start the assembler on that lane and use byte enables to preserve
+        // the untouched half of the first and last beat.
+        word_idx_r   <= desc_base_addr_i[BEAT_ADDR_SHIFT-1:0];
         word_cnt_r   <= '0;
         beat_assembler_r <= '0;
+        beat_wstrb_r <= '0;
       end
       if (word_valid_i && word_ready_o) begin
         beat_assembler_r[word_idx_r] <= word_data_i;
+        beat_wstrb_r[word_idx_r*WORD_BYTES +: WORD_BYTES] <= {WORD_BYTES{1'b1}};
         word_idx_r <= word_idx_r + 1'b1;
         word_cnt_r <= word_cnt_r + 16'd1;
         if (word_idx_r == WORDS_PER_BEAT[WORD_IDX_W-1:0] - 1'b1) begin
           word_idx_r <= '0;
         end
+      end
+      if (spm_wr_valid_o && spm_wr_ready_i) begin
+        beat_wstrb_r <= '0;
       end
     end
   end
@@ -165,8 +175,9 @@ module write_stream_engine
   // a stale combinational word_count_i in the same cycle that the
   // descriptor is accepted.
   assign agu_start      = desc_valid_i && desc_ready_o;
-  assign agu_base_addr  = desc_base_addr_i >> BEAT_ADDR_SHIFT;
-  assign agu_beat_count = (desc_count_r + WORDS_PER_BEAT[15:0] - 16'd1) >> BEAT_ADDR_SHIFT;
+  assign agu_base_addr  = desc_base_r >> BEAT_ADDR_SHIFT;
+  assign agu_beat_count = (desc_count_r + desc_base_r[BEAT_ADDR_SHIFT-1:0]
+                          + WORDS_PER_BEAT[15:0] - 16'd1) >> BEAT_ADDR_SHIFT;
 
   always_ff @(posedge clk_i) begin
     if (!rst_n_i) begin
@@ -196,16 +207,8 @@ module write_stream_engine
   assign agu_addr_ready = spm_wr_valid_o && spm_wr_ready_i;
   assign done_valid_o   = active_r && all_beats_written_r && !spm_wr_valid_o;
 
-  // Byte-enable: full beat unless last partial beat
-  always_comb begin
-    spm_wr_wstrb_o = {BEAT_BYTES{1'b1}};
-    // Partial beat: only lower (word_idx_r * WORD_BYTES) bytes valid.
-    // word_idx_r reflects how many words were assembled BEFORE wrapping.
-    if (write_pending_r && all_words_received_r && (word_idx_r != '0)) begin
-      for (int b = 0; b < BEAT_BYTES; b++) begin
-        spm_wr_wstrb_o[b] = (b < int'(word_idx_r) * int'(WORD_BYTES));
-      end
-    end
-  end
+  // Tracks exactly the 32-bit lanes accepted for the pending beat. This
+  // covers both ordinary odd word counts and odd descriptor start addresses.
+  assign spm_wr_wstrb_o = beat_wstrb_r;
 
 endmodule

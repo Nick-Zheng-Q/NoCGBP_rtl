@@ -25,6 +25,10 @@ NUM_NODES_PER_PE = 2048
 LOCAL_VAR_CAP = FAC_NODE_BASE - VAR_NODE_BASE
 LOCAL_FAC_CAP = NUM_NODES_PER_PE - FAC_NODE_BASE
 SPM_WORDS_PER_PE = 1 << 14
+BA_INTRINSICS_BASE_WORD = 0
+BA_INTRINSICS_WORDS = 4
+BA_LAYOUT_CONFIG_BASE_WORD = 4
+BA_LAYOUT_CONFIG_WORDS = 4
 
 CAMERA_STATE_WORDS = 60
 LANDMARK_STATE_WORDS = 22
@@ -34,9 +38,9 @@ REV_KEY_BUCKETS = 1024
 REV_KEY_WORDS = 2
 REV_HEADER_WORDS = 2
 REV_ENTRY_WORDS = 2
-REV_MAX_KEYS = 512
+REV_MAX_KEYS = 576
 REV_MAX_PROBE = 32
-STAGING_ENTRY_WORDS = 36
+STAGING_ENTRY_WORDS = 34
 STAGING_ENTRIES = 32
 STAGING_BASE_WORD = SPM_WORDS_PER_PE - STAGING_ENTRY_WORDS * STAGING_ENTRIES
 
@@ -52,7 +56,10 @@ class Allocation:
 class PePlan:
     cameras: set[int] = field(default_factory=set)
     landmarks: set[int] = field(default_factory=set)
-    factors: set[int] = field(default_factory=set)
+    core_variables: set[int] = field(default_factory=set)
+    # (physical factor id, direction), where direction 0 targets the camera
+    # and direction 1 targets the landmark.
+    factors: set[tuple[int, int]] = field(default_factory=set)
     variable_adj: dict[int, int] = field(default_factory=dict)
     remote_keys: set[tuple[int, bool]] = field(default_factory=set)
     reverse_refs: int = 0
@@ -68,6 +75,10 @@ class PePlan:
     @property
     def adjacency_edges(self) -> int:
         return sum(self.variable_adj.values()) + 2 * len(self.factors)
+
+    @property
+    def physical_factors(self) -> set[int]:
+        return {factor_id for factor_id, _ in self.factors}
 
     @property
     def max_degree(self) -> int:
@@ -165,8 +176,9 @@ def observation_tables(artifact: dict[str, Any]) -> tuple[dict[int, dict[str, An
 
 
 def plans_from_camera_groups(
-    artifact: dict[str, Any], camera_groups: list[set[int]]
+    artifact: dict[str, Any], camera_groups: list[set[int]], halo_hops: int = 1
 ) -> list[list[PePlan]]:
+    """Mirror BACameraLandmarkPartitioner for the fixed 7/7/6 camera split."""
     graph = artifact["graph"]
     ba = graph["ba"]
     n_cameras = int(ba["n_cameras"])
@@ -175,20 +187,53 @@ def plans_from_camera_groups(
     pes = int(artifact["pes"])
     var_owner = invert_mapping(artifact["var_mapping_table"], n_vars)
     fac_owner = invert_mapping(artifact["fac_mapping_table"], n_factors)
-    by_factor, by_camera = observation_tables(artifact)
+    by_factor, _ = observation_tables(artifact)
+    observers: dict[int, set[int]] = {vid: set() for vid in range(n_cameras, n_vars)}
+    adjacency: dict[int, set[int]] = {vid: set() for vid in range(n_vars)}
+    for obs in by_factor.values():
+        camera = int(obs["camera_var_id"])
+        landmark = int(obs["landmark_var_id"])
+        observers[landmark].add(camera)
+        adjacency[camera].add(landmark)
+        adjacency[landmark].add(camera)
+
+    landmark_groups = [set() for _ in camera_groups]
+    region_sizes = [len(cameras) for cameras in camera_groups]
+    for landmark in range(n_cameras, n_vars):
+        best_region = min(
+            range(len(camera_groups)),
+            key=lambda region: (
+                -len(observers[landmark] & camera_groups[region]),
+                region_sizes[region],
+                region,
+            ),
+        )
+        landmark_groups[best_region].add(landmark)
+        region_sizes[best_region] += 1
+
     regions: list[list[PePlan]] = []
-    for cameras in camera_groups:
+    for region_id, cameras in enumerate(camera_groups):
         plans = [PePlan() for _ in range(pes)]
-        factors = {fid for cam in cameras for fid in by_camera.get(cam, [])}
-        variables = set(cameras)
-        for fid in factors:
-            obs = by_factor[fid]
-            variables.add(int(obs["landmark_var_id"]))
+        core = set(cameras) | landmark_groups[region_id]
+        variables = set(core)
+        frontier = set(core)
+        for _ in range(halo_hops):
+            expanded = set().union(*(adjacency[vid] for vid in frontier)) if frontier else set()
+            frontier = expanded - variables
+            variables |= expanded
+        factors = {
+            fid for fid, obs in by_factor.items()
+            if {int(obs["camera_var_id"]), int(obs["landmark_var_id"])} <= variables
+            and bool({int(obs["camera_var_id"]), int(obs["landmark_var_id"])} & core)
+        }
         for vid in variables:
             plan = plans[var_owner[vid]]
             (plan.cameras if vid < n_cameras else plan.landmarks).add(vid)
+            if vid in core:
+                plan.core_variables.add(vid)
         for fid in factors:
-            plans[fac_owner[fid]].factors.add(fid)
+            plans[fac_owner[fid]].factors.add((fid, 0))
+            plans[fac_owner[fid]].factors.add((fid, 1))
         add_edges(plans, by_factor, var_owner, fac_owner)
         regions.append(plans)
     return regions
@@ -211,14 +256,20 @@ def plans_from_region_mapping(
         fac_owner: dict[int, int] = {}
         for entry in region["pes"]:
             pe = int(entry["pe"])
-            for vid in list(entry["core_variables"]) + list(entry["halo_variables"]):
+            for vid in entry["core_variables"]:
+                vid = int(vid)
+                var_owner[vid] = pe
+                (plans[pe].cameras if vid < n_cameras else plans[pe].landmarks).add(vid)
+                plans[pe].core_variables.add(vid)
+            for vid in entry["halo_variables"]:
                 vid = int(vid)
                 var_owner[vid] = pe
                 (plans[pe].cameras if vid < n_cameras else plans[pe].landmarks).add(vid)
             for fid in entry["core_factors"]:
                 fid = int(fid)
                 fac_owner[fid] = pe
-                plans[pe].factors.add(fid)
+                plans[pe].factors.add((fid, 0))
+                plans[pe].factors.add((fid, 1))
         for fid in fac_owner:
             obs = by_factor[fid]
             for key in ("camera_var_id", "landmark_var_id"):
@@ -238,18 +289,25 @@ def add_edges(
     for fid, fpe in fac_owner.items() if isinstance(fac_owner, dict) else enumerate(fac_owner):
         if fpe < 0 or fid not in by_factor:
             continue
-        if fid not in plans[fpe].factors:
+        if (fid, 0) not in plans[fpe].factors:
             continue
         obs = by_factor[fid]
-        for key in ("camera_var_id", "landmark_var_id"):
-            vid = int(obs[key])
-            vpe = var_owner[vid]
-            plans[vpe].variable_adj[vid] = plans[vpe].variable_adj.get(vid, 0) + 1
-            if vpe != fpe:
-                plans[vpe].remote_keys.add((fid, True))
-                plans[vpe].reverse_refs += 1
-                plans[fpe].remote_keys.add((vid, False))
-                plans[fpe].reverse_refs += 1
+        camera = int(obs["camera_var_id"])
+        landmark = int(obs["landmark_var_id"])
+        for direction, target in ((0, camera), (1, landmark)):
+            target_pe = var_owner[target]
+            plans[target_pe].variable_adj[target] = (
+                plans[target_pe].variable_adj.get(target, 0) + 1
+            )
+            directed_id = 2 * fid + direction
+            if target_pe != fpe:
+                plans[target_pe].remote_keys.add((directed_id, True))
+                plans[target_pe].reverse_refs += 1
+            for endpoint in (camera, landmark):
+                endpoint_pe = var_owner[endpoint]
+                if endpoint_pe != fpe:
+                    plans[fpe].remote_keys.add((endpoint, False))
+                    plans[fpe].reverse_refs += 1
 
 
 def layout_plan(plan: PePlan) -> None:
@@ -257,7 +315,13 @@ def layout_plan(plan: PePlan) -> None:
     if not plan.fits_node_ids:
         plan.error = "local node-ID capacity exceeded"
         return
-    protected = [Allocation("staging", STAGING_BASE_WORD, SPM_WORDS_PER_PE)]
+    protected = [
+        Allocation("ba_intrinsics", BA_INTRINSICS_BASE_WORD,
+                   BA_INTRINSICS_BASE_WORD + BA_INTRINSICS_WORDS),
+        Allocation("ba_layout_config", BA_LAYOUT_CONFIG_BASE_WORD,
+                   BA_LAYOUT_CONFIG_BASE_WORD + BA_LAYOUT_CONFIG_WORDS),
+        Allocation("staging", STAGING_BASE_WORD, SPM_WORDS_PER_PE),
+    ]
     for offset in range(plan.active_vars):
         begin = 2 * (VAR_NODE_BASE + offset)
         protected.append(Allocation("variable_header", begin, begin + 2))
@@ -269,7 +333,7 @@ def layout_plan(plan: PePlan) -> None:
         requested = [
             ("camera_state", len(plan.cameras) * CAMERA_STATE_WORDS),
             ("landmark_state", len(plan.landmarks) * LANDMARK_STATE_WORDS),
-            ("factor_state", len(plan.factors) * BA_FACTOR_STATE_WORDS),
+            ("factor_state", len(plan.physical_factors) * BA_FACTOR_STATE_WORDS),
             ("adjacency", plan.adjacency_edges * ADJ_ENTRY_WORDS),
             ("reverse_keys", REV_KEY_BUCKETS * REV_KEY_WORDS),
             ("reverse_headers", len(plan.remote_keys) * REV_HEADER_WORDS),
@@ -309,7 +373,7 @@ def main() -> int:
     else:
         groups = parse_camera_groups(args.camera_groups, n_cameras)
         regions = plans_from_camera_groups(artifact, groups)
-        source = f"camera_groups={args.camera_groups} (fallback, not exact GBPSim regions)"
+        source = f"BACameraLandmarkPartitioner camera_groups={args.camera_groups} halo_hops=1"
 
     failures: list[str] = []
     maxima = {"vars": 0, "factors": 0, "degree": 0, "remote": 0, "word": 0}

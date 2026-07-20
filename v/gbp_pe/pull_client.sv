@@ -21,6 +21,7 @@ module pull_client
     , input  logic [X_CORD_W-1:0]  req_target_x_i
     , input  logic [Y_CORD_W-1:0]  req_target_y_i
     , input  logic [TXN_ID_W-1:0]  req_txn_id_i
+    , input  logic                 req_ba_snapshot_i
 
     // To NoC Adapter (FETCH_REQUEST TX)
     , output logic                 tx_fetch_req_valid_o
@@ -31,6 +32,7 @@ module pull_client
     , output logic [X_CORD_W-1:0]  tx_fetch_req_target_x_o
     , output logic [Y_CORD_W-1:0]  tx_fetch_req_target_y_o
     , output logic [TXN_ID_W-1:0]  tx_fetch_req_txn_id_o
+    , output logic                 tx_fetch_req_ba_snapshot_o
     , output logic [1:0]           tx_fetch_req_store_idx_o  // 0,1,2 = which store
 );
 
@@ -49,6 +51,7 @@ module pull_client
   logic [X_CORD_W-1:0]  target_x_r;
   logic [Y_CORD_W-1:0]  target_y_r;
   logic [TXN_ID_W-1:0]  txn_id_r;
+  logic                 ba_snapshot_r;
 
   // Output assignments
   assign req_ready_o = (state_r == S_IDLE);
@@ -60,6 +63,7 @@ module pull_client
   assign tx_fetch_req_target_x_o = target_x_r;
   assign tx_fetch_req_target_y_o = target_y_r;
   assign tx_fetch_req_txn_id_o = txn_id_r;
+  assign tx_fetch_req_ba_snapshot_o = ba_snapshot_r;
   assign tx_fetch_req_store_idx_o = 2'd0;
 
   // FSM
@@ -72,6 +76,7 @@ module pull_client
       target_x_r <= '0;
       target_y_r <= '0;
       txn_id_r <= '0;
+      ba_snapshot_r <= 1'b0;
     end else begin
       case (state_r)
         S_IDLE: begin
@@ -82,6 +87,8 @@ module pull_client
             target_x_r <= req_target_x_i;
             target_y_r <= req_target_y_i;
             txn_id_r <= req_txn_id_i;
+            ba_snapshot_r <= 1'b0;
+            if (req_ba_snapshot_i) ba_snapshot_r <= 1'b1;
             state_r <= S_SEND;
           end
         end

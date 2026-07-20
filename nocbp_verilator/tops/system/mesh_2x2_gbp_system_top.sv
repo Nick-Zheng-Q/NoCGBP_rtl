@@ -600,6 +600,7 @@ module mesh_2x2_gbp_system_top (
         ,.sys_done_valid_o(sys_done_valid_o[pe_idx])
         ,.sys_done_node_id_o(sys_done_node_id_o[pe_idx])
         ,.sys_done_is_factor_o(sys_done_is_factor_o[pe_idx])
+        ,.sys_spm_writes_idle_o()
         ,.dma_spm_rd_valid_i(dma_spm_rd_valid[pe_idx])
         ,.dma_spm_rd_ready_o(dma_spm_rd_ready[pe_idx])
         ,.dma_spm_rd_addr_i(dma_spm_rd_addr[pe_idx])

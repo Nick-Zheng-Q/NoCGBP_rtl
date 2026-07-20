@@ -685,6 +685,40 @@ int run_test(int argc, char** argv) {
     tick(dut);
   }
 
+  // -------------------------------------------------------------
+  // Test 11: Odd word address (preserve low half of first beat)
+  // -------------------------------------------------------------
+  std::printf("[Test 11] Odd base address write\n");
+  reset_dut(dut);
+  dut->i_desc_valid = 1;
+  dut->i_desc_base_addr = 0xD01;
+  dut->i_desc_word_count = 3;
+  tick(dut);
+  dut->i_desc_valid = 0;
+
+  dut->i_word_valid = 1;
+  dut->i_word_data = 0x11111111;
+  tick(dut);
+  dut->i_word_valid = 0;
+  check_beat(dut, 0, 0xD00, 0, 0x11111111, 0xF0, &errors);
+
+  dut->i_word_valid = 1;
+  dut->i_word_data = 0x22222222;
+  tick(dut);
+  dut->i_word_data = 0x33333333;
+  tick(dut);
+  dut->i_word_valid = 0;
+  check_beat(dut, 1, 0xD02, 0x22222222, 0x33333333, 0xFF, &errors);
+
+  cyc = 0;
+  while (!dut->o_desc_ready && cyc < 20) { tick(dut); cyc++; }
+  if (!dut->o_desc_ready) {
+    std::fprintf(stderr, "  [FAIL] desc_ready did not re-assert after odd-base write\n");
+    errors++;
+  } else {
+    std::printf("  [PASS] odd-base transaction completed\n");
+  }
+
   // ---------------------------------------------------------------
   // Summary
   // ---------------------------------------------------------------

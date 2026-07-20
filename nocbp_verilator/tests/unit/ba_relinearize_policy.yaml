@@ -1,0 +1,3 @@
+top: ba_relinearize_policy_top
+top_sv: tops/unit/ba_relinearize_policy_top.sv
+rtl_f: tests/unit/ba_relinearize_policy.f

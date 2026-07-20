@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cmath>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -152,9 +153,17 @@ static std::vector<std::vector<float>> run_ldlt_case(
 
   int cycles = 0;
   int prev_state = -1;
+  std::array<int, 10> state_cycles{};
+  std::array<int, 32> uop_cycles{};
+  std::array<int, 14> wait_cycles{};
   while (!d->ldlt_rsp_valid_o && cycles < timeout_cycles) {
     tick(d);
-    int state = d->rootp->ldlt_solve_core_top__DOT__u_ldlt__DOT__state_r;
+    const int state = d->rootp->ldlt_solve_core_top__DOT__u_ldlt__DOT__state_r;
+    const int uop = d->rootp->ldlt_solve_core_top__DOT__u_ldlt__DOT__uop_r;
+    const int wait = d->rootp->ldlt_solve_core_top__DOT__u_ldlt__DOT__wait_kind_r;
+    if (state >= 0 && state < static_cast<int>(state_cycles.size())) state_cycles[state]++;
+    if (uop >= 0 && uop < static_cast<int>(uop_cycles.size())) uop_cycles[uop]++;
+    if (wait >= 0 && wait < static_cast<int>(wait_cycles.size())) wait_cycles[wait]++;
     if (NOCBP_DEBUG) {
       // Dump matrices at interesting phase boundaries.
       // ST_FORWARD_FINISH(28) means forward solve just finished -> B holds y.
@@ -178,6 +187,22 @@ static std::vector<std::vector<float>> run_ldlt_case(
     return {};
   }
   check(d->ldlt_rsp_fail_o == 0, (name + ": no fail").c_str());
+  std::printf("  %s: cycles=%d\n", name.c_str(), cycles);
+  if (d_dim == 6 && nrhs == 7) {
+    std::printf("  profile states:");
+    for (size_t idx = 0; idx < state_cycles.size(); ++idx) {
+      if (state_cycles[idx] != 0) std::printf(" %zu=%d", idx, state_cycles[idx]);
+    }
+    std::printf("\n  profile uops:");
+    for (size_t idx = 0; idx < uop_cycles.size(); ++idx) {
+      if (uop_cycles[idx] != 0) std::printf(" %zu=%d", idx, uop_cycles[idx]);
+    }
+    std::printf("\n  profile waits:");
+    for (size_t idx = 0; idx < wait_cycles.size(); ++idx) {
+      if (wait_cycles[idx] != 0) std::printf(" %zu=%d", idx, wait_cycles[idx]);
+    }
+    std::printf("\n");
+  }
 
   std::vector<std::vector<float>> X = read_X_output(d, d_dim, nrhs);
 
@@ -312,6 +337,31 @@ void test_ldlt_solve_core_6x6_nrhs7_diag(Vldlt_solve_core_top* d) {
   }
 }
 
+void test_ldlt_solve_core_6x6_nrhs7_spd(Vldlt_solve_core_top* d) {
+  std::printf("\n=== ldlt_solve_core 6x6 nrhs=7 non-diagonal SPD ===\n");
+  const float dense[6][6] = {
+      {10.0f, 1.0f, 0.5f, 0.0f, 0.2f, 0.1f},
+      {1.0f, 9.0f, 0.3f, 0.2f, 0.0f, 0.1f},
+      {0.5f, 0.3f, 8.0f, 0.4f, 0.2f, 0.0f},
+      {0.0f, 0.2f, 0.4f, 7.0f, 0.3f, 0.2f},
+      {0.2f, 0.0f, 0.2f, 0.3f, 6.0f, 0.4f},
+      {0.1f, 0.1f, 0.0f, 0.2f, 0.4f, 5.0f},
+  };
+  std::vector<ldlt::fp32_t> A;
+  A.reserve(21);
+  for (int row = 0; row < 6; ++row) {
+    for (int col = row; col < 6; ++col) A.push_back(f2u(dense[row][col]));
+  }
+
+  std::vector<std::vector<float>> B(6, std::vector<float>(7, 0.0f));
+  for (int row = 0; row < 6; ++row) {
+    for (int rhs = 0; rhs < 7; ++rhs) {
+      B[row][rhs] = static_cast<float>((row + 1) * (rhs + 2)) * 0.125f;
+    }
+  }
+  run_ldlt_case(d, "ldlt 6x6 nrhs7 SPD", 2, 7, A, B, 6);
+}
+
 // ============================================================
 int run_test(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
@@ -327,6 +377,7 @@ int run_test(int argc, char** argv) {
   test_ldlt_solve_core_3x3_nrhs4(dut);
   test_ldlt_solve_core_6x6_identity(dut);
   test_ldlt_solve_core_6x6_nrhs7_diag(dut);
+  test_ldlt_solve_core_6x6_nrhs7_spd(dut);
 
   std::printf("\n========================================\n");
   std::printf("Test Summary: %d tests, %d errors\n", test_count, error_count);

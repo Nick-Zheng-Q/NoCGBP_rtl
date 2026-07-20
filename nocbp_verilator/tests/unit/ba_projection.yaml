@@ -1,0 +1,3 @@
+top: ba_projection_top
+top_sv: tops/unit/ba_projection_top.sv
+rtl_f: tests/unit/ba_projection.f

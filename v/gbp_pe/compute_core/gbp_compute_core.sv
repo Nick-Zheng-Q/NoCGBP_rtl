@@ -6,7 +6,8 @@
 module gbp_compute_core
   import gbp_op_pkg::*;
 #(
-    parameter bit EXTERNAL_LDLT_P = 1'b0
+    parameter bit EXTERNAL_LDLT_P = 1'b0,
+    parameter bit EXTERNAL_SHARED_ARITH_P = 1'b0
 )
 (
     input  logic clk_i,
@@ -27,6 +28,10 @@ module gbp_compute_core
     input  logic          rsp_ready_i,
     output gbp_core_rsp_t rsp_o,
 
+    // High-degree belief clients may append message descriptors only after
+    // the prior has reached the belief-message phase.
+    output logic          belief_msg_phase_o,
+
     // Optional external LDLT solve port.  When EXTERNAL_LDLT_P=0 these
     // ports are unused and the core instantiates its own solver.  When
     // EXTERNAL_LDLT_P=1 the wrapper owns the solver and arbitrates requests
@@ -46,7 +51,21 @@ module gbp_compute_core
     input  logic                                    ext_ldlt_rsp_fail_i,
     input  logic                                    ext_ldlt_rsp_regularized_i,
     input  logic                                    ext_ldlt_rsp_nan_guard_i,
-    input  logic [31:0]                             ext_ldlt_rsp_min_pivot_i
+    input  logic [31:0]                             ext_ldlt_rsp_min_pivot_i,
+
+    output logic [11:0] shared_fma_valid_o,
+    output logic [2:0] shared_fma_op_o [12],
+    output fp32_t shared_fma_a_o [12],
+    output fp32_t shared_fma_b_o [12],
+    output fp32_t shared_fma_c_o [12],
+    input logic [11:0] shared_fma_valid_i,
+    input fp32_t shared_fma_z_i [12],
+    output logic shared_div_valid_o,
+    input logic shared_div_ready_i,
+    output fp32_t shared_div_a_o,
+    output fp32_t shared_div_b_o,
+    input logic shared_div_valid_i,
+    input fp32_t shared_div_z_i
 );
 
   // ----------------------------------------------------------
@@ -125,6 +144,8 @@ module gbp_compute_core
   } state_e;
 
   state_e state_r, state_1d_r;
+
+  assign belief_msg_phase_o = (state_r == ST_BEL_B2_MSG);
 
   always_ff @(posedge clk_i) begin
     if (reset_i) begin
@@ -242,6 +263,62 @@ module gbp_compute_core
   logic        int_ldlt_fail, int_ldlt_regularized, int_ldlt_nan_guard;
   logic [31:0] int_ldlt_min_pivot;
 
+  logic [7:0] ldlt_fma_req_valid, ldlt_fma_rsp_valid;
+  logic [2:0] ldlt_fma_req_op [8];
+  fp32_t ldlt_fma_req_a [8], ldlt_fma_req_b [8], ldlt_fma_req_c [8];
+  fp32_t ldlt_fma_rsp_z [8];
+  logic ldlt_div_req_valid, ldlt_div_req_ready, ldlt_div_rsp_valid;
+  fp32_t ldlt_div_req_a, ldlt_div_req_b, ldlt_div_rsp_z;
+
+  logic [2:0] schur_fma_req_valid, schur_fma_rsp_valid;
+  logic [2:0] schur_fma_req_op [3];
+  fp32_t schur_fma_req_a [3], schur_fma_req_b [3], schur_fma_req_c [3];
+  fp32_t schur_fma_rsp_z [3];
+  logic damp_fma_req_valid, damp_fma_rsp_valid;
+  logic [2:0] damp_fma_req_op;
+  fp32_t damp_fma_req_a, damp_fma_req_b, damp_fma_req_c, damp_fma_rsp_z;
+
+  always_comb begin
+    shared_fma_valid_o = '0;
+    for (int lane = 0; lane < 12; lane++) begin
+      shared_fma_op_o[lane] = '0;
+      shared_fma_a_o[lane] = '0;
+      shared_fma_b_o[lane] = '0;
+      shared_fma_c_o[lane] = '0;
+    end
+    for (int lane = 0; lane < 8; lane++) begin
+      shared_fma_valid_o[lane] = ldlt_fma_req_valid[lane];
+      shared_fma_op_o[lane] = ldlt_fma_req_op[lane];
+      shared_fma_a_o[lane] = ldlt_fma_req_a[lane];
+      shared_fma_b_o[lane] = ldlt_fma_req_b[lane];
+      shared_fma_c_o[lane] = ldlt_fma_req_c[lane];
+      ldlt_fma_rsp_valid[lane] = shared_fma_valid_i[lane];
+      ldlt_fma_rsp_z[lane] = shared_fma_z_i[lane];
+    end
+    for (int lane = 0; lane < 3; lane++) begin
+      shared_fma_valid_o[8+lane] = schur_fma_req_valid[lane];
+      shared_fma_op_o[8+lane] = schur_fma_req_op[lane];
+      shared_fma_a_o[8+lane] = schur_fma_req_a[lane];
+      shared_fma_b_o[8+lane] = schur_fma_req_b[lane];
+      shared_fma_c_o[8+lane] = schur_fma_req_c[lane];
+      schur_fma_rsp_valid[lane] = shared_fma_valid_i[8+lane];
+      schur_fma_rsp_z[lane] = shared_fma_z_i[8+lane];
+    end
+    shared_fma_valid_o[11] = damp_fma_req_valid;
+    shared_fma_op_o[11] = damp_fma_req_op;
+    shared_fma_a_o[11] = damp_fma_req_a;
+    shared_fma_b_o[11] = damp_fma_req_b;
+    shared_fma_c_o[11] = damp_fma_req_c;
+    damp_fma_rsp_valid = shared_fma_valid_i[11];
+    damp_fma_rsp_z = shared_fma_z_i[11];
+  end
+  assign shared_div_valid_o = ldlt_div_req_valid;
+  assign shared_div_a_o = ldlt_div_req_a;
+  assign shared_div_b_o = ldlt_div_req_b;
+  assign ldlt_div_req_ready = shared_div_ready_i;
+  assign ldlt_div_rsp_valid = shared_div_valid_i;
+  assign ldlt_div_rsp_z = shared_div_z_i;
+
   logic [2:0]                                  bsa_req_nrhs_o;
   logic [GBP_MAX_PACKED_VAR*32-1:0]            bsa_A_flat;
   logic [GBP_MAX_VAR_DIM*GBP_MAX_RHS*32-1:0]   bsa_B_flat;
@@ -294,7 +371,9 @@ module gbp_compute_core
       assign int_ldlt_nan_guard   = 1'b0;
       assign int_ldlt_min_pivot   = '0;
     end else begin : gen_internal_ldlt
-      ldlt_solve_core u_ldlt (
+      ldlt_solve_core #(
+          .EXTERNAL_SHARED_ARITH_P(EXTERNAL_SHARED_ARITH_P)
+      ) u_ldlt (
           .clk_i              (clk_i),
           .reset_i            (reset_i),
           .req_valid_i        (ldlt_req_valid),
@@ -314,7 +393,20 @@ module gbp_compute_core
           .rsp_fail_o         (int_ldlt_fail),
           .rsp_regularized_o  (int_ldlt_regularized),
           .rsp_nan_guard_o    (int_ldlt_nan_guard),
-          .rsp_min_pivot_o    (int_ldlt_min_pivot)
+          .rsp_min_pivot_o    (int_ldlt_min_pivot),
+          .shared_fma_valid_o (ldlt_fma_req_valid),
+          .shared_fma_op_o    (ldlt_fma_req_op),
+          .shared_fma_a_o     (ldlt_fma_req_a),
+          .shared_fma_b_o     (ldlt_fma_req_b),
+          .shared_fma_c_o     (ldlt_fma_req_c),
+          .shared_fma_valid_i (ldlt_fma_rsp_valid),
+          .shared_fma_z_i     (ldlt_fma_rsp_z),
+          .shared_div_valid_o (ldlt_div_req_valid),
+          .shared_div_ready_i (ldlt_div_req_ready),
+          .shared_div_a_o     (ldlt_div_req_a),
+          .shared_div_b_o     (ldlt_div_req_b),
+          .shared_div_valid_i (ldlt_div_rsp_valid),
+          .shared_div_z_i     (ldlt_div_rsp_z)
       );
 
       assign ldlt_req_ready   = int_ldlt_req_ready;
@@ -332,7 +424,9 @@ module gbp_compute_core
   logic [GBP_MAX_VAR_DIM*32-1:0]    schur_eta_flat;
   logic [GBP_MAX_PACKED_VAR*32-1:0] schur_L_flat;
 
-  schur_update_unit u_schur (
+  schur_update_unit #(
+      .EXTERNAL_SHARED_ARITH_P(EXTERNAL_SHARED_ARITH_P)
+  ) u_schur (
       .clk_i              (clk_i),
       .reset_i            (reset_i),
       .valid_i            (schur_valid_i),
@@ -346,7 +440,14 @@ module gbp_compute_core
       .valid_o            (schur_valid_o),
       .ready_i            (schur_ready_i),
       .msg_eta_raw_flat_o (schur_eta_flat),
-      .msg_L_raw_flat_o   (schur_L_flat)
+      .msg_L_raw_flat_o   (schur_L_flat),
+      .shared_fma_valid_o (schur_fma_req_valid),
+      .shared_fma_op_o    (schur_fma_req_op),
+      .shared_fma_a_o     (schur_fma_req_a),
+      .shared_fma_b_o     (schur_fma_req_b),
+      .shared_fma_c_o     (schur_fma_req_c),
+      .shared_fma_valid_i (schur_fma_rsp_valid),
+      .shared_fma_z_i     (schur_fma_rsp_z)
   );
 
   // Damping unit
@@ -354,7 +455,9 @@ module gbp_compute_core
   logic [GBP_MAX_VAR_DIM*32-1:0]    damp_eta_flat;
   logic [GBP_MAX_PACKED_VAR*32-1:0] damp_L_flat;
 
-  damping_unit u_damp (
+  damping_unit #(
+      .EXTERNAL_SHARED_ARITH_P(EXTERNAL_SHARED_ARITH_P)
+  ) u_damp (
       .clk_i               (clk_i),
       .reset_i             (reset_i),
       .valid_i             (damp_valid_i),
@@ -368,7 +471,14 @@ module gbp_compute_core
       .valid_o             (damp_valid_o),
       .ready_i             (damp_ready_i),
       .msg_eta_flat_o      (damp_eta_flat),
-      .msg_L_flat_o        (damp_L_flat)
+      .msg_L_flat_o        (damp_L_flat),
+      .shared_fma_valid_o  (damp_fma_req_valid),
+      .shared_fma_op_o     (damp_fma_req_op),
+      .shared_fma_a_o      (damp_fma_req_a),
+      .shared_fma_b_o      (damp_fma_req_b),
+      .shared_fma_c_o      (damp_fma_req_c),
+      .shared_fma_valid_i  (damp_fma_rsp_valid),
+      .shared_fma_z_i      (damp_fma_rsp_z)
   );
 
   // Belief operand unpacker

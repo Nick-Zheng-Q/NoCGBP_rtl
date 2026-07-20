@@ -18,6 +18,7 @@
 #include <algorithm>
 
 #include "../common/gbp_system_debug.hpp"
+#include "../../common/ramulator_axi_read_bfm.hpp"
 #include "verilated.h"
 #include "Vmesh_2x2_gbp_system_top.h"
 #include "Vmesh_2x2_gbp_system_top_gbp_pe__pi1.h"
@@ -50,15 +51,46 @@ static array<array<vector<uint32_t>, kNumBanks>, kNumPEs> g_loader_bank_mem;
 static array<array<vector<uint8_t>, kNumBanks>, kNumPEs> g_spm_written;
 static bool g_loader_spm_active = false;
 static vector<uint64_t> g_dma_dram;
-static bool g_dma_read_pending = false;
-static uint64_t g_dma_read_data = 0;
+struct DmaReadBurst {
+  uint32_t beat_index = 0;
+  uint16_t beats_remaining = 0;
+};
+static deque<DmaReadBurst> g_dma_read_bursts;
+static uint64_t g_dma_read_requests = 0;
+static uint64_t g_dma_read_beats = 0;
+static size_t g_dma_read_bursts_peak = 0;
+static std::unique_ptr<RamulatorAxiReadBfm> g_dma_ramulator;
 static uint32_t g_dma_write_addr = 0;
+static uint16_t g_dma_write_beats_remaining = 0;
 static uint64_t g_dma_load_cycles = 0;
 static uint64_t g_dma_dump_cycles = 0;
 static uint32_t g_last_dma_load_desc = 0;
 static uint32_t g_last_dma_load_words = 0;
 static gbp_system_debug::EventTrace g_event_trace;
 static uint64_t g_cycle = 0;
+
+static bool use_dma_ramulator() {
+  return std::getenv("NOCBP_DMA_RAMULATOR") != nullptr;
+}
+
+static int positive_env_or(const char* name, int fallback) {
+  const char* value = std::getenv(name);
+  if (value == nullptr) return fallback;
+  const int parsed = std::atoi(value);
+  return parsed > 0 ? parsed : fallback;
+}
+
+static void ensure_dma_ramulator() {
+  if (!use_dma_ramulator() || g_dma_ramulator) return;
+  const char* config = std::getenv("NOCBP_RAMULATOR_CONFIG");
+  if (config == nullptr || config[0] == '\0') {
+    config = "../basejump_stl/imports/ramulator/configs/DDR4-config.cfg";
+  }
+  g_dma_ramulator = std::make_unique<RamulatorAxiReadBfm>(
+      config, &g_dma_dram,
+      positive_env_or("NOCBP_RAMULATOR_CPU_TICKS", 1),
+      positive_env_or("NOCBP_RAMULATOR_DRAM_TICKS", 1));
+}
 
 struct CommandStartPerf {
   uint32_t node_id = 0;
@@ -446,7 +478,7 @@ static void sample_system_perf(Vmesh_2x2_gbp_system_top* dut) {
         }
         if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_damp__DOT__sub_v_i)
           g_perf.damp_sub_issue_cycles[pending_type]++;
-        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_damp__DOT__fma_v_i)
+        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__damp_fma_req_valid)
           g_perf.damp_fma_issue_cycles[pending_type]++;
         if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_brb__DOT__sub_v_i)
           g_perf.belief_result_sub_issue_cycles[pending_type]++;
@@ -473,7 +505,7 @@ static void sample_system_perf(Vmesh_2x2_gbp_system_top* dut) {
           g_perf.ldlt_fma_issue_cycles[pending_type]++;
           g_perf.ldlt_fma_lane_issue[pending_type] += __builtin_popcount(ldlt_fma);
         }
-        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__div_in_valid)
+        if (pe_model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_shared_fp_fabric__DOT__div_in_valid)
           g_perf.ldlt_div_issue_cycles[pending_type]++;
       }
     }
@@ -766,40 +798,66 @@ static uint32_t loader_read_word_direct(int pe, uint32_t word_addr) {
 }
 
 static void dma_bfm_pre_eval(Vmesh_2x2_gbp_system_top* dut) {
-  dut->dma_axi_arready_i = 1;
-  dut->dma_axi_awready_i = 1;
-  dut->dma_axi_wready_i = 1;
-  dut->dma_axi_bvalid_i = 1;
-  dut->dma_axi_rlast_i = 1;
-  dut->dma_axi_rvalid_i = g_dma_read_pending ? 1 : 0;
-  dut->dma_axi_rdata_i = g_dma_read_pending ? g_dma_read_data : 0;
+  const bool timed = use_dma_ramulator() && g_dma_ramulator;
+  dut->dma_axi_arready_i = timed ? g_dma_ramulator->ar_ready() : 1;
+  dut->dma_axi_awready_i = timed ? g_dma_ramulator->aw_ready() : 1;
+  dut->dma_axi_wready_i = timed ? g_dma_ramulator->w_ready() : 1;
+  dut->dma_axi_bvalid_i = timed ? g_dma_ramulator->b_valid() : 1;
+  const bool have_read = !g_dma_read_bursts.empty();
+  dut->dma_axi_rlast_i = timed
+      ? g_dma_ramulator->r_last()
+      : have_read && g_dma_read_bursts.front().beats_remaining == 1;
+  dut->dma_axi_rvalid_i = timed ? g_dma_ramulator->r_valid() : have_read;
+  dut->dma_axi_rdata_i = timed
+      ? g_dma_ramulator->r_data()
+      : (have_read && g_dma_read_bursts.front().beat_index < g_dma_dram.size()
+             ? g_dma_dram[g_dma_read_bursts.front().beat_index] : 0);
 }
 
-static void dma_bfm_post_eval(Vmesh_2x2_gbp_system_top* dut, bool ar_fire, bool r_fire, bool aw_fire, bool w_fire) {
-  bool next_pending = g_dma_read_pending;
-  uint64_t next_data = g_dma_read_data;
-  if (r_fire) next_pending = false;
-  if (ar_fire) {
-    const uint32_t idx = dut->dma_axi_araddr_o >> 3;
-    next_data = idx < g_dma_dram.size() ? g_dma_dram[idx] : 0;
-    next_pending = true;
+static void dma_bfm_post_eval(bool ar_fire, bool r_fire, bool aw_fire, bool w_fire,
+                              bool b_fire, uint32_t araddr, uint8_t arlen,
+                              uint32_t awaddr, uint8_t awlen, uint64_t wdata,
+                              uint8_t wstrb, bool wlast) {
+  const bool timed = use_dma_ramulator() && g_dma_ramulator;
+  if (timed) {
+    if (r_fire) g_dma_ramulator->accept_r();
+    if (ar_fire) {
+      g_dma_ramulator->accept_ar(araddr, arlen);
+    }
+    if (b_fire) g_dma_ramulator->accept_b();
+    if (aw_fire) g_dma_ramulator->accept_aw(awaddr, awlen);
+    if (w_fire) g_dma_ramulator->accept_w(wdata, wstrb, wlast);
+    g_dma_ramulator->tick();
+  } else if (r_fire && !g_dma_read_bursts.empty()) {
+    DmaReadBurst& burst = g_dma_read_bursts.front();
+    ++g_dma_read_beats;
+    ++burst.beat_index;
+    --burst.beats_remaining;
+    if (burst.beats_remaining == 0) g_dma_read_bursts.pop_front();
   }
-  if (aw_fire) g_dma_write_addr = dut->dma_axi_awaddr_o;
-  if (w_fire) {
+  if (!timed && ar_fire) {
+    g_dma_read_bursts.push_back(
+        DmaReadBurst{araddr >> 3, static_cast<uint16_t>(arlen + 1u)});
+    ++g_dma_read_requests;
+    g_dma_read_bursts_peak = std::max(g_dma_read_bursts_peak, g_dma_read_bursts.size());
+  }
+  if (!timed && aw_fire) {
+    g_dma_write_addr = awaddr;
+    g_dma_write_beats_remaining = static_cast<uint16_t>(awlen) + 1u;
+  }
+  if (!timed && w_fire) {
     const uint32_t idx = g_dma_write_addr >> 3;
     if (idx >= g_dma_dram.size()) g_dma_dram.resize(idx + 1, 0);
     uint64_t old = g_dma_dram[idx];
-    uint64_t data = dut->dma_axi_wdata_o;
-    uint8_t strobe = dut->dma_axi_wstrb_o;
     for (int b = 0; b < 8; ++b) {
-      if (strobe & (1u << b)) {
-        old = (old & ~(0xFFULL << (8 * b))) | (data & (0xFFULL << (8 * b)));
+      if (wstrb & (1u << b)) {
+        old = (old & ~(0xFFULL << (8 * b))) | (wdata & (0xFFULL << (8 * b)));
       }
     }
     g_dma_dram[idx] = old;
+    g_dma_write_addr += 8u;
+    if (g_dma_write_beats_remaining != 0) --g_dma_write_beats_remaining;
   }
-  g_dma_read_pending = next_pending;
-  g_dma_read_data = next_data;
 }
 
 static inline void tick(Vmesh_2x2_gbp_system_top* dut) {
@@ -810,6 +868,20 @@ static inline void tick(Vmesh_2x2_gbp_system_top* dut) {
   const bool r_fire = dut->dma_axi_rvalid_i && dut->dma_axi_rready_o;
   const bool aw_fire = dut->dma_axi_awvalid_o && dut->dma_axi_awready_i;
   const bool w_fire = dut->dma_axi_wvalid_o && dut->dma_axi_wready_i;
+  const bool b_fire = dut->dma_axi_bvalid_i && dut->dma_axi_bready_o;
+  const uint32_t araddr = dut->dma_axi_araddr_o;
+  const uint8_t arlen = dut->dma_axi_arlen_o;
+  const uint32_t awaddr = dut->dma_axi_awaddr_o;
+  const uint8_t awlen = dut->dma_axi_awlen_o;
+  const uint64_t wdata = dut->dma_axi_wdata_o;
+  const uint8_t wstrb = dut->dma_axi_wstrb_o;
+  const bool wlast = dut->dma_axi_wlast_o;
+  if (use_dma_ramulator() && g_dma_ramulator) {
+    g_dma_ramulator->observe_ar_valid(dut->dma_axi_arvalid_o);
+    g_dma_ramulator->observe_aw_valid(dut->dma_axi_awvalid_o);
+    g_dma_ramulator->observe_w_valid(dut->dma_axi_wvalid_o);
+    g_dma_ramulator->observe_b_ready(dut->dma_axi_bready_o);
+  }
   g_event_trace.set_cycle(g_cycle);
   monitor_start_accepts(dut);
   sample_system_perf(dut);
@@ -817,7 +889,8 @@ static inline void tick(Vmesh_2x2_gbp_system_top* dut) {
   monitor_control_debug(dut);
   dut->clk = 1;
   dut->eval();
-  dma_bfm_post_eval(dut, ar_fire, r_fire, aw_fire, w_fire);
+  dma_bfm_post_eval(ar_fire, r_fire, aw_fire, w_fire, b_fire,
+                    araddr, arlen, awaddr, awlen, wdata, wstrb, wlast);
   monitor_done_events(dut);
   ++g_cycle;
 }
@@ -2312,14 +2385,16 @@ static int wait_expected_done_set(Vmesh_2x2_gbp_system_top* dut,
              unsigned(p->__PVT__u_control_subsystem__DOT__ctx_valid_r),
              unsigned(p->__PVT__u_control_subsystem__DOT__scan_ctx_valid_r),
              unsigned(p->__PVT__u_control_subsystem__DOT__cmd_valid_r),
-             unsigned(p->__PVT__u_control_subsystem__DOT__ctx_remote_count_r),
-             unsigned(p->__PVT__u_control_subsystem__DOT__ctx_remote_base_count_r));
+             wide_get_bits(p->__PVT__u_control_subsystem__DOT__ctx_remote_count_r.data(), 0, 32),
+             wide_get_bits(p->__PVT__u_control_subsystem__DOT__ctx_remote_base_count_r.data(), 0, 32));
       for (int i = 0; i < 8; ++i) {
         const bool v = ((p->__PVT__u_control_subsystem__DOT__ctx_valid_r >> i) & 1u) != 0;
         if (!v) continue;
         const uint32_t nid = wide_get_bits(p->__PVT__u_control_subsystem__DOT__ctx_node_id_r.data(), i * 11, 11);
-        const uint32_t rc = (p->__PVT__u_control_subsystem__DOT__ctx_remote_count_r >> (i * 4)) & 0xFu;
-        const uint32_t rbc = (p->__PVT__u_control_subsystem__DOT__ctx_remote_base_count_r >> (i * 4)) & 0xFu;
+        const uint32_t rc = wide_get_bits(
+            p->__PVT__u_control_subsystem__DOT__ctx_remote_count_r.data(), i * 11, 11);
+        const uint32_t rbc = wide_get_bits(
+            p->__PVT__u_control_subsystem__DOT__ctx_remote_base_count_r.data(), i * 11, 11);
         const uint32_t ready = (p->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__node_ready_r[nid >> 5]
                                 >> (nid & 31)) & 1u;
         printf("    ctrl_ctx%d node=%u rc=%u rbase=%u node_ready=%u\n", i, nid, rc, rbc, ready);
@@ -3210,6 +3285,10 @@ static int wait_dma_done(Vmesh_2x2_gbp_system_top* dut, int pe, uint8_t tag, uin
   const uint64_t start = g_cycle;
   for (int i = 0; i < 200000; ++i) {
     if (dut->dma_done_valid_o && dut->dma_done_pe_id_o == pe && dut->dma_done_tag_o == tag) {
+      if (dut->dma_error_o) {
+        printf("FAIL: DMA protocol error pe=%d tag=0x%02x\n", pe, tag);
+        return 1;
+      }
       tick(dut);
       if (cycle_accum != nullptr) *cycle_accum += g_cycle - start;
       return 0;
@@ -3801,8 +3880,13 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
   } else if (g_dma_dram.empty()) {
     g_dma_dram.assign(1, 0);
   }
-  g_dma_read_pending = false;
-  g_dma_read_data = 0;
+  ensure_dma_ramulator();
+  g_dma_read_bursts.clear();
+  g_dma_read_requests = 0;
+  g_dma_read_beats = 0;
+  g_dma_read_bursts_peak = 0;
+  g_dma_write_addr = 0;
+  g_dma_write_beats_remaining = 0;
   g_dma_load_cycles = 0;
   g_last_dma_load_desc = 0;
   g_last_dma_load_words = 0;
@@ -3889,6 +3973,17 @@ static int dma_load_from_loader_image(Vmesh_2x2_gbp_system_top* dut, const char*
   printf("  DMA load total_cycles=%llu descriptors=%u words=%u%s\n",
          static_cast<unsigned long long>(g_dma_load_cycles), total_desc, total_words,
          gs_dma ? " via_gs" : "");
+  printf("  DMA read AXI bursts=%llu beats=%llu peak_outstanding=%zu\n",
+         static_cast<unsigned long long>(g_dma_read_requests),
+         static_cast<unsigned long long>(g_dma_read_beats),
+         g_dma_read_bursts_peak);
+  if (g_dma_ramulator) {
+    g_dma_ramulator->print_stats(label);
+    if (g_dma_ramulator->protocol_error()) {
+      std::printf("FAIL: Ramulator AXI bridge protocol error\n");
+      return 1;
+    }
+  }
   return 0;
 }
 

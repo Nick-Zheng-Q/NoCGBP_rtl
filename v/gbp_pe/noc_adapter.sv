@@ -59,6 +59,7 @@ module noc_adapter
     , input  logic [x_cord_width_p-1:0] tx_fetch_req_target_x_i
     , input  logic [y_cord_width_p-1:0] tx_fetch_req_target_y_i
     , input  logic [TXN_ID_W-1:0]  tx_fetch_req_txn_id_i
+    , input  logic                 tx_fetch_req_ba_snapshot_i
     , input  logic [1:0]           tx_fetch_req_store_idx_i  // 0/1/2 = which store
 
     // ── Internal TX: from Pull Server (FETCH_RESPONSE) ──
@@ -89,6 +90,7 @@ module noc_adapter
     , output logic [NODE_ID_W-1:0] rx_fetch_req_target_node_id_o
     , output logic [NODE_ID_W-1:0] rx_fetch_req_consumer_node_id_o
     , output logic                 rx_fetch_req_is_factor_o
+    , output logic                 rx_fetch_req_ba_snapshot_o
     , output logic [x_cord_width_p-1:0] rx_fetch_req_src_x_o
     , output logic [y_cord_width_p-1:0] rx_fetch_req_src_y_o
     , output logic [TXN_ID_W-1:0]  rx_fetch_req_txn_id_o
@@ -232,6 +234,7 @@ module noc_adapter
     ,.tx_fetch_req_target_x_i(tx_fetch_req_target_x_i)
     ,.tx_fetch_req_target_y_i(tx_fetch_req_target_y_i)
     ,.tx_fetch_req_txn_id_i(tx_fetch_req_txn_id_i)
+    ,.tx_fetch_req_ba_snapshot_i(tx_fetch_req_ba_snapshot_i)
     ,.tx_fetch_req_store_idx_i(tx_fetch_req_store_idx_i)
 
     // Fetch response TX
@@ -293,6 +296,7 @@ module noc_adapter
     ,.rx_fetch_req_target_node_id_o(rx_fetch_req_target_node_id_o)
     ,.rx_fetch_req_consumer_node_id_o(rx_fetch_req_consumer_node_id_o)
     ,.rx_fetch_req_is_factor_o(rx_fetch_req_is_factor_o)
+    ,.rx_fetch_req_ba_snapshot_o(rx_fetch_req_ba_snapshot_o)
     ,.rx_fetch_req_src_x_o(rx_fetch_req_src_x_o)
     ,.rx_fetch_req_src_y_o(rx_fetch_req_src_y_o)
     ,.rx_fetch_req_txn_id_o(rx_fetch_req_txn_id_o)

@@ -1,4 +1,5 @@
 from pathlib import Path
+import hashlib
 import importlib.util
 from typing import Callable, cast
 
@@ -33,7 +34,7 @@ def test_ba_contract_workload_token_is_locked() -> None:
 
 
 def test_ba_contract_dataset_path_is_locked() -> None:
-    assert BA_DATASET_REL_PATH == "data/fr1desk_small.txt"
+    assert BA_DATASET_REL_PATH == "nocbp_verilator/data/fr1desk_small.txt"
 
 
 def test_ba_contract_fixed_iters_is_locked() -> None:
@@ -45,8 +46,15 @@ def test_ba_allowed_pe_counts_are_explicitly_locked() -> None:
 
 
 def test_missing_dataset_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(FileNotFoundError, match=r"data/fr1desk_small\.txt"):
+    with pytest.raises(FileNotFoundError, match=r"nocbp_verilator/data/fr1desk_small\.txt"):
         _ = resolve_ba_dataset_path(tmp_path)
+
+
+def test_checked_in_dataset_has_the_frozen_content_hash() -> None:
+    dataset_path = resolve_ba_dataset_path(REPO_ROOT)
+    assert hashlib.sha256(dataset_path.read_bytes()).hexdigest() == (
+        "9a7eeea2a9f9b99715a090df7597a444b411eea01fab87bb919df356dbd669db"
+    )
 
 
 @pytest.mark.parametrize("pe_count", [1, 2, 4, 16, 32])
@@ -68,5 +76,5 @@ def test_contract_build_uses_frozen_dataset_and_iters() -> None:
     contract = build_ba_contract(REPO_ROOT, 1, "scotch")
     assert contract["workload"] == "bal_fr1desk_small"
     assert isinstance(contract["dataset_path"], str)
-    assert contract["dataset_path"].endswith("data/fr1desk_small.txt")
+    assert contract["dataset_path"].endswith("nocbp_verilator/data/fr1desk_small.txt")
     assert contract["fixed_iters"] == 50

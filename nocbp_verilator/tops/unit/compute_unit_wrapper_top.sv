@@ -164,7 +164,17 @@ module compute_unit_wrapper_top
     .done_degree_mismatch_o,
     .done_stream_error_o,
     .done_residual_o,
-    .done_min_pivot_o
+    .done_min_pivot_o,
+    .belief_msg_phase_o(),
+    .ba_fma_valid_i('0), .ba_fma_ready_o(),
+    .ba_fma_op_flat_i('0), .ba_fma_a_flat_i('0),
+    .ba_fma_b_flat_i('0), .ba_fma_c_flat_i('0),
+    .ba_fma_tag_flat_i('0), .ba_fma_valid_o(),
+    .ba_fma_z_flat_o(), .ba_fma_tag_flat_o(),
+    .ba_div_valid_i(1'b0), .ba_div_ready_o(),
+    .ba_div_sqrt_i(1'b0), .ba_div_a_i('0), .ba_div_b_i('0),
+    .ba_div_tag_i('0), .ba_div_valid_o(), .ba_div_z_o(),
+    .ba_div_tag_o()
   );
 
 endmodule

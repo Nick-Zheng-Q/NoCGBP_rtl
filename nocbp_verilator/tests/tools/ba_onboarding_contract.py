@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 BA_WORKLOAD_TOKEN = "bal_fr1desk_small"
-BA_DATASET_REL_PATH = "data/fr1desk_small.txt"
+BA_DATASET_REL_PATH = "nocbp_verilator/data/fr1desk_small.txt"
 BA_FIXED_ITERS = 50
 BA_ALLOWED_PE_COUNTS = (1, 2, 4, 16, 32)
 BA_ALLOWED_PARTITION_MODES = ("scotch",)

@@ -14,7 +14,7 @@ module gbp_pe_control_subsystem
     parameter int NODE_ID_W     = gbp_pkg::NODE_ID_W,
     parameter int SPM_ADDR_W    = gbp_pkg::SPM_ADDR_W,
     parameter int STATE_WORDS_W = gbp_pkg::STATE_WORDS_W,
-    parameter int ADJ_COUNT_W   = gbp_pkg::ADJ_COUNT_W,
+    parameter int ADJ_COUNT_W   = gbp_pkg::NODE_ADJ_COUNT_W,
     parameter int DOF_W         = gbp_pkg::DOF_W,
     parameter int BEAT_BITS     = gbp_pkg::BEAT_BITS,
     parameter int X_CORD_W      = gbp_pkg::X_CORD_W,
@@ -57,6 +57,7 @@ module gbp_pe_control_subsystem
     output logic                 region_variable_done_o,
     output logic                 region_done_o,
     output logic                 region_quiescent_o,
+    output logic                 region_final_round_o,
 
     input  logic                 affected_valid_i,
     input  logic [NODE_ID_W-1:0] affected_local_id_i,
@@ -69,12 +70,18 @@ module gbp_pe_control_subsystem
     input  logic                 cmd_ready_i,
     output logic [NODE_ID_W-1:0] cmd_node_id_o,
     output logic                 cmd_is_factor_o,
+    output logic                 cmd_is_ba_factor_o,
     output logic [DOF_W-1:0]     cmd_dof_o,
     output logic [ADJ_COUNT_W-1:0] cmd_adj_count_o,
     output logic [STATE_WORDS_W-1:0] cmd_state_words_o,
     output logic [SPM_ADDR_W-1:0]  cmd_state_base_o,
     output logic [MAX_ADJ_COUNT-1:0][DOF_W-1:0] cmd_neighbor_dofs_o,
     output logic [MAX_ADJ_COUNT-1:0][SPM_ADDR_W-1:0] cmd_msg_bases_o,
+    output logic                 cmd_stream_messages_o,
+    output logic                 stream_msg_valid_o,
+    input  logic                 stream_msg_ready_i,
+    output logic [SPM_ADDR_W-1:0] stream_msg_base_o,
+    output logic [15:0]          stream_msg_nbeats_o,
 
     // Adjacency info to writeback controller (latched when cmd fires)
     output logic [ADJ_COUNT_W-1:0] wb_adj_count_o,
@@ -96,11 +103,18 @@ module gbp_pe_control_subsystem
     output logic [DOF_W-1:0]       adj_neighbor_dof_o,
     output logic [NODE_ID_W-1:0]   adj_current_node_id_o,
     output logic                 adj_current_is_factor_o,
+    output logic                 adj_current_is_ba_factor_o,
 
     input  logic                 remote_base_valid_i,
     input  logic [NODE_ID_W-1:0] remote_base_consumer_node_id_i,
     input  logic [ADJ_COUNT_W-1:0] remote_base_edge_idx_i,
     input  logic [SPM_ADDR_W-1:0] remote_base_addr_i,
+
+    input  logic                 remote_message_valid_i,
+    output logic                 remote_message_ready_o,
+    input  logic [NODE_ID_W-1:0] remote_message_consumer_node_id_i,
+    input  logic [ADJ_COUNT_W-1:0] remote_message_edge_idx_i,
+    input  logic [SPM_ADDR_W-1:0] remote_message_base_addr_i,
 
     // From fetch scoreboard: bit is set after all remote fetch responses for
     // that consumer node have been staged into SPM.  The staging address can
@@ -227,6 +241,8 @@ module gbp_pe_control_subsystem
   assign region_factor_done_o = region_factor_done_r;
   assign region_variable_done_o = region_variable_done_r;
   assign region_done_o = region_done_r;
+  assign region_final_round_o = region_active_r && !region_done_r
+                              && ((region_iter_count_r + 8'd1) >= region_k_local_r);
 
   phase_controller u_phase_controller (
     .clk_i(clk)
@@ -356,6 +372,7 @@ module gbp_pe_control_subsystem
   logic [ADJ_COUNT_W-1:0] ms_info_adj_count;
   logic [SPM_ADDR_W-1:0]  ms_info_state_base;
   logic [STATE_WORDS_W-1:0] ms_info_state_words;
+  logic                     ms_info_is_ba_factor;
 
   // Selected-node context table.  Scheduler pending work stays in compact
   // bitmaps; this table holds nodes that have already been selected and are
@@ -369,8 +386,10 @@ module gbp_pe_control_subsystem
   logic [CTX_DEPTH-1:0] ctx_in_compute_r;
   logic [CTX_DEPTH-1:0] ctx_has_remote_r;
   logic [CTX_DEPTH-1:0] ctx_scan_done_r;
+  logic [CTX_DEPTH-1:0] ctx_stream_messages_r;
   logic [CTX_DEPTH-1:0][NODE_ID_W-1:0] ctx_node_id_r;
   logic [CTX_DEPTH-1:0] ctx_is_factor_r;
+  logic [CTX_DEPTH-1:0] ctx_is_ba_factor_r;
   logic [CTX_DEPTH-1:0][DOF_W-1:0] ctx_dof_r;
   logic [CTX_DEPTH-1:0][ADJ_COUNT_W-1:0] ctx_adj_count_r;
   logic [CTX_DEPTH-1:0][STATE_WORDS_W-1:0] ctx_state_words_r;
@@ -454,6 +473,7 @@ module gbp_pe_control_subsystem
     ,.info_adj_count_o(ms_info_adj_count)
     ,.info_state_base_o(ms_info_state_base)
     ,.info_state_words_o(ms_info_state_words)
+    ,.info_is_ba_factor_o(ms_info_is_ba_factor)
     ,.my_x_i(my_x_i)
     ,.my_y_i(my_y_i)
   );
@@ -484,6 +504,7 @@ module gbp_pe_control_subsystem
   logic [NODE_ID_W-1:0] lr_neighbor_id_r;
   logic [ADJ_COUNT_W-1:0] lr_edge_idx_r;
   logic [ADJ_COUNT_W-1:0] lr_msg_slot_r;
+  logic [DOF_W-1:0]       lr_neighbor_dof_r;
   logic                   lr_adj_last_r;
   logic [CTX_IDX_W-1:0]   lr_ctx_idx_r;
   logic [SPM_ADDR_W-1:0]  lr_state_base_r;
@@ -608,6 +629,8 @@ module gbp_pe_control_subsystem
   assign adj_neighbor_dof_o = ms_adj_neighbor_dof;
   assign adj_current_node_id_o = scan_ctx_valid_r ? ctx_node_id_r[scan_ctx_idx_r] : '0;
   assign adj_current_is_factor_o = scan_ctx_valid_r ? ctx_is_factor_r[scan_ctx_idx_r] : 1'b0;
+  assign adj_current_is_ba_factor_o = scan_ctx_valid_r
+                                    && ctx_is_ba_factor_r[scan_ctx_idx_r];
 
   // =======================================================================
   // Context table updates and writeback adjacency snapshot
@@ -619,9 +642,14 @@ module gbp_pe_control_subsystem
   logic [ADJ_COUNT_W-1:0]                  wb_adj_count_r;
 
   wire lr_local_base_valid_w = (lr_state_r == S_PARSE_HDR) && ctx_valid_r[lr_ctx_idx_r];
+  // A nonlinear BA factor needs its two neighboring variable record bases,
+  // not the legacy per-edge compact-message slots.
   wire [SPM_ADDR_W-1:0] lr_local_base_addr_w =
-      lr_hdr_data_r[HDR_STATE_BASE_LSB +: SPM_ADDR_W]
-    + (SPM_ADDR_W'(lr_msg_slot_r) * compact_words_for_dof(ctx_neighbor_dofs_r[lr_ctx_idx_r][lr_edge_idx_r]));
+      ctx_is_ba_factor_r[lr_ctx_idx_r]
+    ? lr_hdr_data_r[HDR_STATE_BASE_LSB +: SPM_ADDR_W]
+      + compact_words_for_dof(lr_neighbor_dof_r)
+    : lr_hdr_data_r[HDR_STATE_BASE_LSB +: SPM_ADDR_W]
+      + (SPM_ADDR_W'(lr_msg_slot_r) * compact_words_for_dof(lr_neighbor_dof_r));
 
   logic [CTX_IDX_W-1:0] cmd_pick_idx;
   logic                 cmd_pick_found;
@@ -629,16 +657,53 @@ module gbp_pe_control_subsystem
   logic [CTX_IDX_W-1:0] cmd_ctx_idx_r;
   logic [NODE_ID_W-1:0] cmd_node_id_r;
   logic                 cmd_is_factor_r;
+  logic                 cmd_is_ba_factor_r;
   logic [DOF_W-1:0]     cmd_dof_r;
   logic [ADJ_COUNT_W-1:0] cmd_adj_count_r;
   logic [STATE_WORDS_W-1:0] cmd_state_words_r;
   logic [SPM_ADDR_W-1:0] cmd_state_base_r;
   logic [MAX_ADJ_COUNT-1:0][DOF_W-1:0] cmd_neighbor_dofs_r;
   logic [MAX_ADJ_COUNT-1:0][SPM_ADDR_W-1:0] cmd_msg_bases_r;
-  wire                  cmd_load_w = !cmd_valid_r && cmd_pick_found && (lr_state_r == S_PASS);
+  logic                 cmd_stream_messages_r;
+  logic                 stream_msg_valid_r;
+  logic [SPM_ADDR_W-1:0] stream_msg_base_r;
+  logic [15:0]          stream_msg_nbeats_r;
+  logic                 last_ba_cmd_valid_r;
+  logic [NODE_ID_W-1:0] last_ba_cmd_node_id_r;
+  logic                 remote_stream_ctx_active;
+  wire                  lr_stream_cmd_start_w;
+  wire                  cmd_load_w;
   wire                  cmd_fire_w = cmd_valid_r && cmd_ready_i;
 
   logic context_any_valid;
+  logic remote_stream_ctx_found;
+  logic [CTX_IDX_W-1:0] remote_stream_ctx_idx;
+  wire stream_msg_fire_w = stream_msg_valid_r && stream_msg_ready_i;
+  wire local_stream_enqueue_w = (lr_state_r == S_PARSE_HDR)
+                              && ctx_valid_r[lr_ctx_idx_r]
+                              && ctx_stream_messages_r[lr_ctx_idx_r]
+                              && ctx_in_compute_r[lr_ctx_idx_r]
+                              && !stream_msg_valid_r;
+
+  always_comb begin
+    remote_stream_ctx_found = 1'b0;
+    remote_stream_ctx_idx = '0;
+    for (int i = 0; i < CTX_DEPTH; i++) begin
+      if (!remote_stream_ctx_found && ctx_valid_r[i]
+          && ctx_stream_messages_r[i]
+          && (ctx_node_id_r[i] == remote_message_consumer_node_id_i)) begin
+        remote_stream_ctx_found = 1'b1;
+        remote_stream_ctx_idx = CTX_IDX_W'(i);
+      end
+    end
+    remote_stream_ctx_active = remote_stream_ctx_found
+                             && ctx_in_compute_r[remote_stream_ctx_idx];
+  end
+
+  assign remote_message_ready_o = !remote_stream_ctx_found
+                               || (remote_stream_ctx_active
+                                   && !stream_msg_valid_r
+                                   && !local_stream_enqueue_w);
   always_comb begin
     context_any_valid = scan_ctx_valid_r || cmd_valid_r || (lr_state_r != S_PASS) || range_active_r;
     for (int i = 0; i < CTX_DEPTH; i++) begin
@@ -654,20 +719,55 @@ module gbp_pe_control_subsystem
     cmd_pick_found = 1'b0;
     for (int i = 0; i < CTX_DEPTH; i++) begin
       logic ready_w;
-      ready_w = ctx_valid_r[i]
-             && ctx_meta_done_r[i]
-             && ctx_scan_done_r[i]
-             && (ctx_local_base_count_r[i] == ctx_local_count_r[i])
-             && !ctx_in_compute_r[i]
-             && (!ctx_has_remote_r[i]
-                 || ((ctx_remote_base_count_r[i] == ctx_remote_count_r[i])
-                     && node_ready_i[ctx_node_id_r[i]]));
+      ready_w = ctx_valid_r[i] && ctx_meta_done_r[i] && !ctx_in_compute_r[i]
+             && (ctx_stream_messages_r[i]
+                 || (ctx_scan_done_r[i]
+                     && (ctx_local_base_count_r[i] == ctx_local_count_r[i])
+                     && (!ctx_has_remote_r[i]
+                         || ((ctx_remote_base_count_r[i] == ctx_remote_count_r[i])
+                             && node_ready_i[ctx_node_id_r[i]]))));
       if (!cmd_pick_found && ready_w) begin
         cmd_pick_found = 1'b1;
         cmd_pick_idx = CTX_IDX_W'(i);
       end
     end
+    // Preserve the default lowest-slot policy unless the complementary
+    // directed BA node is already ready. This improves retained-front-end
+    // hits without waiting for metadata or remote fetch completion.
+    for (int i = 0; i < CTX_DEPTH; i++) begin
+      logic ready_w;
+      ready_w = ctx_valid_r[i] && ctx_meta_done_r[i] && !ctx_in_compute_r[i]
+             && (ctx_stream_messages_r[i]
+                 || (ctx_scan_done_r[i]
+                     && (ctx_local_base_count_r[i] == ctx_local_count_r[i])
+                     && (!ctx_has_remote_r[i]
+                         || ((ctx_remote_base_count_r[i] == ctx_remote_count_r[i])
+                             && node_ready_i[ctx_node_id_r[i]]))));
+      if (last_ba_cmd_valid_r && ready_w && ctx_is_ba_factor_r[i]
+          && (ctx_node_id_r[i] == (last_ba_cmd_node_id_r ^ NODE_ID_W'(1)))) begin
+        cmd_pick_found = 1'b1;
+        cmd_pick_idx = CTX_IDX_W'(i);
+      end
+    end
+    // A streaming context can encounter a local message while an older
+    // command owns the compute slot. Prefer that blocked context once the
+    // slot becomes free so its descriptor cannot deadlock behind S_PARSE_HDR.
+    if ((lr_state_r == S_PARSE_HDR) && ctx_valid_r[lr_ctx_idx_r]
+        && ctx_meta_done_r[lr_ctx_idx_r]
+        && ctx_stream_messages_r[lr_ctx_idx_r]
+        && !ctx_in_compute_r[lr_ctx_idx_r]) begin
+      cmd_pick_found = 1'b1;
+      cmd_pick_idx = lr_ctx_idx_r;
+    end
   end
+
+  assign lr_stream_cmd_start_w = (lr_state_r == S_PARSE_HDR)
+                               && cmd_pick_found
+                               && (cmd_pick_idx == lr_ctx_idx_r)
+                               && ctx_stream_messages_r[lr_ctx_idx_r]
+                               && !ctx_in_compute_r[lr_ctx_idx_r];
+  assign cmd_load_w = !cmd_valid_r && cmd_pick_found
+                    && ((lr_state_r == S_PASS) || lr_stream_cmd_start_w);
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -676,6 +776,8 @@ module gbp_pe_control_subsystem
       ctx_in_compute_r <= '0;
       ctx_has_remote_r <= '0;
       ctx_scan_done_r <= '0;
+      ctx_stream_messages_r <= '0;
+      ctx_is_ba_factor_r <= '0;
       scan_ctx_valid_r <= 1'b0;
       scan_ctx_idx_r <= '0;
       wb_adj_count_r <= '0;
@@ -684,15 +786,44 @@ module gbp_pe_control_subsystem
       cmd_ctx_idx_r <= '0;
       cmd_node_id_r <= '0;
       cmd_is_factor_r <= 1'b0;
+      cmd_is_ba_factor_r <= 1'b0;
       cmd_dof_r <= '0;
       cmd_adj_count_r <= '0;
       cmd_state_words_r <= '0;
       cmd_state_base_r <= '0;
       cmd_neighbor_dofs_r <= '0;
       cmd_msg_bases_r <= '0;
+      cmd_stream_messages_r <= 1'b0;
+      stream_msg_valid_r <= 1'b0;
+      stream_msg_base_r <= '0;
+      stream_msg_nbeats_r <= '0;
+      last_ba_cmd_valid_r <= 1'b0;
+      last_ba_cmd_node_id_r <= '0;
     end else begin
+      if (region_clear_i) begin
+        last_ba_cmd_valid_r <= 1'b0;
+      end else if (cmd_fire_w) begin
+        last_ba_cmd_valid_r <= cmd_is_ba_factor_r;
+        last_ba_cmd_node_id_r <= cmd_node_id_r;
+      end
+
       if (cmd_fire_w) begin
         cmd_valid_r <= 1'b0;
+      end
+
+      if (stream_msg_fire_w) begin
+        stream_msg_valid_r <= 1'b0;
+      end
+      if (remote_message_valid_i && remote_message_ready_o && remote_stream_ctx_active) begin
+        stream_msg_valid_r <= 1'b1;
+        stream_msg_base_r <= remote_message_base_addr_i;
+        stream_msg_nbeats_r <= (compact_words_for_dof(ctx_dof_r[remote_stream_ctx_idx])
+                              + 16'd15) >> 4;
+      end else if (local_stream_enqueue_w) begin
+        stream_msg_valid_r <= 1'b1;
+        stream_msg_base_r <= lr_local_base_addr_w;
+        stream_msg_nbeats_r <= (compact_words_for_dof(ctx_dof_r[lr_ctx_idx_r])
+                              + 16'd15) >> 4;
       end
 
       if (ms_cmd_valid && ms_cmd_ready) begin
@@ -701,8 +832,10 @@ module gbp_pe_control_subsystem
         ctx_in_compute_r[free_ctx_idx] <= 1'b0;
         ctx_has_remote_r[free_ctx_idx] <= 1'b0;
         ctx_scan_done_r[free_ctx_idx] <= 1'b0;
+        ctx_stream_messages_r[free_ctx_idx] <= 1'b0;
         ctx_node_id_r[free_ctx_idx] <= ms_cmd_node_id;
         ctx_is_factor_r[free_ctx_idx] <= ms_cmd_is_factor;
+        ctx_is_ba_factor_r[free_ctx_idx] <= 1'b0;
         ctx_adj_seen_count_r[free_ctx_idx] <= '0;
         ctx_remote_count_r[free_ctx_idx] <= '0;
         ctx_remote_base_count_r[free_ctx_idx] <= '0;
@@ -720,6 +853,9 @@ module gbp_pe_control_subsystem
         ctx_adj_count_r[scan_ctx_idx_r] <= ms_info_adj_count;
         ctx_state_base_r[scan_ctx_idx_r] <= ms_info_state_base;
         ctx_state_words_r[scan_ctx_idx_r] <= ms_info_state_words;
+        ctx_is_ba_factor_r[scan_ctx_idx_r] <= ms_info_is_ba_factor;
+        ctx_stream_messages_r[scan_ctx_idx_r] <= !ctx_is_factor_r[scan_ctx_idx_r]
+                                                 && (ms_info_adj_count > ADJ_COUNT_W'(MAX_ADJ_COUNT));
         if (ms_info_adj_count == '0) begin
           ctx_scan_done_r[scan_ctx_idx_r] <= 1'b1;
           scan_ctx_valid_r <= 1'b0;
@@ -727,11 +863,13 @@ module gbp_pe_control_subsystem
       end
 
       if (ms_adj_valid && ms_adj_ready && scan_ctx_valid_r) begin
-        ctx_neighbor_ids_r[scan_ctx_idx_r][ms_adj_edge_idx] <= ms_adj_neighbor_id;
-        ctx_neighbor_xs_r[scan_ctx_idx_r][ms_adj_edge_idx]  <= ms_adj_neighbor_x;
-        ctx_neighbor_ys_r[scan_ctx_idx_r][ms_adj_edge_idx]  <= ms_adj_neighbor_y;
-        ctx_neighbor_dofs_r[scan_ctx_idx_r][ms_adj_edge_idx] <= ms_adj_neighbor_dof;
-        ctx_is_local_r[scan_ctx_idx_r][ms_adj_edge_idx] <= ms_adj_is_local;
+        if (!ctx_stream_messages_r[scan_ctx_idx_r]) begin
+          ctx_neighbor_ids_r[scan_ctx_idx_r][ms_adj_edge_idx] <= ms_adj_neighbor_id;
+          ctx_neighbor_xs_r[scan_ctx_idx_r][ms_adj_edge_idx]  <= ms_adj_neighbor_x;
+          ctx_neighbor_ys_r[scan_ctx_idx_r][ms_adj_edge_idx]  <= ms_adj_neighbor_y;
+          ctx_neighbor_dofs_r[scan_ctx_idx_r][ms_adj_edge_idx] <= ms_adj_neighbor_dof;
+          ctx_is_local_r[scan_ctx_idx_r][ms_adj_edge_idx] <= ms_adj_is_local;
+        end
         ctx_adj_seen_count_r[scan_ctx_idx_r] <= ADJ_COUNT_W'(ms_adj_edge_idx + 1);
         if (!ms_adj_is_local) begin
           ctx_has_remote_r[scan_ctx_idx_r] <= 1'b1;
@@ -757,12 +895,14 @@ module gbp_pe_control_subsystem
         cmd_ctx_idx_r <= cmd_pick_idx;
         cmd_node_id_r <= ctx_node_id_r[cmd_pick_idx];
         cmd_is_factor_r <= ctx_is_factor_r[cmd_pick_idx];
+        cmd_is_ba_factor_r <= ctx_is_ba_factor_r[cmd_pick_idx];
         cmd_dof_r <= ctx_dof_r[cmd_pick_idx];
         cmd_adj_count_r <= ctx_adj_count_r[cmd_pick_idx];
         cmd_state_words_r <= ctx_state_words_r[cmd_pick_idx];
         cmd_state_base_r <= ctx_state_base_r[cmd_pick_idx];
         cmd_neighbor_dofs_r <= ctx_neighbor_dofs_r[cmd_pick_idx];
         cmd_msg_bases_r <= ctx_msg_bases_r[cmd_pick_idx];
+        cmd_stream_messages_r <= ctx_stream_messages_r[cmd_pick_idx];
       end
 
       if (reset_valid_i) begin
@@ -773,6 +913,7 @@ module gbp_pe_control_subsystem
             ctx_in_compute_r[i] <= 1'b0;
             ctx_has_remote_r[i] <= 1'b0;
             ctx_scan_done_r[i] <= 1'b0;
+            ctx_stream_messages_r[i] <= 1'b0;
             ctx_local_count_r[i] <= '0;
             ctx_local_base_count_r[i] <= '0;
             if (cmd_valid_r && (cmd_ctx_idx_r == CTX_IDX_W'(i))) begin
@@ -789,13 +930,21 @@ module gbp_pe_control_subsystem
       if (remote_base_valid_i) begin
         for (int i = 0; i < CTX_DEPTH; i++) begin
           if (ctx_valid_r[i] && ctx_node_id_r[i] == remote_base_consumer_node_id_i) begin
-            ctx_msg_bases_r[i][remote_base_edge_idx_i] <= remote_base_addr_i;
-            ctx_remote_base_count_r[i] <= ctx_remote_base_count_r[i] + 1'b1;
+            if (!ctx_stream_messages_r[i]) begin
+              ctx_msg_bases_r[i][remote_base_edge_idx_i] <= remote_base_addr_i;
+              ctx_remote_base_count_r[i] <= ctx_remote_base_count_r[i] + 1'b1;
+            end
           end
         end
       end
 
-      if (lr_local_base_valid_w) begin
+      // A context slot can be recycled after its command has completed while
+      // the local-reader response from the previous owner is still retiring.
+      // Accept a local base only while the current context has an unmatched
+      // local adjacency; otherwise that stale response would make its base
+      // count exceed the recorded local-neighbor count and block command issue.
+      if (lr_local_base_valid_w && !ctx_stream_messages_r[lr_ctx_idx_r]
+          && (ctx_local_base_count_r[lr_ctx_idx_r] < ctx_local_count_r[lr_ctx_idx_r])) begin
         ctx_msg_bases_r[lr_ctx_idx_r][lr_edge_idx_r] <= lr_local_base_addr_w;
         ctx_local_base_count_r[lr_ctx_idx_r] <= ctx_local_base_count_r[lr_ctx_idx_r] + 1'b1;
       end
@@ -815,6 +964,7 @@ module gbp_pe_control_subsystem
       lr_neighbor_id_r <= '0;
       lr_edge_idx_r <= '0;
       lr_msg_slot_r <= '0;
+      lr_neighbor_dof_r <= '0;
       lr_adj_last_r <= 1'b0;
       lr_ctx_idx_r <= '0;
       lr_state_base_r <= '0;
@@ -881,6 +1031,7 @@ module gbp_pe_control_subsystem
             lr_neighbor_id_r <= ms_adj_neighbor_id;
             lr_edge_idx_r    <= ms_adj_edge_idx;
             lr_msg_slot_r    <= ms_adj_msg_slot;
+            lr_neighbor_dof_r <= ms_adj_neighbor_dof;
             lr_adj_last_r    <= ms_adj_last;
             lr_ctx_idx_r     <= scan_ctx_idx_r;
             lr_wait_resp_r  <= 1'b1;
@@ -903,7 +1054,13 @@ module gbp_pe_control_subsystem
           lr_state_words_r <= lr_hdr_data_r[HDR_STATE_WORDS_LSB +: STATE_WORDS_W];
           lr_state_cnt_r   <= '0;
           lr_spm_rd_addr_r <= lr_hdr_data_r[HDR_STATE_BASE_LSB +: SPM_ADDR_W];
-          if (!READ_LOCAL_STATE_STREAM ||
+          if (ctx_stream_messages_r[lr_ctx_idx_r]) begin
+            if (!ctx_valid_r[lr_ctx_idx_r]) begin
+              lr_state_r <= S_PASS;
+            end else if (ctx_in_compute_r[lr_ctx_idx_r] && !stream_msg_valid_r) begin
+              lr_state_r <= S_PASS;
+            end
+          end else if (!READ_LOCAL_STATE_STREAM ||
               (lr_hdr_data_r[HDR_STATE_WORDS_LSB +: STATE_WORDS_W] == 0)) begin
             lr_state_r <= S_PASS;
           end else begin
@@ -942,11 +1099,16 @@ module gbp_pe_control_subsystem
   assign cmd_valid_o       = cmd_valid_r;
   assign cmd_node_id_o     = cmd_node_id_r;
   assign cmd_is_factor_o   = cmd_is_factor_r;
+  assign cmd_is_ba_factor_o = cmd_is_ba_factor_r;
   assign cmd_dof_o         = cmd_dof_r;
   assign cmd_adj_count_o   = cmd_adj_count_r;
   assign cmd_state_words_o = cmd_state_words_r;
   assign cmd_state_base_o  = cmd_state_base_r;
   assign cmd_neighbor_dofs_o = cmd_neighbor_dofs_r;
   assign cmd_msg_bases_o     = cmd_msg_bases_r;
+  assign cmd_stream_messages_o = cmd_stream_messages_r;
+  assign stream_msg_valid_o = stream_msg_valid_r;
+  assign stream_msg_base_o = stream_msg_base_r;
+  assign stream_msg_nbeats_o = stream_msg_nbeats_r;
 
 endmodule

@@ -13,6 +13,7 @@
 
 static int error_count = 0;
 static int test_count  = 0;
+static uint64_t sim_cycle = 0;
 
 static void check(bool condition, const char* msg) {
   test_count++;
@@ -34,10 +35,11 @@ static float u2f(uint32_t u) {
 static void tick(Vgbp_pe_compute_subsystem_top* d) {
   d->clk = 0; d->eval();
   d->clk = 1; d->eval();
+  ++sim_cycle;
 }
 
 static void clear_msg_bases(Vgbp_pe_compute_subsystem_top* d) {
-  for (int i = 0; i < 5; i++) d->cmd_msg_bases_i[i] = 0;
+  for (int i = 0; i < 4; i++) d->cmd_msg_bases_i[i] = 0;
 }
 
 static void set_msg_base(Vgbp_pe_compute_subsystem_top* d, int slot, uint32_t addr) {
@@ -55,7 +57,13 @@ static void set_msg_base(Vgbp_pe_compute_subsystem_top* d, int slot, uint32_t ad
 static void reset_dut(Vgbp_pe_compute_subsystem_top* d) {
   d->rst_n = 0;
   d->cmd_valid_i = 0;
+  d->cmd_is_ba_factor_i = 0;
+  d->cmd_stream_messages_i = 0;
+  d->stream_msg_valid_i = 0;
+  d->stream_msg_base_i = 0;
+  d->stream_msg_nbeats_i = 0;
   d->spm_rd0_ready_i = 1;
+  d->done_ready_i = 1;
   d->spm_backdoor_wr_valid_i = 0;
   clear_msg_bases(d);
   for (int i = 0; i < 5; i++) tick(d);
@@ -121,21 +129,62 @@ static void write_belief_prior(Vgbp_pe_compute_subsystem_top* d,
   for (int i = 0; i < dim; i++) spm_write_word(d, addr++, f2u(mu_old[i]));
 }
 
-static void issue_command_ex(Vgbp_pe_compute_subsystem_top* d,
-                             uint32_t node_id, int is_factor, int dof, int adj_count,
-                             uint32_t state_words, uint32_t state_base,
-                             int neighbor_dof = 0) {
+static int issue_command_ex(Vgbp_pe_compute_subsystem_top* d,
+                            uint32_t node_id, int is_factor, int dof, int adj_count,
+                            uint32_t state_words, uint32_t state_base,
+                            int neighbor_dof = 0) {
   d->cmd_valid_i        = 1;
   d->cmd_node_id_i      = node_id;
   d->cmd_is_factor_i    = is_factor;
+  d->cmd_is_ba_factor_i = is_factor && neighbor_dof && neighbor_dof != dof;
   d->cmd_dof_i          = dof;
   d->cmd_adj_count_i    = adj_count;
   d->cmd_state_words_i  = state_words;
   d->cmd_state_base_i   = state_base;
   d->cmd_neighbor_dofs_i= neighbor_dof & 0xF;
-  while (!d->cmd_ready_o) tick(d);
+  int wait_cycles = 0;
+  while (!d->cmd_ready_o && wait_cycles < 5000) {
+    tick(d);
+    ++wait_cycles;
+  }
+  if (!d->cmd_ready_o) {
+    const auto* root = d->rootp;
+    std::fprintf(stderr,
+        "  [FAIL] command 0x%x ready timeout: ba=%u policy=%u lin=%u "
+        "jac=%u rot=%u deriv=%u huber=%u canonical=%u core=%u "
+        "jac_div_req=%u\n",
+        node_id,
+        root->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__ba_state_r,
+        root->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_ba_relinearize_policy__DOT__state_r,
+        root->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_ba_linearization__DOT__state_r,
+        root->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_ba_linearization__DOT__u_jacobian__DOT__state_r,
+        root->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_ba_linearization__DOT__u_jacobian__DOT__u_rotation__DOT__state_r,
+        root->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_ba_linearization__DOT__u_jacobian__DOT__u_rotation_derivative__DOT__state_r,
+        root->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_ba_linearization__DOT__u_huber__DOT__state_r,
+        root->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_ba_linearization__DOT__u_canonical__DOT__state_r,
+        root->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__ba_core_state_r,
+        root->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_ba_linearization__DOT__jac_div_req);
+    d->cmd_valid_i = 0;
+    ++error_count;
+    return -1;
+  }
   tick(d);
   d->cmd_valid_i = 0;
+  return wait_cycles;
+}
+
+static void issue_stream_message(Vgbp_pe_compute_subsystem_top* d,
+                                 uint32_t base, uint32_t nbeats) {
+  d->stream_msg_valid_i = 1;
+  d->stream_msg_base_i = base;
+  d->stream_msg_nbeats_i = nbeats;
+  int cycles = 0;
+  while (!d->stream_msg_ready_o && cycles++ < 5000) tick(d);
+  check(d->stream_msg_ready_o, "stream descriptor: ready");
+  if (d->stream_msg_ready_o) {
+    tick(d);
+  }
+  d->stream_msg_valid_i = 0;
 }
 
 static void issue_command(Vgbp_pe_compute_subsystem_top* d,
@@ -155,6 +204,232 @@ static bool wait_done(Vgbp_pe_compute_subsystem_top* d, int max_cycles) {
 
 static bool float_eq(float a, float b, float eps = 0.02f) {
   return std::fabs(a - b) <= eps;
+}
+
+static void write_ba_snapshot(Vgbp_pe_compute_subsystem_top* d,
+                              uint32_t base, int dim, const float* mean) {
+  const int e = message_words(dim);
+  const int words = e + dim;
+  for (int i = 0; i < ((words + 15) / 16) * 16; ++i) {
+    spm_write_word(d, base + i, 0);
+  }
+  for (int i = 0; i < dim; ++i) {
+    spm_write_word(d, base + dim + packed_index(i, i, dim), f2u(1.0f));
+    spm_write_word(d, base + e + i, f2u(mean[i]));
+  }
+}
+
+static int test_ba_two_directed_messages(Vgbp_pe_compute_subsystem_top* d) {
+  std::printf("\n=== Compute Subsystem: BA shared record, two directions ===\n");
+  reset_dut(d);
+
+  constexpr uint32_t factor_base = 0x400;
+  constexpr uint32_t landmark_snapshot = 0x600;
+  // A dim-6 compact mean can begin at an odd word address in the local SPM
+  // (for example, after its 27-word packed information matrix).
+  constexpr uint32_t camera_snapshot = 0x681;
+  const float intrinsics[4] = {517.306408f, 516.469215f, 318.64304f, 255.313989f};
+  const float camera[6] = {
+      .41741678f, .05913809f, .08906686f,
+      -.17701466f, .5149315f, .55290824f};
+  const float landmark[3] = {.04606426f, -.03407480f, .84376311f};
+  const float prediction[2] = {
+      intrinsics[0] * .1f + intrinsics[2],
+      intrinsics[1] * -.2f + intrinsics[3]};
+
+  for (int i = 0; i < 4; ++i) spm_write_word(d, i, f2u(intrinsics[i]));
+  spm_write_word(d, 6, f2u(0.58f));
+  spm_write_word(d, 7, f2u(0.44f));
+  for (int i = 0; i < 80; ++i) spm_write_word(d, factor_base + i, 0);
+  spm_write_word(d, factor_base + 36, f2u(prediction[0] + 1.0f));
+  spm_write_word(d, factor_base + 37, f2u(prediction[1] - 0.5f));
+  spm_write_word(d, factor_base + 38, f2u(4.0f));
+  spm_write_word(d, factor_base + 39, f2u(0.44f));
+  spm_write_word(d, factor_base + 40, f2u(0.44f));
+  write_ba_snapshot(d, camera_snapshot, 6, camera);
+  write_ba_snapshot(d, landmark_snapshot, 3, landmark);
+
+  clear_msg_bases(d);
+  set_msg_base(d, 0, landmark_snapshot);
+  set_msg_base(d, 1, camera_snapshot);
+  const uint64_t pair_start_cycle = sim_cycle;
+  issue_command_ex(d, 0x300, 1, 6, 2, 72, factor_base, 3);
+  const uint64_t camera_accept_cycle = sim_cycle;
+
+  // The one-entry BA FIFO must accept the complementary direction while the
+  // first command still owns the nonlinear work bank.
+  clear_msg_bases(d);
+  set_msg_base(d, 0, camera_snapshot);
+  set_msg_base(d, 1, landmark_snapshot);
+  const int pair_accept_wait =
+      issue_command_ex(d, 0x301, 1, 3, 2, 72, factor_base + 27, 6);
+  const uint64_t landmark_accept_cycle = sim_cycle;
+  check(!d->done_valid_o,
+        "BA FIFO: complementary command accepted before first completion");
+  check(pair_accept_wait == 0,
+        "BA FIFO: complementary command accepted without scheduler stall");
+  check(d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__ba_pending_valid_r,
+        "BA FIFO: complementary command retained while work bank is busy");
+  check(d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__ba_state_r != 0,
+        "BA FIFO: first command is active when complement is retained");
+  std::printf("  BA pair complementary accept wait=%d cycles\n", pair_accept_wait);
+
+  bool camera_done = wait_done(d, 10000);
+  const uint64_t camera_done_cycle = sim_cycle;
+  check(camera_done, "BA 6->3: common-core completion");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_fail_r,
+        "BA 6->3: common core fail=0");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_stream_error_r,
+        "BA 6->3: common core stream_error=0");
+  bool camera_finite = camera_done;
+  bool camera_nonzero = false;
+  for (int i = 0; i < message_words(6); ++i) {
+    const float value = u2f(spm_read_word(d, factor_base + i));
+    camera_finite &= std::isfinite(value);
+    camera_nonzero |= std::fabs(value) > 1.0e-7f;
+  }
+  check(camera_finite && camera_nonzero, "BA 6->3: finite independent message writeback");
+  check(spm_read_word(d, factor_base + 41) == 0,
+        "BA 6->3: relinearization resets cache age");
+  check(spm_read_word(d, factor_base + 42) == 1,
+        "BA 6->3: relinearization creates one shared cache generation");
+  check(spm_read_word(d, factor_base + 39) == f2u(0.58f) &&
+        spm_read_word(d, factor_base + 40) == f2u(0.58f),
+        "BA 6->3: Region commit and steady damping coefficient persisted");
+  check(d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__ba_intrinsics_valid_r,
+        "BA 6->3: first full path caches intrinsics");
+  const uint32_t cached_prediction0 = spm_read_word(d, factor_base + 52);
+  check(std::isfinite(u2f(cached_prediction0)),
+        "BA 6->3: projection cache persisted through common write engine");
+  tick(d);
+
+  bool landmark_done = wait_done(d, 10000);
+  const uint64_t landmark_done_cycle = sim_cycle;
+  check(landmark_done, "BA 3->6: common-core completion");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_fail_r,
+        "BA 3->6: common core fail=0");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_stream_error_r,
+        "BA 3->6: common core stream_error=0");
+  bool landmark_finite = landmark_done;
+  bool landmark_nonzero = false;
+  for (int i = 0; i < message_words(3); ++i) {
+    const float value = u2f(spm_read_word(d, factor_base + 27 + i));
+    landmark_finite &= std::isfinite(value);
+    landmark_nonzero |= std::fabs(value) > 1.0e-7f;
+  }
+  check(landmark_finite && landmark_nonzero,
+        "BA 3->6: finite independent message writeback");
+  check(spm_read_word(d, factor_base + 41) == 0,
+        "BA 3->6: retained result does not age shared cache twice");
+  check(spm_read_word(d, factor_base + 42) == 1,
+        "BA 3->6: opposite direction reuses shared cache generation");
+  check(spm_read_word(d, factor_base + 52) == cached_prediction0,
+        "BA 3->6: cache hit preserves projection model");
+  std::printf("  PERF BA pair setup_to_first_accept=%llu first_accept_to_done=%llu "
+              "second_accept_to_done=%llu pair_accept_to_both_done=%llu\n",
+              static_cast<unsigned long long>(camera_accept_cycle - pair_start_cycle),
+              static_cast<unsigned long long>(camera_done_cycle - camera_accept_cycle),
+              static_cast<unsigned long long>(landmark_done_cycle - landmark_accept_cycle),
+              static_cast<unsigned long long>(landmark_done_cycle - camera_accept_cycle));
+  return 0;
+}
+
+static int test_ba_invalid_geometry_drops_neutral_messages(
+    Vgbp_pe_compute_subsystem_top* d) {
+  std::printf("\n=== Compute Subsystem: BA invalid geometry drops neutral messages ===\n");
+  reset_dut(d);
+
+  constexpr uint32_t factor_base = 0x880;
+  constexpr uint32_t landmark_snapshot = 0xa00;
+  constexpr uint32_t camera_snapshot = 0xa80;
+  const float intrinsics[4] = {517.306408f, 516.469215f, 318.64304f, 255.313989f};
+  const float zero_camera[6] = {0};
+  const float zero_landmark[3] = {0};
+
+  for (int i = 0; i < 4; ++i) spm_write_word(d, i, f2u(intrinsics[i]));
+  for (int i = 0; i < 80; ++i) spm_write_word(d, factor_base + i, 0);
+  // Mark only the two output message slots, leaving cache metadata invalid.
+  for (int i = 0; i < message_words(6) + message_words(3); ++i)
+    spm_write_word(d, factor_base + i, 0xffffffffu);
+  spm_write_word(d, factor_base + 36, f2u(1.0f));
+  spm_write_word(d, factor_base + 37, f2u(1.0f));
+  spm_write_word(d, factor_base + 38, f2u(4.0f));
+  spm_write_word(d, factor_base + 39, f2u(0.4f));
+  spm_write_word(d, factor_base + 40, f2u(0.4f));
+  write_ba_snapshot(d, camera_snapshot, 6, zero_camera);
+  write_ba_snapshot(d, landmark_snapshot, 3, zero_landmark);
+
+  clear_msg_bases(d);
+  set_msg_base(d, 0, landmark_snapshot);
+  set_msg_base(d, 1, camera_snapshot);
+  issue_command_ex(d, 0x303, 1, 6, 2, 72, factor_base, 3);
+  bool camera_done = wait_done(d, 10000);
+  check(camera_done, "BA invalid 6->3: completion after neutral writeback");
+  check(d->done_node_id_o == 0x303, "BA invalid 6->3: done node id");
+  check(d->done_is_factor_o == 1, "BA invalid 6->3: done is factor");
+  for (int i = 0; i < message_words(6); ++i) {
+    char label[96];
+    std::snprintf(label, sizeof(label), "BA invalid 6->3: message[%d] is zero", i);
+    check(spm_read_word(d, factor_base + i) == 0, label);
+  }
+  check(spm_read_word(d, factor_base + 42) == 0,
+        "BA invalid 6->3: invalid model is not cached");
+
+  clear_msg_bases(d);
+  set_msg_base(d, 0, camera_snapshot);
+  set_msg_base(d, 1, landmark_snapshot);
+  issue_command_ex(d, 0x304, 1, 3, 2, 72, factor_base + 27, 6);
+  bool landmark_done = wait_done(d, 10000);
+  check(landmark_done, "BA invalid 3->6: completion after neutral writeback");
+  check(d->done_node_id_o == 0x304, "BA invalid 3->6: done node id");
+  check(d->done_is_factor_o == 1, "BA invalid 3->6: done is factor");
+  for (int i = 0; i < message_words(3); ++i) {
+    char label[96];
+    std::snprintf(label, sizeof(label), "BA invalid 3->6: message[%d] is zero", i);
+    check(spm_read_word(d, factor_base + 27 + i) == 0, label);
+  }
+  check(spm_read_word(d, factor_base + 42) == 0,
+        "BA invalid 3->6: invalid model remains uncached");
+  return 0;
+}
+
+static int test_ba_nonfinite_cavity_keeps_writeback_finite(
+    Vgbp_pe_compute_subsystem_top* d) {
+  std::printf("\n=== Compute Subsystem: BA non-finite cavity keeps writeback finite ===\n");
+  reset_dut(d);
+
+  constexpr uint32_t factor_base = 0xb00;
+  constexpr uint32_t landmark_snapshot = 0xd00;
+  constexpr uint32_t camera_snapshot = 0xd80;
+  const float intrinsics[4] = {517.306408f, 516.469215f, 318.64304f, 255.313989f};
+  const float camera[6] = {
+      .41741678f, .05913809f, .08906686f,
+      -.17701466f, .5149315f, .55290824f};
+  const float landmark[3] = {.04606426f, -.03407480f, .84376311f};
+
+  for (int i = 0; i < 4; ++i) spm_write_word(d, i, f2u(intrinsics[i]));
+  for (int i = 0; i < 80; ++i) spm_write_word(d, factor_base + i, 0);
+  spm_write_word(d, factor_base + 36, f2u(370.0f));
+  spm_write_word(d, factor_base + 37, f2u(151.0f));
+  spm_write_word(d, factor_base + 38, f2u(4.0f));
+  write_ba_snapshot(d, camera_snapshot, 6, camera);
+  write_ba_snapshot(d, landmark_snapshot, 3, landmark);
+  // A malformed cavity is downstream of the geometry frontend. The shared
+  // core may regularize it, but the committed factor message must stay finite.
+  spm_write_word(d, landmark_snapshot, 0x7fc00000u);
+
+  clear_msg_bases(d);
+  set_msg_base(d, 0, landmark_snapshot);
+  set_msg_base(d, 1, camera_snapshot);
+  issue_command_ex(d, 0x305, 1, 6, 2, 72, factor_base, 3);
+  bool done = wait_done(d, 10000);
+  check(done, "BA non-finite cavity: common-core completion");
+  for (int i = 0; i < message_words(6); ++i) {
+    char label[96];
+    std::snprintf(label, sizeof(label), "BA non-finite cavity: message[%d] is finite", i);
+    check(std::isfinite(u2f(spm_read_word(d, factor_base + i))), label);
+  }
+  return 0;
 }
 
 // ============================================================
@@ -254,6 +529,44 @@ static int test_spm_read_backpressure(Vgbp_pe_compute_subsystem_top* d) {
 }
 
 // ============================================================
+static int test_done_backpressure_across_commit(Vgbp_pe_compute_subsystem_top* d) {
+  std::printf("\n=== Compute Subsystem: completion backpressure across commit ===\n");
+  reset_dut(d);
+  constexpr int dim = 1;
+  constexpr uint32_t node_id = 0x21;
+  constexpr uint32_t base = 0x220;
+  const float eta[1] = {2.0f};
+  const float L[1] = {3.0f};
+  const float mu_old[1] = {0.0f};
+  write_belief_prior(d, base, dim, eta, L, mu_old);
+
+  d->done_ready_i = 0;
+  issue_command(d, node_id, dim, 0, 3, base);
+  for (int i = 0; i < 5000 && !d->done_valid_o; ++i) tick(d);
+  check(d->done_valid_o, "done backpressure: valid retained after write commit");
+  check(d->done_node_id_o == node_id,
+        "done backpressure: retained node_id matches command");
+  check(!d->done_is_factor_o,
+        "done backpressure: retained completion kind is variable");
+
+  bool stable = d->done_valid_o;
+  for (int i = 0; i < 32; ++i) {
+    const uint32_t held_node_id = d->done_node_id_o;
+    tick(d);
+    stable &= d->done_valid_o && d->done_node_id_o == held_node_id
+           && !d->done_is_factor_o;
+  }
+  check(stable, "done backpressure: valid and payload stable while stalled");
+
+  d->done_ready_i = 1;
+  tick(d);
+  check(!d->done_valid_o, "done backpressure: exactly one completion consumed");
+  for (int i = 0; i < 8; ++i) tick(d);
+  check(!d->done_valid_o, "done backpressure: no duplicate completion");
+  return error_count > 0 ? 1 : 0;
+}
+
+// ============================================================
 static int test_reset_during_compute(Vgbp_pe_compute_subsystem_top* d) {
   std::printf("\n=== Compute Subsystem: reset during compute ===\n");
   reset_dut(d);
@@ -322,6 +635,61 @@ static int test_belief_degree1_dim1(Vgbp_pe_compute_subsystem_top* d) {
   float mu_out = u2f(spm_read_word(d, base + 2));
   std::printf("  belief_deg1: mu=%f (expected 1.5)\n", mu_out);
   check(float_eq(mu_out, 1.5f, 0.05f), "belief_deg1: mu = (eta_prior+eta_msg) / (L_prior+L_msg)");
+  return 0;
+}
+
+// ============================================================
+static int test_streamed_belief_degree9_dim1(Vgbp_pe_compute_subsystem_top* d) {
+  std::printf("\n=== Compute Subsystem: streamed belief degree-9 dim=1 ===\n");
+  reset_dut(d);
+  const uint32_t node_id = 0x73;
+  const uint32_t prior_base = 0x730;
+  float eta[1] = {2.0f};
+  float L[1] = {3.0f};
+  float mu_old[1] = {0.0f};
+  write_belief_prior(d, prior_base, 1, eta, L, mu_old);
+
+  for (int message = 0; message < 9; message++) {
+    uint32_t base = 0x780 + uint32_t(message * 0x20);
+    for (int word = 0; word < 16; word++) spm_write_word(d, base + word, 0);
+    spm_write_word(d, base + 0, f2u(float(message + 1)));
+    spm_write_word(d, base + 1, f2u(1.0f));
+  }
+
+  d->cmd_stream_messages_i = 1;
+  std::printf("  streamed degree-9 memory:");
+  for (int message = 0; message < 9; message++) {
+    std::printf(" (%g,%g)",
+                u2f(spm_read_word(d, 0x780 + uint32_t(message * 0x20))),
+                u2f(spm_read_word(d, 0x781 + uint32_t(message * 0x20))));
+  }
+  std::printf("\n");
+  issue_command(d, node_id, 1, 9, 3, prior_base);
+  std::printf("  streamed degree-9 descriptors: prior=%d msg0=%d base0=0x%x degree=%u\n",
+              d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__cmd_r.operand_desc[0].valid,
+              d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__cmd_r.operand_desc[1].valid,
+              d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__cmd_r.operand_desc[1].base_addr,
+              d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__cmd_r.degree);
+  for (int message = 0; message < 9; message++) {
+    issue_stream_message(d, 0x780 + uint32_t(message * 0x20), 1);
+  }
+
+  bool ok = false;
+  for (int cycles = 0; cycles < 20000; cycles++) {
+    tick(d);
+    if (d->done_valid_o) { ok = true; break; }
+  }
+  check(ok, "streamed degree-9: done_valid_o asserted");
+  if (!ok) return 1;
+  for (int i = 0; i < 200; i++) tick(d);
+
+  float mu_out = u2f(spm_read_word(d, prior_base + 2));
+  // eta = 2 + sum(1..9) = 47, lambda = 3 + 9 = 12.
+  std::printf("  streamed degree-9: eta=%f lambda=%f mu=%f (expected %f)\n",
+              u2f(spm_read_word(d, prior_base + 0)),
+              u2f(spm_read_word(d, prior_base + 1)), mu_out, 47.0f / 12.0f);
+  check(float_eq(mu_out, 47.0f / 12.0f, 0.05f),
+        "streamed degree-9: all dynamic messages accumulated");
   return 0;
 }
 
@@ -775,11 +1143,19 @@ int run_test(int argc, char** argv) {
   failures += (error_count > start_err);
 
   start_err = error_count;
+  test_done_backpressure_across_commit(dut);
+  failures += (error_count > start_err);
+
+  start_err = error_count;
   test_reset_during_compute(dut);
   failures += (error_count > start_err);
 
   start_err = error_count;
   test_belief_degree1_dim1(dut);
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_streamed_belief_degree9_dim1(dut);
   failures += (error_count > start_err);
 
   start_err = error_count;
@@ -808,6 +1184,18 @@ int run_test(int argc, char** argv) {
 
   start_err = error_count;
   test_factor_dim6_full_static_layout(dut);
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_ba_two_directed_messages(dut);
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_ba_invalid_geometry_drops_neutral_messages(dut);
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_ba_nonfinite_cavity_keeps_writeback_finite(dut);
   failures += (error_count > start_err);
 
   std::printf("\n========================================\n");

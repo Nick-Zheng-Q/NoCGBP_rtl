@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -27,7 +28,7 @@ def resolve_sim_src() -> Path:
 SIM_SRC = resolve_sim_src()
 SCOTCH_HELPER_BASENAME = "gbp_partition_scotch_ref_bin"
 BA_WORKLOAD_TOKEN = "bal_fr1desk_small"
-BA_DATASET_REL_PATH = "data/fr1desk_small.txt"
+BA_DATASET_REL_PATH = "nocbp_verilator/data/fr1desk_small.txt"
 WORKLOADS = ("synthetic_line", "synthetic_lattice", BA_WORKLOAD_TOKEN)
 BA_ALLOWED_TOPOLOGIES = ((2, 2, 1), (16, 4, 4), (32, 8, 4))
 
@@ -179,6 +180,15 @@ def tokenize_bal_txt(dataset_path: Path) -> list[str]:
     return tokens
 
 
+def file_sha256(path: Path) -> str:
+    """Return the content hash recorded in every deterministic BA artifact."""
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def parse_ba_bal_metadata(dataset_path: Path) -> dict[str, object]:
     tokens = tokenize_bal_txt(dataset_path)
     if len(tokens) < 3:
@@ -319,6 +329,7 @@ int main(int argc, char **argv) {
         _ = helper_src.write_text(helper_src_text, encoding="utf-8")
 
         gbp_sources = [
+            SIM_SRC / "runtime_config.cpp",
             SIM_SRC / "gbp" / "BAFactorGraph.cpp",
             SIM_SRC / "gbp" / "FactorGraph.cpp",
             SIM_SRC / "gbp" / "FactorNode.cpp",
@@ -560,6 +571,7 @@ int main(int argc, char **argv) {
         _ = helper_src.write_text(helper_src_text, encoding="utf-8")
 
         gbp_sources = [
+            SIM_SRC / "runtime_config.cpp",
             SIM_SRC / "gbp" / "BAFactorGraph.cpp",
             SIM_SRC / "gbp" / "FactorGraph.cpp",
             SIM_SRC / "gbp" / "FactorNode.cpp",
@@ -607,6 +619,43 @@ def local_round_robin_mapping(n_fac: int, n_var: int, pes: int) -> tuple[list[li
     for variable_id in range(n_var):
         var_mapping_table[variable_id % pes].append(variable_id)
     return fac_mapping_table, var_mapping_table
+
+
+def load_simulator_mapping(
+    mapping_path: Path, n_fac: int, n_var: int, pes: int
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Load the exact FactorGraphManager FACTORS/VARIABLES mapping format."""
+    tables = {
+        "FACTORS": [[] for _ in range(pes)],
+        "VARIABLES": [[] for _ in range(pes)],
+    }
+    section: str | None = None
+    for raw_line in mapping_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line in tables:
+            section = line
+            continue
+        if section is None or not line.startswith("PE") or ":" not in line:
+            raise ValueError(f"malformed simulator mapping line: {raw_line!r}")
+        pe_token, ids_token = line.split(":", 1)
+        pe = int(pe_token[2:])
+        if not 0 <= pe < pes:
+            raise ValueError(f"mapping PE index {pe} outside [0,{pes})")
+        tables[section][pe] = [int(token) for token in ids_token.split()]
+
+    def validate(kind: str, expected: int) -> None:
+        flattened = [node_id for per_pe in tables[kind] for node_id in per_pe]
+        if len(flattened) != expected or sorted(flattened) != list(range(expected)):
+            raise ValueError(
+                f"{kind} mapping must contain every ID exactly once: "
+                f"got {len(flattened)}, expected {expected}"
+            )
+
+    validate("FACTORS", n_fac)
+    validate("VARIABLES", n_var)
+    return tables["FACTORS"], tables["VARIABLES"]
 
 
 def scotch_mapping_from_simulator(
@@ -681,6 +730,7 @@ def export_partition(
     line_nodes: int,
     lattice_rows: int,
     lattice_cols: int,
+    mapping_path: Path | None = None,
 ) -> dict[str, object]:
     validate_partition_contract(contract)
     if contract.workload == BA_WORKLOAD_TOKEN:
@@ -697,7 +747,14 @@ def export_partition(
 
     fallback_used = False
     mapping_backend = ""
-    if contract.partition_mode == "factor_variable_split":
+    mapping_hash = ""
+    if mapping_path is not None:
+        fac_mapping_table, var_mapping_table = load_simulator_mapping(
+            mapping_path, n_fac, n_var, contract.pe_count
+        )
+        mapping_backend = "simulator_mapping_file"
+        mapping_hash = file_sha256(mapping_path)
+    elif contract.partition_mode == "factor_variable_split":
         fac_mapping_table, var_mapping_table = factor_variable_split_mapping(n_fac, n_var, contract.pe_count)
         fallback_used = True
         mapping_backend = "fixed_fallback"
@@ -720,7 +777,7 @@ def export_partition(
         ba_metadata = parse_ba_bal_metadata(Path(dataset_path))
 
     artifact: dict[str, object] = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "partition_contract": contract.as_dict(),
         "workload": contract.workload,
         "seed": contract.seed,
@@ -740,11 +797,17 @@ def export_partition(
             "fallback_rule": "pe0_factors_pe1_variables",
             "source_of_truth": "nocbp_simulator/pe/FactorGraphManager.cpp:scotchMapping",
             "mapping_backend": mapping_backend,
+            "mapping_file_sha256": mapping_hash,
             "scotch_helper_binary": f"ephemeral_tmp_build/{SCOTCH_HELPER_BASENAME}",
             "mesh_x": contract.mesh_x,
             "mesh_y": contract.mesh_y,
         },
     }
+    if contract.workload == BA_WORKLOAD_TOKEN:
+        artifact["dataset"] = {
+            "path": BA_DATASET_REL_PATH,
+            "sha256": file_sha256(Path(dataset_path)),
+        }
     return artifact
 
 
@@ -758,6 +821,7 @@ def main() -> int:
     _ = parser.add_argument("--mesh-x", required=True, type=int)
     _ = parser.add_argument("--mesh-y", required=True, type=int)
     _ = parser.add_argument("--dataset", default="")
+    _ = parser.add_argument("--mapping-file", default="")
     _ = parser.add_argument("--line-nodes", type=int, default=16)
     _ = parser.add_argument("--lattice-rows", type=int, default=4)
     _ = parser.add_argument("--lattice-cols", type=int, default=4)
@@ -772,6 +836,7 @@ def main() -> int:
     mesh_x_obj = args_dict.get("mesh_x")
     mesh_y_obj = args_dict.get("mesh_y")
     dataset_obj = args_dict.get("dataset")
+    mapping_file_obj = args_dict.get("mapping_file")
     line_nodes_obj = args_dict.get("line_nodes")
     lattice_rows_obj = args_dict.get("lattice_rows")
     lattice_cols_obj = args_dict.get("lattice_cols")
@@ -792,6 +857,8 @@ def main() -> int:
         raise TypeError("--mesh-y must be int")
     if not isinstance(dataset_obj, str):
         raise TypeError("--dataset must be string")
+    if not isinstance(mapping_file_obj, str):
+        raise TypeError("--mapping-file must be string")
     if not isinstance(line_nodes_obj, int):
         raise TypeError("--line-nodes must be int")
     if not isinstance(lattice_rows_obj, int):
@@ -813,6 +880,9 @@ def main() -> int:
     dataset_path = ""
     if workload_obj == BA_WORKLOAD_TOKEN:
         dataset_path = str(resolve_ba_dataset(dataset_obj))
+    mapping_path = Path(mapping_file_obj).resolve() if mapping_file_obj else None
+    if mapping_path is not None and not mapping_path.is_file():
+        raise FileNotFoundError(mapping_path)
 
     artifact = export_partition(
         contract=contract,
@@ -820,6 +890,7 @@ def main() -> int:
         line_nodes=line_nodes_obj,
         lattice_rows=lattice_rows_obj,
         lattice_cols=lattice_cols_obj,
+        mapping_path=mapping_path,
     )
 
     output_path = (ROOT / output_obj).resolve()

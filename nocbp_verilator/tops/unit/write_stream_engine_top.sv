@@ -37,7 +37,8 @@ module write_stream_engine_top
     .spm_wr_ready_i   (i_spm_wr_ready),
     .spm_wr_addr_o    (o_spm_wr_addr),
     .spm_wr_data_o    (o_spm_wr_data),
-    .spm_wr_wstrb_o   (o_spm_wr_wstrb)
+    .spm_wr_wstrb_o   (o_spm_wr_wstrb),
+    .done_valid_o     ()
   );
 
 endmodule

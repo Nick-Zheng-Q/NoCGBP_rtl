@@ -7,7 +7,7 @@ module metadata_scanner
 #(
     parameter int NODE_ID_W     = gbp_pkg::NODE_ID_W
     , parameter int DOF_W       = gbp_pkg::DOF_W
-    , parameter int ADJ_COUNT_W = gbp_pkg::ADJ_COUNT_W
+    , parameter int ADJ_COUNT_W = gbp_pkg::NODE_ADJ_COUNT_W
     , parameter int STATE_WORDS_W = gbp_pkg::STATE_WORDS_W
     , parameter int SPM_ADDR_W  = gbp_pkg::SPM_ADDR_W
     , parameter int BEAT_BITS   = gbp_pkg::BEAT_BITS
@@ -47,6 +47,7 @@ module metadata_scanner
     , output logic [ADJ_COUNT_W-1:0] info_adj_count_o
     , output logic [SPM_ADDR_W-1:0] info_state_base_o
     , output logic [STATE_WORDS_W-1:0] info_state_words_o
+    , output logic                 info_is_ba_factor_o
 
     // My coordinates (for local/remote classification)
     , input  logic [X_CORD_W-1:0]  my_x_i
@@ -56,21 +57,22 @@ module metadata_scanner
   logic rst_i;
   assign rst_i = ~rst_n_i;
 
-  // NodeHeader layout (packed in a beat):
-  // [NODE_ID_W-1:0]                    node_id
-  // [NODE_ID_W+DOF_W-1:NODE_ID_W]     dof
-  // [+: ADJ_COUNT_W]                   adj_count
-  // [+: SPM_ADDR_W]                    adj_base
-  // [+: SPM_ADDR_W]                    state_base
-  // [+: STATE_WORDS_W]                 state_words
+  // Node-header fields are decoded with gbp_pkg positions.  In particular the
+  // adjacency count combines the legacy low nibble with bits [62:56].  A BA
+  // instance sets ADJ_COUNT_W to NODE_ADJ_COUNT_W; legacy instances can still
+  // request a narrowed compatibility view.
   localparam int HEADER_WORDS = 2;  // 2 words per header (1 beat = 64 bits)
-  // Keep parameterized unit-test instances valid.  These positions match the
-  // package header layout when the package's default widths are used.
-  localparam int LOCAL_HDR_DOF_LSB = NODE_ID_W;
-  localparam int LOCAL_HDR_ADJ_COUNT_LSB = LOCAL_HDR_DOF_LSB + DOF_W;
-  localparam int LOCAL_HDR_ADJ_BASE_LSB = LOCAL_HDR_ADJ_COUNT_LSB + ADJ_COUNT_W;
-  localparam int LOCAL_HDR_STATE_BASE_LSB = LOCAL_HDR_ADJ_BASE_LSB + SPM_ADDR_W;
-  localparam int LOCAL_HDR_STATE_WORDS_LSB = LOCAL_HDR_STATE_BASE_LSB + SPM_ADDR_W;
+  // Some older unit wrappers deliberately instantiate narrower synthetic
+  // layouts.  Those are not legal BA image layouts, but retaining their
+  // parameterized field positions keeps the legacy regression useful.
+  localparam int LEGACY_HDR_DOF_LSB = NODE_ID_W;
+  localparam int LEGACY_HDR_ADJ_COUNT_LSB = LEGACY_HDR_DOF_LSB + DOF_W;
+  localparam int LEGACY_HDR_ADJ_BASE_LSB = LEGACY_HDR_ADJ_COUNT_LSB + ADJ_COUNT_W;
+  localparam int LEGACY_HDR_STATE_BASE_LSB = LEGACY_HDR_ADJ_BASE_LSB + SPM_ADDR_W;
+  localparam int LEGACY_HDR_STATE_WORDS_LSB = LEGACY_HDR_STATE_BASE_LSB + SPM_ADDR_W;
+  localparam bit USE_PACKAGE_HEADER_LAYOUT =
+      (NODE_ID_W == gbp_pkg::NODE_ID_W) && (DOF_W == gbp_pkg::DOF_W) &&
+      (SPM_ADDR_W == gbp_pkg::SPM_ADDR_W) && (STATE_WORDS_W == gbp_pkg::STATE_WORDS_W);
 
   // AdjEntry layout (packed in lower 32 bits of 64-bit beat):
   // [NODE_ID_W-1:0]                    neighbor_id
@@ -100,6 +102,7 @@ module metadata_scanner
   logic [SPM_ADDR_W-1:0]    hdr_adj_base_r;
   logic [SPM_ADDR_W-1:0]    hdr_state_base_r;
   logic [STATE_WORDS_W-1:0] hdr_state_words_r;
+  logic                     hdr_is_ba_factor_r;
 
   // AdjEntry scan counter
   logic [ADJ_COUNT_W-1:0] adj_idx_r;
@@ -150,6 +153,7 @@ module metadata_scanner
   assign info_adj_count_o    = hdr_adj_count_r;
   assign info_state_base_o   = hdr_state_base_r;
   assign info_state_words_o  = hdr_state_words_r;
+  assign info_is_ba_factor_o = hdr_is_ba_factor_r;
 
   // FSM
   always_ff @(posedge clk_i) begin
@@ -163,6 +167,7 @@ module metadata_scanner
       hdr_adj_base_r <= '0;
       hdr_state_base_r <= '0;
       hdr_state_words_r <= '0;
+      hdr_is_ba_factor_r <= 1'b0;
       adj_idx_r <= '0;
       adj_neighbor_id_r <= '0;
       adj_neighbor_x_r <= '0;
@@ -192,11 +197,21 @@ module metadata_scanner
         S_RD_HEADER: begin
           if (spm_rd_ready_i) begin
             spm_rd_pending_r <= 1'b0;
-            hdr_dof_r          <= spm_rd_data_i[LOCAL_HDR_DOF_LSB +: DOF_W];
-            hdr_adj_count_r    <= spm_rd_data_i[LOCAL_HDR_ADJ_COUNT_LSB +: ADJ_COUNT_W];
-            hdr_adj_base_r     <= spm_rd_data_i[LOCAL_HDR_ADJ_BASE_LSB +: SPM_ADDR_W];
-            hdr_state_base_r   <= spm_rd_data_i[LOCAL_HDR_STATE_BASE_LSB +: SPM_ADDR_W];
-            hdr_state_words_r  <= spm_rd_data_i[LOCAL_HDR_STATE_WORDS_LSB +: STATE_WORDS_W];
+            if (USE_PACKAGE_HEADER_LAYOUT) begin
+              hdr_dof_r          <= spm_rd_data_i[HDR_DOF_LSB +: DOF_W];
+              hdr_adj_count_r    <= node_header_adj_count(spm_rd_data_i);
+              hdr_adj_base_r     <= spm_rd_data_i[HDR_ADJ_BASE_LSB +: SPM_ADDR_W];
+              hdr_state_base_r   <= spm_rd_data_i[HDR_STATE_BASE_LSB +: SPM_ADDR_W];
+              hdr_state_words_r  <= spm_rd_data_i[HDR_STATE_WORDS_LSB +: STATE_WORDS_W];
+              hdr_is_ba_factor_r <= spm_rd_data_i[HDR_IS_BA_FACTOR_BIT];
+            end else begin
+              hdr_dof_r          <= spm_rd_data_i[LEGACY_HDR_DOF_LSB +: DOF_W];
+              hdr_adj_count_r    <= spm_rd_data_i[LEGACY_HDR_ADJ_COUNT_LSB +: ADJ_COUNT_W];
+              hdr_adj_base_r     <= spm_rd_data_i[LEGACY_HDR_ADJ_BASE_LSB +: SPM_ADDR_W];
+              hdr_state_base_r   <= spm_rd_data_i[LEGACY_HDR_STATE_BASE_LSB +: SPM_ADDR_W];
+              hdr_state_words_r  <= spm_rd_data_i[LEGACY_HDR_STATE_WORDS_LSB +: STATE_WORDS_W];
+              hdr_is_ba_factor_r <= 1'b0;
+            end
             state_r <= S_PARSE_HDR;
           end
         end

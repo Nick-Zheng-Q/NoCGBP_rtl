@@ -29,6 +29,7 @@ static void reset_dut(Vpull_server_top* dut) {
   dut->req_fetch_src_x_i = 0;
   dut->req_fetch_src_y_i = 0;
   dut->req_txn_id_i = 0;
+  dut->req_ba_snapshot_i = 0;
   dut->tx_fetch_resp_ready_i = 1;
   for (int i = 0; i < 5; ++i) tick(dut);
   dut->rst_n = 1;
@@ -411,6 +412,152 @@ static int test_max_state_words(Vpull_server_top* dut) {
   return pass ? 0 : 1;
 }
 
+// ── Test Case 7: BA compact camera snapshot ──
+static int test_ba_camera_snapshot(Vpull_server_top* dut) {
+  printf("  Test Case 7: BA Compact Camera Snapshot...");
+  reset_dut(dut);
+  int pass = 1;
+  dut->req_valid_i = 1;
+  dut->req_target_node_id_i = 0x13;
+  dut->req_consumer_node_id_i = 0x23;
+  dut->req_is_factor_i = 0;
+  dut->req_fetch_src_x_i = 2;
+  dut->req_fetch_src_y_i = 1;
+  dut->req_txn_id_i = 0x09;
+  dut->req_ba_snapshot_i = 1;
+  tick(dut);
+  dut->req_valid_i = 0;
+  dut->req_ba_snapshot_i = 0;
+
+  int data_count = 0;
+  int done_seen = 0;
+  int words_ok = 1;
+  int length_ok = 0;
+  for (int i = 0; i < 180; ++i) {
+    eval_fall(dut);
+    if (dut->tx_fetch_resp_valid_o) {
+      if (dut->tx_fetch_resp_data_valid_o) {
+        if (dut->tx_fetch_resp_state_words_o == 33) length_ok = 1;
+        if (data_count >= 33 || dut->tx_fetch_resp_data_o != uint32_t(0xC0000000u + data_count)) {
+          fprintf(stderr, "\n    FAIL: compact data[%d]=0x%x", data_count, dut->tx_fetch_resp_data_o);
+          words_ok = 0;
+        }
+        if ((data_count == 32) != bool(dut->tx_fetch_resp_last_o)) {
+          fprintf(stderr, "\n    FAIL: compact tx_last mismatch at word %d", data_count);
+          words_ok = 0;
+        }
+        data_count++;
+      } else {
+        done_seen++;
+      }
+    }
+    tick(dut);
+  }
+  if (data_count != 33 || !length_ok || done_seen != 1 || !words_ok) {
+    fprintf(stderr, "\n    FAIL: data_count=%d length_ok=%d done=%d", data_count, length_ok, done_seen);
+    pass = 0;
+  }
+  printf("%s\n", pass ? "PASS" : "FAIL");
+  return pass ? 0 : 1;
+}
+
+// ── Test Case 8: BA compact landmark snapshot ──
+static int test_ba_landmark_snapshot(Vpull_server_top* dut) {
+  printf("  Test Case 8: BA Compact Landmark Snapshot...");
+  reset_dut(dut);
+  int pass = 1;
+  dut->req_valid_i = 1;
+  dut->req_target_node_id_i = 0x14;
+  dut->req_consumer_node_id_i = 0x24;
+  dut->req_is_factor_i = 0;
+  dut->req_fetch_src_x_i = 2;
+  dut->req_fetch_src_y_i = 1;
+  dut->req_txn_id_i = 0x0A;
+  dut->req_ba_snapshot_i = 1;
+  tick(dut);
+  dut->req_valid_i = 0;
+  dut->req_ba_snapshot_i = 0;
+
+  int data_count = 0;
+  int done_seen = 0;
+  int words_ok = 1;
+  int length_ok = 0;
+  for (int i = 0; i < 80; ++i) {
+    eval_fall(dut);
+    if (dut->tx_fetch_resp_valid_o) {
+      if (dut->tx_fetch_resp_data_valid_o) {
+        if (dut->tx_fetch_resp_state_words_o == 12) length_ok = 1;
+        if (data_count >= 12 || dut->tx_fetch_resp_data_o != uint32_t(0xD0000000u + data_count)) {
+          fprintf(stderr, "\n    FAIL: compact landmark data[%d]=0x%x",
+                  data_count, dut->tx_fetch_resp_data_o);
+          words_ok = 0;
+        }
+        if ((data_count == 11) != bool(dut->tx_fetch_resp_last_o)) {
+          fprintf(stderr, "\n    FAIL: compact landmark tx_last mismatch at word %d", data_count);
+          words_ok = 0;
+        }
+        data_count++;
+      } else {
+        done_seen++;
+      }
+    }
+    tick(dut);
+  }
+  if (data_count != 12 || !length_ok || done_seen != 1 || !words_ok) {
+    fprintf(stderr, "\n    FAIL: data_count=%d length_ok=%d done=%d", data_count, length_ok, done_seen);
+    pass = 0;
+  }
+  printf("%s\n", pass ? "PASS" : "FAIL");
+  return pass ? 0 : 1;
+}
+
+// A BA-factor header points directly at one directed output message.  Remote
+// variables need that compact message, not the complete 72-word factor record.
+static int test_ba_factor_message(Vpull_server_top* dut) {
+  printf("  Test Case 9: BA Directed Factor Message...");
+  reset_dut(dut);
+  int pass = 1;
+  dut->req_valid_i = 1;
+  dut->req_target_node_id_i = 0x15;
+  dut->req_consumer_node_id_i = 0x25;
+  dut->req_is_factor_i = 1;
+  dut->req_txn_id_i = 0x1F;
+  dut->req_ba_snapshot_i = 0;
+  tick(dut);
+  dut->req_valid_i = 0;
+
+  int data_count = 0;
+  int done_seen = 0;
+  for (int i = 0; i < 160; ++i) {
+    eval_fall(dut);
+    if (dut->tx_fetch_resp_valid_o) {
+      if (dut->tx_fetch_resp_data_valid_o) {
+        if (dut->tx_fetch_resp_state_words_o != 27
+            || data_count >= 27
+            || dut->tx_fetch_resp_data_o
+                   != uint32_t(0xE0000000u + data_count)
+            || (bool(dut->tx_fetch_resp_last_o) != (data_count == 26))) {
+          fprintf(stderr, "\n    FAIL: directed data[%d]=0x%x words=%u last=%u",
+                  data_count, dut->tx_fetch_resp_data_o,
+                  unsigned(dut->tx_fetch_resp_state_words_o),
+                  unsigned(dut->tx_fetch_resp_last_o));
+          pass = 0;
+        }
+        ++data_count;
+      } else {
+        ++done_seen;
+      }
+    }
+    tick(dut);
+  }
+  if (data_count != 27 || done_seen != 1) {
+    fprintf(stderr, "\n    FAIL: data_count=%d done=%d", data_count, done_seen);
+    pass = 0;
+  }
+  printf("%s\n", pass ? "PASS" : "FAIL");
+  return pass ? 0 : 1;
+}
+
 int run_test(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
   auto* dut = new Vpull_server_top;
@@ -424,11 +571,14 @@ int run_test(int argc, char** argv) {
   failures += test_tx_last_and_data_valid(dut);
   failures += test_zero_state_words(dut);
   failures += test_max_state_words(dut);
+  failures += test_ba_camera_snapshot(dut);
+  failures += test_ba_landmark_snapshot(dut);
+  failures += test_ba_factor_message(dut);
 
   if (failures == 0) {
-    printf("\nAll 6 tests PASSED\n");
+    printf("\nAll 9 tests PASSED\n");
   } else {
-    printf("\n%d of 6 tests FAILED\n", failures);
+    printf("\n%d of 9 tests FAILED\n", failures);
   }
 
   delete dut;

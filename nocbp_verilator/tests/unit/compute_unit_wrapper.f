@@ -17,6 +17,7 @@
 ../v/gbp_pe/compute_core/cavity_builder.sv
 ../v/gbp_pe/compute_core/rhs_builder_for_message.sv
 ../v/gbp_pe/compute_core/ldlt_solve_core.sv
+../v/gbp_pe/compute_core/gbp_shared_fp_fabric.sv
 ../v/gbp_pe/compute_core/schur_update_unit.sv
 ../v/gbp_pe/compute_core/damping_unit.sv
 ../v/gbp_pe/compute_core/belief_operand_unpacker.sv

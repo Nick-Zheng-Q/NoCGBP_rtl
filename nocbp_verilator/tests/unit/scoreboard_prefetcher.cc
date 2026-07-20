@@ -49,10 +49,33 @@ static int consume_fetch(Vscoreboard_prefetcher_top* d) {
   d->fetch_req_ready_i=1;
   for(int i=0;i<10;i++) {
     eval_fall(d);
-    if(d->fetch_req_valid_o) { int t=d->fetch_req_txn_id_o; tick(d); for(int j=0;j<3;j++) tick(d); d->fetch_req_ready_i=0; return t; }
+    if(d->fetch_req_valid_o) {
+      int t=d->fetch_req_txn_id_o;
+      tick(d);
+      d->fetch_req_ready_i=0;
+      for(int j=0;j<3;j++) tick(d);
+      return t;
+    }
     tick(d);
   }
   d->fetch_req_ready_i=0; return -1;
+}
+
+static int consume_fetch_with_staging_base(Vscoreboard_prefetcher_top* d, int* staging_base) {
+  d->fetch_req_ready_i=1;
+  for(int i=0;i<10;i++) {
+    eval_fall(d);
+    if(d->fetch_req_valid_o) {
+      int t=d->fetch_req_txn_id_o;
+      *staging_base=d->staging_reserve_base_o;
+      if(d->staging_reserve_txn_id_o != t) return -1;
+      tick(d); d->fetch_req_ready_i=0; for(int j=0;j<3;j++) tick(d);
+      return t;
+    }
+    tick(d);
+  }
+  d->fetch_req_ready_i=0;
+  return -1;
 }
 
 static void complete_fetch(Vscoreboard_prefetcher_top* d, int txn, uint16_t consumer_node) {
@@ -140,7 +163,7 @@ static int test_duplicate_notification(Vscoreboard_prefetcher_top* d) {
 }
 
 static int test_out_of_order_complete(Vscoreboard_prefetcher_top* d) {
-  printf("  Test Case 5: Out-of-Order Completion...");
+  printf("  Test Case 5: Concurrent Sources, Out-of-Order Completion...");
   reset_dut(d); int pass = 1;
   // Two edges for node 40
   reg_edge(d, 40, 0x30, 1, 0, 0, 0, 0);
@@ -149,14 +172,69 @@ static int test_out_of_order_complete(Vscoreboard_prefetcher_top* d) {
   // consume_fetch advances all pending edges to IN_FLIGHT.
   int t0 = consume_fetch(d);
   if (t0 < 0) { fprintf(stderr, "\n    FAIL: no fetch"); pass = 0; }
-  complete_fetch(d, t0, 40);
-  eval_fall(d);
-  if (READY(40)) { fprintf(stderr, "\n    FAIL: node_ready[40]=1 after only first fetch done"); pass = 0; }
   int t1 = consume_fetch(d);
-  if (t1 < 0) { fprintf(stderr, "\n    FAIL: no second fetch"); pass = 0; }
+  if (t1 < 0 || t1 == t0) { fprintf(stderr, "\n    FAIL: no concurrent second fetch"); pass = 0; }
+  eval_fall(d);
+  if (d->scoreboard_occupancy_o != 2) {
+    fprintf(stderr, "\n    FAIL: occ=%d exp 2", d->scoreboard_occupancy_o); pass = 0;
+  }
   complete_fetch(d, t1, 40);
   eval_fall(d);
+  if (READY(40)) { fprintf(stderr, "\n    FAIL: node_ready[40]=1 after newer txn completed first"); pass = 0; }
+  if (d->scoreboard_occupancy_o != 1) {
+    fprintf(stderr, "\n    FAIL: occ=%d exp 1 after newer txn", d->scoreboard_occupancy_o); pass = 0;
+  }
+  complete_fetch(d, t0, 40);
+  eval_fall(d);
   if (!READY(40)) { fprintf(stderr, "\n    FAIL: node_ready[40]=0 after both done"); pass = 0; }
+  printf("%s\n", pass ? "PASS" : "FAIL"); return pass ? 0 : 1;
+}
+
+static int test_same_source_serialization(Vscoreboard_prefetcher_top* d) {
+  printf("  Test Case 10: Same Source Serialization...");
+  reset_dut(d); int pass = 1;
+  reg_edge(d, 52, 0x70, 3, 2, 0, 0, 0);
+  reg_edge(d, 52, 0x71, 3, 2, 0, 1, 1);
+  int t0 = consume_fetch(d);
+  if (t0 < 0) { fprintf(stderr, "\n    FAIL: no first fetch"); pass = 0; }
+  int t1 = consume_fetch(d);
+  if (t1 >= 0) {
+    fprintf(stderr, "\n    FAIL: second same-source fetch issued while first was live"); pass = 0;
+  }
+  eval_fall(d);
+  if (d->scoreboard_occupancy_o != 1) {
+    fprintf(stderr, "\n    FAIL: occ=%d exp 1", d->scoreboard_occupancy_o); pass = 0;
+  }
+  complete_fetch(d, t0, 52);
+  t1 = consume_fetch(d);
+  if (t1 < 0 || t1 == t0) {
+    fprintf(stderr, "\n    FAIL: second fetch did not issue after first completed"); pass = 0;
+  }
+  complete_fetch(d, t1, 52);
+  eval_fall(d);
+  if (!READY(52) || d->scoreboard_occupancy_o != 0) {
+    fprintf(stderr, "\n    FAIL: final ready=%d occ=%d", READY(52), d->scoreboard_occupancy_o); pass = 0;
+  }
+  printf("%s\n", pass ? "PASS" : "FAIL"); return pass ? 0 : 1;
+}
+
+static int test_duplicate_completion_ignored(Vscoreboard_prefetcher_top* d) {
+  printf("  Test Case 11: Duplicate Completion Ignored...");
+  reset_dut(d); int pass = 1;
+  reg_edge(d, 53, 0x72, 1, 1, 0, 0, 0);
+  reg_edge(d, 53, 0x73, 2, 2, 0, 1, 1);
+  int t0 = consume_fetch(d), t1 = consume_fetch(d);
+  complete_fetch(d, t0, 53);
+  complete_fetch(d, t0, 53);
+  eval_fall(d);
+  if (d->scoreboard_occupancy_o != 1 || READY(53)) {
+    fprintf(stderr, "\n    FAIL: duplicate changed occ=%d ready=%d", d->scoreboard_occupancy_o, READY(53)); pass = 0;
+  }
+  complete_fetch(d, t1, 53);
+  eval_fall(d);
+  if (d->scoreboard_occupancy_o != 0 || !READY(53)) {
+    fprintf(stderr, "\n    FAIL: final occ=%d ready=%d", d->scoreboard_occupancy_o, READY(53)); pass = 0;
+  }
   printf("%s\n", pass ? "PASS" : "FAIL"); return pass ? 0 : 1;
 }
 
@@ -176,10 +254,18 @@ static int test_reset_inflight(Vscoreboard_prefetcher_top* d) {
   tick(d); d->reset_valid_i = 0;
   for (int i = 0; i < 3; i++) tick(d);
   eval_fall(d);
-  if (d->scoreboard_occupancy_o != 0) {
-    fprintf(stderr, "\n    FAIL: occ=%d exp 0 after reset", d->scoreboard_occupancy_o); pass = 0;
+  // Reset removes the consumer context but cannot cancel a NoC response that
+  // may already be in flight. Keep the physical slot occupied until that
+  // response completes, otherwise a later request could overwrite its data.
+  if (d->scoreboard_occupancy_o != 1) {
+    fprintf(stderr, "\n    FAIL: occ=%d exp 1 while stale response drains", d->scoreboard_occupancy_o); pass = 0;
   }
   if (READY(50)) { fprintf(stderr, "\n    FAIL: node_ready[50]=1 after reset"); pass = 0; }
+  complete_fetch(d, t, 50);
+  eval_fall(d);
+  if (d->scoreboard_occupancy_o != 0) {
+    fprintf(stderr, "\n    FAIL: occ=%d exp 0 after stale completion", d->scoreboard_occupancy_o); pass = 0;
+  }
   printf("%s\n", pass ? "PASS" : "FAIL"); return pass ? 0 : 1;
 }
 
@@ -232,6 +318,36 @@ static int test_adj_ready_basic(Vscoreboard_prefetcher_top* d) {
   printf("%s\n", pass ? "PASS" : "FAIL"); return pass ? 0 : 1;
 }
 
+static int test_staging_slot_wrap(Vscoreboard_prefetcher_top* d) {
+  printf("  Test Case 9: staging slot wrap after 32 transactions...");
+  reset_dut(d); int pass = 1;
+  for (int i = 0; i < 33; i++) {
+    reg_edge(d, 61, 0x80 + i, 1, 0, 0, i, i == 32);
+  }
+  for (int i = 0; i < 33; i++) {
+    int staging_base = -1;
+    int t = consume_fetch_with_staging_base(d, &staging_base);
+    if (t < 0) {
+      fprintf(stderr, "\n    FAIL: no fetch for transaction %d", i); pass = 0; break;
+    }
+    int expected_base = 0x3BC0 + ((t & 31) * 34);
+    if (staging_base != expected_base) {
+      fprintf(stderr, "\n    FAIL: txn %d base=0x%x expected 0x%x", t, staging_base, expected_base);
+      pass = 0;
+    }
+    if (i == 32 && (t != 32 || staging_base != 0x3BC0)) {
+      fprintf(stderr, "\n    FAIL: txn 32 did not reuse physical slot 0"); pass = 0;
+    }
+    complete_fetch(d, t, 61);
+  }
+  eval_fall(d);
+  if (!READY(61)) { fprintf(stderr, "\n    FAIL: node_ready[61]=0 after all fetches"); pass = 0; }
+  if (d->scoreboard_occupancy_o != 0) {
+    fprintf(stderr, "\n    FAIL: occ=%d exp 0", d->scoreboard_occupancy_o); pass = 0;
+  }
+  printf("%s\n", pass ? "PASS" : "FAIL"); return pass ? 0 : 1;
+}
+
 int run_test(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
   auto* d = new Vscoreboard_prefetcher_top;
@@ -245,6 +361,9 @@ int run_test(int argc, char** argv) {
   f += test_reset_inflight(d);
   f += test_serialized_fetches(d);
   f += test_adj_ready_basic(d);
-  printf(f ? "\n%d of 8 tests FAILED\n" : "\nAll 8 tests PASSED\n", f);
+  f += test_staging_slot_wrap(d);
+  f += test_same_source_serialization(d);
+  f += test_duplicate_completion_ignored(d);
+  printf(f ? "\n%d of 11 tests FAILED\n" : "\nAll 11 tests PASSED\n", f);
   delete d; return f ? 1 : 0;
 }

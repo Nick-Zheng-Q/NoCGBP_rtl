@@ -268,6 +268,7 @@ module mesh_2x2_gbp_top (
         ,.sys_done_valid_o()
         ,.sys_done_node_id_o()
         ,.sys_done_is_factor_o()
+        ,.sys_spm_writes_idle_o()
         ,.wb_cmd_valid_i(wb_cmd_valid_i[pe_idx])
         ,.wb_cmd_node_id_i(wb_cmd_node_id_i[pe_idx])
         ,.wb_cmd_is_factor_i(wb_cmd_is_factor_i[pe_idx])

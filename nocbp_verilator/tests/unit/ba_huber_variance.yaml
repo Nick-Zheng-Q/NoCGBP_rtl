@@ -1,0 +1,3 @@
+top: ba_huber_variance_top
+top_sv: tops/unit/ba_huber_variance_top.sv
+rtl_f: tests/unit/ba_huber_variance.f
