@@ -1,7 +1,8 @@
 // damping_unit.sv
-// GBP Compute Core v0.7 — message damping unit
 // msg_new = msg_raw + damping * (msg_old - msg_raw)
-// V1 trial: one FP32 subtract pipeline feeds one FP32 FMA pipeline.
+// Reuses nine lanes of the shared FMA fabric in two batch phases.  The first
+// phase forms old-raw; the second forms raw+damping*diff.  No private FP
+// arithmetic is instantiated.
 
 module damping_unit
   import gbp_op_pkg::*;
@@ -27,17 +28,18 @@ module damping_unit
   output logic [GBP_MAX_VAR_DIM*32-1:0]    msg_eta_flat_o,
   output logic [GBP_MAX_PACKED_VAR*32-1:0] msg_L_flat_o,
 
-  output logic shared_fma_valid_o,
-  output logic [2:0] shared_fma_op_o,
-  output fp32_t shared_fma_a_o,
-  output fp32_t shared_fma_b_o,
-  output fp32_t shared_fma_c_o,
-  input logic shared_fma_valid_i,
-  input fp32_t shared_fma_z_i
+  output logic [8:0] shared_fma_valid_o,
+  output logic [2:0] shared_fma_op_o [9],
+  output fp32_t shared_fma_a_o [9],
+  output fp32_t shared_fma_b_o [9],
+  output fp32_t shared_fma_c_o [9],
+  input logic [8:0] shared_fma_valid_i,
+  input fp32_t shared_fma_z_i [9]
 );
 
-  localparam int FP_E = 8;
-  localparam int FP_M = 23;
+  localparam int LANES = 9;
+  localparam int TAG_DEPTH = 4;
+  localparam logic [31:0] FP32_ONE = 32'h3f80_0000;
 
   logic [2:0] d_i;
   logic [4:0] p_i, total_elems;
@@ -45,11 +47,16 @@ module damping_unit
   assign p_i = 5'(P(d_i));
   assign total_elems = d_i + p_i;
 
-  logic [31:0] raw_vals [0:GBP_MAX_VAR_DIM + GBP_MAX_PACKED_VAR - 1];
-  logic [31:0] old_vals [0:GBP_MAX_VAR_DIM + GBP_MAX_PACKED_VAR - 1];
-  logic [31:0] result_r [0:GBP_MAX_VAR_DIM + GBP_MAX_PACKED_VAR - 1];
+  logic [31:0] raw_vals [GBP_MAX_MSG_SCALAR];
+  logic [31:0] old_vals [GBP_MAX_MSG_SCALAR];
+  logic [31:0] diff_r   [GBP_MAX_MSG_SCALAR];
+  logic [31:0] result_r [GBP_MAX_MSG_SCALAR];
 
   always_comb begin
+    for (int i = 0; i < GBP_MAX_MSG_SCALAR; i++) begin
+      raw_vals[i] = '0;
+      old_vals[i] = '0;
+    end
     for (int i = 0; i < GBP_MAX_VAR_DIM; i++) begin
       raw_vals[i] = msg_eta_raw_flat_i[i*32 +: 32];
       old_vals[i] = old_msg_eta_flat_i[i*32 +: 32];
@@ -65,120 +72,162 @@ module damping_unit
     else           val_idx = GBP_MAX_VAR_DIM + (idx - dim);
   endfunction
 
-  typedef enum logic [1:0] {
+  typedef enum logic [2:0] {
     ST_IDLE,
-    ST_RUN,
+    ST_DIFF,
+    ST_DIFF_DRAIN,
+    ST_BLEND,
+    ST_BLEND_DRAIN,
     ST_DONE
   } state_e;
 
   state_e state_r;
-  logic [4:0] issue_idx_r;
-  logic [4:0] result_count_r;
-  logic       valid_r;
+  logic [4:0] issue_base_r;
+  logic [4:0] tag_fifo_r [LANES][TAG_DEPTH];
+  logic [1:0] tag_head_r [LANES];
+  logic [1:0] tag_tail_r [LANES];
+  logic [2:0] tag_count_r[LANES];
 
-  logic sub_v_i, sub_ready, sub_v_o, sub_yumi;
-  logic [31:0] sub_a_i, sub_b_i, sub_z_o;
+  logic [LANES-1:0] fma_v_i, fma_v_o;
+  logic [2:0] fma_op_i [LANES];
+  fp32_t fma_a_i[LANES], fma_b_i[LANES], fma_c_i[LANES], fma_z_o[LANES];
+  logic [4:0] issue_idx[LANES];
+  logic [LANES-1:0] issue_lane_valid;
+  logic issue_batch_w, tags_empty_w;
 
-  bsg_fpu_add_sub #(.e_p(FP_E), .m_p(FP_M)) u_sub (
-    .clk_i(clk_i), .reset_i(reset_i), .en_i(1'b1),
-    .v_i(sub_v_i), .a_i(sub_a_i), .b_i(sub_b_i), .sub_i(1'b1),
-    .ready_and_o(sub_ready),
-    .v_o(sub_v_o), .z_o(sub_z_o),
-    .unimplemented_o(), .invalid_o(), .overflow_o(), .underflow_o(),
-    .yumi_i(sub_yumi)
-  );
+  always_comb begin
+    tags_empty_w = 1'b1;
+    for (int lane = 0; lane < LANES; lane++) begin
+      issue_idx[lane] = issue_base_r + 5'(lane);
+      issue_lane_valid[lane] = issue_idx[lane] < total_elems;
+      tags_empty_w &= (tag_count_r[lane] == 0);
+    end
+  end
 
-  logic fma_v_i, fma_v_o;
-  logic [31:0] fma_a_i, fma_b_i, fma_c_i, fma_z_o;
+  always_comb begin
+    issue_batch_w = ((state_r == ST_DIFF) || (state_r == ST_BLEND));
+    for (int lane = 0; lane < LANES; lane++) begin
+      if (issue_lane_valid[lane])
+        issue_batch_w &= (tag_count_r[lane] < TAG_DEPTH);
+    end
+  end
 
-  assign shared_fma_valid_o = fma_v_i;
-  assign shared_fma_op_o = 3'b000;
-  assign shared_fma_a_o = fma_a_i;
-  assign shared_fma_b_o = fma_b_i;
-  assign shared_fma_c_o = fma_c_i;
+  always_comb begin
+    for (int lane = 0; lane < LANES; lane++) begin
+      logic [4:0] storage_idx;
+      storage_idx = val_idx(issue_idx[lane], d_i);
+      fma_v_i[lane] = issue_batch_w && issue_lane_valid[lane];
+      fma_op_i[lane] = (state_r == ST_DIFF) ? 3'b010 : 3'b000;
+      if (state_r == ST_DIFF) begin
+        fma_a_i[lane] = FP32_ONE;
+        fma_b_i[lane] = raw_vals[storage_idx];
+        fma_c_i[lane] = old_vals[storage_idx];
+      end else begin
+        fma_a_i[lane] = damping_i;
+        fma_b_i[lane] = diff_r[storage_idx];
+        fma_c_i[lane] = raw_vals[storage_idx];
+      end
+      shared_fma_valid_o[lane] = fma_v_i[lane];
+      shared_fma_op_o[lane] = fma_op_i[lane];
+      shared_fma_a_o[lane] = fma_a_i[lane];
+      shared_fma_b_o[lane] = fma_b_i[lane];
+      shared_fma_c_o[lane] = fma_c_i[lane];
+    end
+  end
 
   generate
     if (EXTERNAL_SHARED_ARITH_P) begin : gen_external_fma
-      assign fma_v_o = shared_fma_valid_i;
-      assign fma_z_o = shared_fma_z_i;
+      always_comb begin
+        fma_v_o = shared_fma_valid_i;
+        for (int lane = 0; lane < LANES; lane++)
+          fma_z_o[lane] = shared_fma_z_i[lane];
+      end
     end else begin : gen_local_fma
-      fp32_fma_pipe u_fma (
-        .clk_i(clk_i), .reset_i(reset_i), .v_i(fma_v_i),
-        .op_i(3'b000), .a_i(fma_a_i), .b_i(fma_b_i), .c_i(fma_c_i),
-        .ready_and_o(), .v_o(fma_v_o), .z_o(fma_z_o)
-      );
+      for (genvar lane = 0; lane < LANES; lane++) begin : gen_fma_lane
+        fp32_fma_pipe u_fma (
+          .clk_i(clk_i), .reset_i(reset_i), .v_i(fma_v_i[lane]),
+          .op_i(fma_op_i[lane]), .a_i(fma_a_i[lane]),
+          .b_i(fma_b_i[lane]), .c_i(fma_c_i[lane]), .ready_and_o(),
+          .v_o(fma_v_o[lane]), .z_o(fma_z_o[lane])
+        );
+      end
     end
   endgenerate
-
-  logic [4:0] sub_idx_pipe_r [3];
-  logic [31:0] raw_pipe_r [3];
-  logic [4:0] fma_idx_pipe_r [2];
-
-  assign sub_v_i = (state_r == ST_RUN) && (issue_idx_r < total_elems) && sub_ready;
-  assign sub_a_i = old_vals[val_idx(issue_idx_r, d_i)];
-  assign sub_b_i = raw_vals[val_idx(issue_idx_r, d_i)];
-  assign sub_yumi = sub_v_o;
-
-  assign fma_v_i = (state_r == ST_RUN) && sub_v_o;
-  assign fma_a_i = damping_i;
-  assign fma_b_i = sub_z_o;
-  assign fma_c_i = raw_pipe_r[2];
 
   always_ff @(posedge clk_i) begin
     if (reset_i) begin
       state_r <= ST_IDLE;
-      issue_idx_r <= '0;
-      result_count_r <= '0;
-      valid_r <= 1'b0;
-      for (int i = 0; i < GBP_MAX_VAR_DIM + GBP_MAX_PACKED_VAR; i++) result_r[i] <= '0;
-      for (int i = 0; i < 3; i++) begin
-        sub_idx_pipe_r[i] <= '0;
-        raw_pipe_r[i] <= '0;
+      issue_base_r <= '0;
+      for (int i = 0; i < GBP_MAX_MSG_SCALAR; i++) begin
+        diff_r[i] <= '0;
+        result_r[i] <= '0;
       end
-      for (int i = 0; i < 2; i++) fma_idx_pipe_r[i] <= '0;
+      for (int lane = 0; lane < LANES; lane++) begin
+        tag_head_r[lane] <= '0;
+        tag_tail_r[lane] <= '0;
+        tag_count_r[lane] <= '0;
+        for (int t = 0; t < TAG_DEPTH; t++) tag_fifo_r[lane][t] <= '0;
+      end
     end else begin
-      // Track indices/data through the fixed-latency pipelines.
-      if (sub_v_i) begin
-        sub_idx_pipe_r[0] <= issue_idx_r;
-        raw_pipe_r[0] <= raw_vals[val_idx(issue_idx_r, d_i)];
+      for (int lane = 0; lane < LANES; lane++) begin
+        logic push_w, pop_w;
+        push_w = fma_v_i[lane];
+        pop_w = fma_v_o[lane] && (tag_count_r[lane] != 0);
+        if (push_w) begin
+          tag_fifo_r[lane][tag_tail_r[lane]] <= issue_idx[lane];
+          tag_tail_r[lane] <= tag_tail_r[lane] + 2'd1;
+        end
+        if (pop_w) begin
+          if ((state_r == ST_DIFF) || (state_r == ST_DIFF_DRAIN))
+            diff_r[val_idx(tag_fifo_r[lane][tag_head_r[lane]], d_i)] <= fma_z_o[lane];
+          else
+            result_r[val_idx(tag_fifo_r[lane][tag_head_r[lane]], d_i)] <= fma_z_o[lane];
+          tag_head_r[lane] <= tag_head_r[lane] + 2'd1;
+        end
+        unique case ({push_w, pop_w})
+          2'b10: tag_count_r[lane] <= tag_count_r[lane] + 3'd1;
+          2'b01: tag_count_r[lane] <= tag_count_r[lane] - 3'd1;
+          default: begin end
+        endcase
       end
-      sub_idx_pipe_r[1] <= sub_idx_pipe_r[0];
-      sub_idx_pipe_r[2] <= sub_idx_pipe_r[1];
-      raw_pipe_r[1] <= raw_pipe_r[0];
-      raw_pipe_r[2] <= raw_pipe_r[1];
-
-      if (fma_v_i) fma_idx_pipe_r[0] <= sub_idx_pipe_r[2];
-      fma_idx_pipe_r[1] <= fma_idx_pipe_r[0];
 
       case (state_r)
         ST_IDLE: begin
-          valid_r <= 1'b0;
           if (valid_i && ready_o) begin
-            issue_idx_r <= '0;
-            result_count_r <= '0;
-            state_r <= ST_RUN;
+            issue_base_r <= '0;
+            state_r <= ST_DIFF;
           end
         end
 
-        ST_RUN: begin
-          if (sub_v_i)
-            issue_idx_r <= issue_idx_r + 5'd1;
-
-          if (fma_v_o) begin
-            result_r[val_idx(fma_idx_pipe_r[1], d_i)] <= fma_z_o;
-            result_count_r <= result_count_r + 5'd1;
-            if (result_count_r + 5'd1 >= total_elems) begin
-              valid_r <= 1'b1;
-              state_r <= ST_DONE;
-            end
+        ST_DIFF: begin
+          if (issue_batch_w) begin
+            issue_base_r <= issue_base_r + LANES;
+            if (issue_base_r + LANES >= total_elems)
+              state_r <= ST_DIFF_DRAIN;
           end
+        end
+
+        ST_DIFF_DRAIN: begin
+          if (tags_empty_w) begin
+            issue_base_r <= '0;
+            state_r <= ST_BLEND;
+          end
+        end
+
+        ST_BLEND: begin
+          if (issue_batch_w) begin
+            issue_base_r <= issue_base_r + LANES;
+            if (issue_base_r + LANES >= total_elems)
+              state_r <= ST_BLEND_DRAIN;
+          end
+        end
+
+        ST_BLEND_DRAIN: begin
+          if (tags_empty_w) state_r <= ST_DONE;
         end
 
         ST_DONE: begin
-          if (valid_r && ready_i) begin
-            valid_r <= 1'b0;
-            state_r <= ST_IDLE;
-          end
+          if (ready_i) state_r <= ST_IDLE;
         end
 
         default: state_r <= ST_IDLE;
@@ -186,12 +235,12 @@ module damping_unit
     end
   end
 
-  assign valid_o = valid_r;
+  assign valid_o = (state_r == ST_DONE);
   assign ready_o = (state_r == ST_IDLE);
 
   always_comb begin
     msg_eta_flat_o = '0;
-    msg_L_flat_o   = '0;
+    msg_L_flat_o = '0;
     for (int i = 0; i < GBP_MAX_VAR_DIM; i++)
       msg_eta_flat_o[i*32 +: 32] = result_r[i];
     for (int i = 0; i < GBP_MAX_PACKED_VAR; i++)

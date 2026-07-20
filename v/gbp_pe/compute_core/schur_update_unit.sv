@@ -28,16 +28,19 @@ module schur_update_unit
   output logic [GBP_MAX_VAR_DIM*32-1:0]    msg_eta_raw_flat_o,
   output logic [GBP_MAX_PACKED_VAR*32-1:0] msg_L_raw_flat_o,
 
-  output logic [2:0] shared_fma_valid_o,
-  output logic [2:0] shared_fma_op_o [3],
-  output fp32_t shared_fma_a_o [3],
-  output fp32_t shared_fma_b_o [3],
-  output fp32_t shared_fma_c_o [3],
-  input logic [2:0] shared_fma_valid_i,
-  input fp32_t shared_fma_z_i [3]
+  output logic [8:0] shared_fma_valid_o,
+  output logic [2:0] shared_fma_op_o [9],
+  output fp32_t shared_fma_a_o [9],
+  output fp32_t shared_fma_b_o [9],
+  output fp32_t shared_fma_c_o [9],
+  input logic [8:0] shared_fma_valid_i,
+  input fp32_t shared_fma_z_i [9]
 );
 
-  localparam int LANES = 3;
+  // Three feedback contexts hide the two-cycle FMA latency.  Nine lanes are
+  // sufficient to cover all 27 possible message outputs in one batch; using
+  // the remaining physical lanes would not increase Schur throughput.
+  localparam int LANES = 9;
   localparam int CONTEXTS_PER_LANE = 3;
   localparam int OUTPUTS_PER_BATCH = LANES * CONTEXTS_PER_LANE;
 

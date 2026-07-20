@@ -270,13 +270,14 @@ module gbp_compute_core
   logic ldlt_div_req_valid, ldlt_div_req_ready, ldlt_div_rsp_valid;
   fp32_t ldlt_div_req_a, ldlt_div_req_b, ldlt_div_rsp_z;
 
-  logic [2:0] schur_fma_req_valid, schur_fma_rsp_valid;
-  logic [2:0] schur_fma_req_op [3];
-  fp32_t schur_fma_req_a [3], schur_fma_req_b [3], schur_fma_req_c [3];
-  fp32_t schur_fma_rsp_z [3];
-  logic damp_fma_req_valid, damp_fma_rsp_valid;
-  logic [2:0] damp_fma_req_op;
-  fp32_t damp_fma_req_a, damp_fma_req_b, damp_fma_req_c, damp_fma_rsp_z;
+  logic [8:0] schur_fma_req_valid, schur_fma_rsp_valid;
+  logic [2:0] schur_fma_req_op [9];
+  fp32_t schur_fma_req_a [9], schur_fma_req_b [9], schur_fma_req_c [9];
+  fp32_t schur_fma_rsp_z [9];
+  logic [8:0] damp_fma_req_valid, damp_fma_rsp_valid;
+  logic [2:0] damp_fma_req_op [9];
+  fp32_t damp_fma_req_a[9], damp_fma_req_b[9], damp_fma_req_c[9];
+  fp32_t damp_fma_rsp_z[9];
 
   always_comb begin
     shared_fma_valid_o = '0;
@@ -286,31 +287,46 @@ module gbp_compute_core
       shared_fma_b_o[lane] = '0;
       shared_fma_c_o[lane] = '0;
     end
-    for (int lane = 0; lane < 8; lane++) begin
-      shared_fma_valid_o[lane] = ldlt_fma_req_valid[lane];
-      shared_fma_op_o[lane] = ldlt_fma_req_op[lane];
-      shared_fma_a_o[lane] = ldlt_fma_req_a[lane];
-      shared_fma_b_o[lane] = ldlt_fma_req_b[lane];
-      shared_fma_c_o[lane] = ldlt_fma_req_c[lane];
-      ldlt_fma_rsp_valid[lane] = shared_fma_valid_i[lane];
-      ldlt_fma_rsp_z[lane] = shared_fma_z_i[lane];
+    ldlt_fma_rsp_valid = '0;
+    schur_fma_rsp_valid = '0;
+    damp_fma_rsp_valid = '0;
+    for (int lane = 0; lane < 8; lane++) ldlt_fma_rsp_z[lane] = '0;
+    for (int lane = 0; lane < 9; lane++) schur_fma_rsp_z[lane] = '0;
+    for (int lane = 0; lane < 9; lane++) damp_fma_rsp_z[lane] = '0;
+
+    if (state_r == ST_MSG_M5_SCHUR) begin
+      // LDLT is idle in this phase.  Reuse lanes 0..8 for one 27-output Schur
+      // batch and leave lanes 9..11 available to the BA front end.
+      for (int lane = 0; lane < 9; lane++) begin
+        shared_fma_valid_o[lane] = schur_fma_req_valid[lane];
+        shared_fma_op_o[lane] = schur_fma_req_op[lane];
+        shared_fma_a_o[lane] = schur_fma_req_a[lane];
+        shared_fma_b_o[lane] = schur_fma_req_b[lane];
+        shared_fma_c_o[lane] = schur_fma_req_c[lane];
+        schur_fma_rsp_valid[lane] = shared_fma_valid_i[lane];
+        schur_fma_rsp_z[lane] = shared_fma_z_i[lane];
+      end
+    end else if (state_r == ST_MSG_M6_DAMP) begin
+      for (int lane = 0; lane < 9; lane++) begin
+        shared_fma_valid_o[lane] = damp_fma_req_valid[lane];
+        shared_fma_op_o[lane] = damp_fma_req_op[lane];
+        shared_fma_a_o[lane] = damp_fma_req_a[lane];
+        shared_fma_b_o[lane] = damp_fma_req_b[lane];
+        shared_fma_c_o[lane] = damp_fma_req_c[lane];
+        damp_fma_rsp_valid[lane] = shared_fma_valid_i[lane];
+        damp_fma_rsp_z[lane] = shared_fma_z_i[lane];
+      end
+    end else begin
+      for (int lane = 0; lane < 8; lane++) begin
+        shared_fma_valid_o[lane] = ldlt_fma_req_valid[lane];
+        shared_fma_op_o[lane] = ldlt_fma_req_op[lane];
+        shared_fma_a_o[lane] = ldlt_fma_req_a[lane];
+        shared_fma_b_o[lane] = ldlt_fma_req_b[lane];
+        shared_fma_c_o[lane] = ldlt_fma_req_c[lane];
+        ldlt_fma_rsp_valid[lane] = shared_fma_valid_i[lane];
+        ldlt_fma_rsp_z[lane] = shared_fma_z_i[lane];
+      end
     end
-    for (int lane = 0; lane < 3; lane++) begin
-      shared_fma_valid_o[8+lane] = schur_fma_req_valid[lane];
-      shared_fma_op_o[8+lane] = schur_fma_req_op[lane];
-      shared_fma_a_o[8+lane] = schur_fma_req_a[lane];
-      shared_fma_b_o[8+lane] = schur_fma_req_b[lane];
-      shared_fma_c_o[8+lane] = schur_fma_req_c[lane];
-      schur_fma_rsp_valid[lane] = shared_fma_valid_i[8+lane];
-      schur_fma_rsp_z[lane] = shared_fma_z_i[8+lane];
-    end
-    shared_fma_valid_o[11] = damp_fma_req_valid;
-    shared_fma_op_o[11] = damp_fma_req_op;
-    shared_fma_a_o[11] = damp_fma_req_a;
-    shared_fma_b_o[11] = damp_fma_req_b;
-    shared_fma_c_o[11] = damp_fma_req_c;
-    damp_fma_rsp_valid = shared_fma_valid_i[11];
-    damp_fma_rsp_z = shared_fma_z_i[11];
   end
   assign shared_div_valid_o = ldlt_div_req_valid;
   assign shared_div_a_o = ldlt_div_req_a;

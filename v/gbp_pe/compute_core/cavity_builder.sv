@@ -45,8 +45,10 @@ module cavity_builder
     ST_FACTOR,
     ST_BELIEF_LATCH,
     ST_BELIEF_FP,
+    ST_BELIEF_DRAIN,
     ST_OLD_LATCH,
     ST_OLD_FP,
+    ST_OLD_DRAIN,
     ST_DONE,
     ST_ERROR
   } state_e;
@@ -55,10 +57,13 @@ module cavity_builder
   logic [4:0] global_idx_r;
   logic [3:0] beat_base_r;
   logic       beat_last_r;
-  logic       fp_started_r;
-  logic [LANES-1:0] lane_active_r;
-  logic [LANES-1:0] lane_done_w;
   logic [4:0] scalars_in_beat;
+
+  localparam int TAG_DEPTH = 4;
+  logic [4:0] tag_fifo_r [LANES][TAG_DEPTH];
+  logic [1:0] tag_head_r [LANES];
+  logic [1:0] tag_tail_r [LANES];
+  logic [2:0] tag_count_r[LANES];
 
   assign scalars_in_beat = beat_last_r
                          ? (e_o - 5'(global_idx_r - beat_base_r))
@@ -97,36 +102,34 @@ module cavity_builder
     all_ready_w = 1'b1;
     for (int l = 0; l < LANES; l++) begin
       if (lane_valid_w[l])
-        all_ready_w &= fp_ready[l];
+        all_ready_w &= fp_ready[l] && (tag_count_r[l] < TAG_DEPTH);
     end
   end
 
+  logic issue_wave_w;
   always_comb begin
     for (int l = 0; l < LANES; l++) begin
-      lane_done_w[l] = (!lane_active_r[l]) || fp_v_o[l];
       fp_v_i[l] = 1'b0;
       fp_a_i[l] = '0;
       fp_b_i[l] = '0;
-      fp_yumi[l] = 1'b0;
-      if ((state_r == ST_BELIEF_FP) || (state_r == ST_OLD_FP)) begin
-        if (fp_started_r) begin
-          if (lane_active_r[l] && fp_v_o[l])
-            fp_yumi[l] = 1'b1;
-        end else if (lane_valid_w[l]) begin
-          fp_v_i[l] = 1'b1;
-          fp_a_i[l] = acc[lane_abs_idx[l]];
-          fp_b_i[l] = beat_data_r[lane_beat_idx[l][3:0]];
-        end
+      fp_yumi[l] = fp_v_o[l] && (tag_count_r[l] != 0);
+      if (issue_wave_w && lane_valid_w[l]) begin
+        fp_v_i[l] = 1'b1;
+        fp_a_i[l] = acc[lane_abs_idx[l]];
+        fp_b_i[l] = beat_data_r[lane_beat_idx[l][3:0]];
       end
     end
   end
 
-  logic wave_done_w;
+  logic fp_empty_w;
   always_comb begin
-    wave_done_w = 1'b1;
+    fp_empty_w = 1'b1;
     for (int l = 0; l < LANES; l++)
-      wave_done_w &= lane_done_w[l];
+      fp_empty_w &= (tag_count_r[l] == 0);
   end
+
+  assign issue_wave_w = ((state_r == ST_BELIEF_FP) || (state_r == ST_OLD_FP))
+                      && all_ready_w && (|lane_valid_w);
 
   always_ff @(posedge clk_i) begin
     if (reset_i) begin
@@ -134,17 +137,41 @@ module cavity_builder
       global_idx_r   <= '0;
       beat_base_r    <= '0;
       beat_last_r    <= 1'b0;
-      fp_started_r   <= 1'b0;
-      lane_active_r  <= '0;
       stream_error_o <= 1'b0;
       for (int i = 0; i < GBP_MAX_MSG_SCALAR; i++) acc[i] <= '0;
       for (int i = 0; i < OPERAND_STREAM_WIDTH; i++) beat_data_r[i] <= '0;
+      for (int l = 0; l < LANES; l++) begin
+        tag_head_r[l] <= '0;
+        tag_tail_r[l] <= '0;
+        tag_count_r[l] <= '0;
+        for (int t = 0; t < TAG_DEPTH; t++) tag_fifo_r[l][t] <= '0;
+      end
     end else begin
+      // Each add/sub lane is an in-order pipeline.  A small tag FIFO lets a
+      // lane accept a new independent scalar every cycle and routes returned
+      // values back to the corresponding cavity slot.
+      for (int l = 0; l < LANES; l++) begin
+        logic push_w, pop_w;
+        push_w = fp_v_i[l] && fp_ready[l];
+        pop_w = fp_v_o[l] && (tag_count_r[l] != 0);
+        if (push_w) begin
+          tag_fifo_r[l][tag_tail_r[l]] <= lane_abs_idx[l];
+          tag_tail_r[l] <= tag_tail_r[l] + 2'd1;
+        end
+        if (pop_w) begin
+          acc[tag_fifo_r[l][tag_head_r[l]]] <= fp_z_o[l];
+          tag_head_r[l] <= tag_head_r[l] + 2'd1;
+        end
+        unique case ({push_w, pop_w})
+          2'b10: tag_count_r[l] <= tag_count_r[l] + 3'd1;
+          2'b01: tag_count_r[l] <= tag_count_r[l] - 3'd1;
+          default: begin end
+        endcase
+      end
+
       case (state_r)
         ST_IDLE: begin
           stream_error_o <= 1'b0;
-          fp_started_r   <= 1'b0;
-          lane_active_r  <= '0;
           if (start_valid_i && start_ready_o) begin
             state_r      <= ST_FACTOR;
             global_idx_r <= '0;
@@ -182,8 +209,6 @@ module cavity_builder
             end else begin
               beat_last_r <= beat_last_i;
               beat_base_r <= '0;
-              fp_started_r <= 1'b0;
-              lane_active_r <= '0;
               for (int i = 0; i < OPERAND_STREAM_WIDTH; i++)
                 beat_data_r[i] <= beat_data_flat_i[i*32 +: 32];
               state_r <= ST_BELIEF_FP;
@@ -192,28 +217,25 @@ module cavity_builder
         end
 
         ST_BELIEF_FP: begin
-          if (!fp_started_r && all_ready_w) begin
-            fp_started_r <= 1'b1;
-            lane_active_r <= lane_valid_w;
-          end else if (fp_started_r && wave_done_w) begin
-            for (int l = 0; l < LANES; l++) begin
-              if (lane_active_r[l])
-                acc[lane_abs_idx[l]] <= fp_z_o[l];
-            end
-            fp_started_r  <= 1'b0;
-            lane_active_r <= '0;
-            if (global_idx_r + LANES >= e_o) begin
-              state_r      <= ST_OLD_LATCH;
-              global_idx_r <= '0;
-              beat_base_r  <= '0;
-            end else if (beat_base_r + LANES >= scalars_in_beat) begin
-              global_idx_r <= global_idx_r + LANES;
+          if (issue_wave_w) begin
+            global_idx_r <= global_idx_r + LANES;
+            if (beat_base_r + LANES >= scalars_in_beat) begin
               beat_base_r <= '0;
-              state_r <= ST_BELIEF_LATCH;
+              if (beat_last_r)
+                state_r <= ST_BELIEF_DRAIN;
+              else
+                state_r <= ST_BELIEF_LATCH;
             end else begin
-              global_idx_r <= global_idx_r + LANES;
-              beat_base_r  <= beat_base_r + LANES;
+              beat_base_r <= beat_base_r + LANES;
             end
+          end
+        end
+
+        ST_BELIEF_DRAIN: begin
+          if (fp_empty_w) begin
+            state_r      <= ST_OLD_LATCH;
+            global_idx_r <= '0;
+            beat_base_r  <= '0;
           end
         end
 
@@ -225,8 +247,6 @@ module cavity_builder
             end else begin
               beat_last_r <= beat_last_i;
               beat_base_r <= '0;
-              fp_started_r <= 1'b0;
-              lane_active_r <= '0;
               for (int i = 0; i < OPERAND_STREAM_WIDTH; i++)
                 beat_data_r[i] <= beat_data_flat_i[i*32 +: 32];
               state_r <= ST_OLD_FP;
@@ -235,28 +255,25 @@ module cavity_builder
         end
 
         ST_OLD_FP: begin
-          if (!fp_started_r && all_ready_w) begin
-            fp_started_r <= 1'b1;
-            lane_active_r <= lane_valid_w;
-          end else if (fp_started_r && wave_done_w) begin
-            for (int l = 0; l < LANES; l++) begin
-              if (lane_active_r[l])
-                acc[lane_abs_idx[l]] <= fp_z_o[l];
-            end
-            fp_started_r  <= 1'b0;
-            lane_active_r <= '0;
-            if (global_idx_r + LANES >= e_o) begin
-              state_r      <= ST_DONE;
-              global_idx_r <= '0;
-              beat_base_r  <= '0;
-            end else if (beat_base_r + LANES >= scalars_in_beat) begin
-              global_idx_r <= global_idx_r + LANES;
+          if (issue_wave_w) begin
+            global_idx_r <= global_idx_r + LANES;
+            if (beat_base_r + LANES >= scalars_in_beat) begin
               beat_base_r <= '0;
-              state_r <= ST_OLD_LATCH;
+              if (beat_last_r)
+                state_r <= ST_OLD_DRAIN;
+              else
+                state_r <= ST_OLD_LATCH;
             end else begin
-              global_idx_r <= global_idx_r + LANES;
-              beat_base_r  <= beat_base_r + LANES;
+              beat_base_r <= beat_base_r + LANES;
             end
+          end
+        end
+
+        ST_OLD_DRAIN: begin
+          if (fp_empty_w) begin
+            state_r      <= ST_DONE;
+            global_idx_r <= '0;
+            beat_base_r  <= '0;
           end
         end
 
@@ -266,8 +283,11 @@ module cavity_builder
         end
 
         ST_ERROR: begin
-          fp_started_r <= 1'b0;
-          lane_active_r <= '0;
+          for (int l = 0; l < LANES; l++) begin
+            tag_head_r[l] <= '0;
+            tag_tail_r[l] <= '0;
+            tag_count_r[l] <= '0;
+          end
           // Report the malformed transaction for one cycle, then return to a
           // clean command boundary. A latched error would poison every later
           // command before the core can issue a new cavity-start handshake.

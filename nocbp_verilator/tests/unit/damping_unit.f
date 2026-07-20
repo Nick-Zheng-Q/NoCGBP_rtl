@@ -12,6 +12,7 @@
 ../v/gbp_pe/gbp_pkg.sv
 ../v/gbp_pe/compute_core/gbp_op_pkg.sv
 
+../v/gbp_pe/compute_core/ldlt_solve_core.sv
 ../v/gbp_pe/compute_core/damping_unit.sv
 
 ../basejump_stl/bsg_fpu/bsg_fpu_add_sub.sv
