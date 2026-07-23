@@ -189,6 +189,10 @@ static std::vector<std::vector<float>> run_ldlt_case(
   check(d->ldlt_rsp_fail_o == 0, (name + ": no fail").c_str());
   std::printf("  %s: cycles=%d\n", name.c_str(), cycles);
   if (d_dim == 6 && nrhs == 7) {
+    check(cycles == 178,
+          (name + ": exact response-chaining latency").c_str());
+  }
+  if (d_dim == 6 && nrhs == 7) {
     std::printf("  profile states:");
     for (size_t idx = 0; idx < state_cycles.size(); ++idx) {
       if (state_cycles[idx] != 0) std::printf(" %zu=%d", idx, state_cycles[idx]);
@@ -362,6 +366,48 @@ void test_ldlt_solve_core_6x6_nrhs7_spd(Vldlt_solve_core_top* d) {
   run_ldlt_case(d, "ldlt 6x6 nrhs7 SPD", 2, 7, A, B, 6);
 }
 
+void test_ldlt_solve_core_ba_region_regression(Vldlt_solve_core_top* d) {
+  std::printf("\n=== ldlt_solve_core BA Region 0 regression ===\n");
+  const float dense[6][6] = {
+      {3942.05151f, -1.01668238e-5f, 4.33414825e-5f, 107.356354f,
+       3037.70947f, -89.3576584f},
+      {-1.01668238e-5f, 3929.36426f, 9.59811587e-6f, -2929.37378f,
+       155.808273f, -1042.25659f},
+      {4.33414825e-5f, 9.59811587e-6f, 27.4120197f, -6.01713327e-6f,
+       3.40156912e-5f, -3.55310385e-6f},
+      {107.356354f, -2929.37378f, -6.01713327e-6f, 2229.57104f,
+       -33.6652489f, 780.019043f},
+      {3037.70947f, 155.808273f, 3.40156912e-5f, -33.6652489f,
+       2390.85718f, -110.958588f},
+      {-89.3576584f, -1042.25659f, -3.55310385e-6f, 780.019043f,
+       -110.958588f, 307.850555f},
+  };
+  std::vector<ldlt::fp32_t> A;
+  A.reserve(21);
+  for (int row = 0; row < 6; ++row) {
+    for (int col = row; col < 6; ++col) {
+      A.push_back(f2u(dense[row][col] + (row == col ? 1e-3f : 0.0f)));
+    }
+  }
+  const float rhs[6][4] = {
+      {3851.98462f, -285.608765f, 686.98999f, 2059.18481f},
+      {188.536057f, 3866.95142f, 550.513489f, 314.062012f},
+      {4.31115586e-5f, 6.34986282e-6f, 8.96027359e-6f, 6.2022438f},
+      {-35.9045448f, -2910.92969f, -394.455414f, -184.796677f},
+      {2996.6189f, -67.2180405f, 555.07782f, 1611.22681f},
+      {-138.287628f, -1026.38806f, -162.730148f, -129.661804f},
+  };
+  std::vector<std::vector<float>> B(6, std::vector<float>(4));
+  for (int row = 0; row < 6; ++row)
+    for (int col = 0; col < 4; ++col) B[row][col] = rhs[row][col];
+
+  const auto X = run_ldlt_case(d, "ldlt BA Region 0 regression", 2, 4, A, B, 6);
+  if (!X.empty()) {
+    std::printf("  BA regression row2=[%.9g %.9g %.9g %.9g]\n",
+                X[2][0], X[2][1], X[2][2], X[2][3]);
+  }
+}
+
 // ============================================================
 int run_test(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
@@ -378,6 +424,7 @@ int run_test(int argc, char** argv) {
   test_ldlt_solve_core_6x6_identity(dut);
   test_ldlt_solve_core_6x6_nrhs7_diag(dut);
   test_ldlt_solve_core_6x6_nrhs7_spd(dut);
+  test_ldlt_solve_core_ba_region_regression(dut);
 
   std::printf("\n========================================\n");
   std::printf("Test Summary: %d tests, %d errors\n", test_count, error_count);

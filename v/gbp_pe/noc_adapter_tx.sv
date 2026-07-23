@@ -251,6 +251,8 @@ module noc_adapter_tx
 
   // ── Response FSM ──
   always_comb begin
+    logic cur_last;
+
     resp_state_n = resp_state_r;
     resp_data_cnt_n = resp_data_cnt_r;
     resp_state_words_n = resp_state_words_r;
@@ -263,6 +265,7 @@ module noc_adapter_tx
     resp_data_last_n = resp_data_last_r;
     resp_target_x_n = resp_target_x_r;
     resp_target_y_n = resp_target_y_r;
+    cur_last = 1'b0;
 
     case (resp_state_r)
       RESP_IDLE: begin
@@ -299,7 +302,6 @@ module noc_adapter_tx
 
       RESP_DATA: begin
         if (out_credit_or_ready_i && src_grant[2]) begin
-          logic cur_last;
           cur_last = resp_data_valid_r ? resp_data_last_r : tx_fetch_resp_last_i;
           resp_data_cnt_n = resp_data_cnt_r + 1;
           if (cur_last) begin

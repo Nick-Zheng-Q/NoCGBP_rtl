@@ -7,6 +7,7 @@ module gbp_shared_fp_fabric
   import gbp_op_pkg::*;
 #(
   parameter int FMA_LANES = 12,
+  parameter int PHYSICAL_FMA_LANES = 9,
   parameter int BA_TAG_W = 8
 )(
   input logic clk_i,
@@ -49,22 +50,26 @@ module gbp_shared_fp_fabric
   output fp32_t ba_div_z_o,
   output logic [BA_TAG_W-1:0] ba_div_tag_o
 );
-  logic [FMA_LANES-1:0] fma_valid_i, fma_valid_o;
-  logic [2:0] fma_op [FMA_LANES];
-  fp32_t fma_a [FMA_LANES], fma_b [FMA_LANES], fma_c [FMA_LANES];
-  fp32_t fma_z [FMA_LANES];
-  logic [FMA_LANES-1:0] owner_ba_0_r, owner_ba_1_r;
-  logic [BA_TAG_W-1:0] ba_tag_0_r [FMA_LANES];
-  logic [BA_TAG_W-1:0] ba_tag_1_r [FMA_LANES];
-  logic [FMA_LANES-1:0] lane_uses_ba;
-  logic [BA_TAG_W-1:0] selected_ba_tag [FMA_LANES];
+  logic [PHYSICAL_FMA_LANES-1:0] fma_valid_i, fma_valid_o;
+  logic [2:0] fma_op [PHYSICAL_FMA_LANES];
+  fp32_t fma_a [PHYSICAL_FMA_LANES], fma_b [PHYSICAL_FMA_LANES];
+  fp32_t fma_c [PHYSICAL_FMA_LANES], fma_z [PHYSICAL_FMA_LANES];
+  logic [PHYSICAL_FMA_LANES-1:0] owner_ba_0_r, owner_ba_1_r;
+  logic [BA_TAG_W-1:0] ba_tag_0_r [PHYSICAL_FMA_LANES];
+  logic [BA_TAG_W-1:0] ba_tag_1_r [PHYSICAL_FMA_LANES];
+  logic [PHYSICAL_FMA_LANES-1:0] lane_uses_ba;
+  logic [BA_TAG_W-1:0] selected_ba_tag [PHYSICAL_FMA_LANES];
+
+  if ((PHYSICAL_FMA_LANES < 9) || (PHYSICAL_FMA_LANES > FMA_LANES)) begin : gen_bad_lane_count
+    initial $error("PHYSICAL_FMA_LANES must be in [9, FMA_LANES]");
+  end
 
   always_comb begin
     logic [FMA_LANES-1:0] request_used;
     int selected;
     request_used = '0;
     ba_fma_ready_o = '0;
-    for (int lane = 0; lane < FMA_LANES; lane++) begin
+    for (int lane = 0; lane < PHYSICAL_FMA_LANES; lane++) begin
       selected = -1;
       if (!reset_i && !core_fma_valid_i[lane]) begin
         for (int request = 0; request < FMA_LANES; request++) begin
@@ -97,30 +102,38 @@ module gbp_shared_fp_fabric
     end
   end
 
-  for (genvar lane = 0; lane < FMA_LANES; lane++) begin : gen_fma
-    fp32_fma_pipe u_fma (
-      .clk_i(clk_i), .reset_i(reset_i), .v_i(fma_valid_i[lane]),
-      .op_i(fma_op[lane]), .a_i(fma_a[lane]), .b_i(fma_b[lane]),
-      .c_i(fma_c[lane]), .ready_and_o(), .v_o(fma_valid_o[lane]),
-      .z_o(fma_z[lane])
-    );
-    assign core_fma_valid_o[lane] = fma_valid_o[lane] && !owner_ba_1_r[lane];
-    assign core_fma_z_o[lane] = fma_z[lane];
-    assign ba_fma_valid_o[lane] = fma_valid_o[lane] && owner_ba_1_r[lane];
-    assign ba_fma_z_o[lane] = fma_z[lane];
-    assign ba_fma_tag_o[lane] = ba_tag_1_r[lane];
+  for (genvar lane = 0; lane < FMA_LANES; lane++) begin : gen_fma_output
+    if (lane < PHYSICAL_FMA_LANES) begin : gen_physical_fma
+      fp32_fma_pipe u_fma (
+        .clk_i(clk_i), .reset_i(reset_i), .v_i(fma_valid_i[lane]),
+        .op_i(fma_op[lane]), .a_i(fma_a[lane]), .b_i(fma_b[lane]),
+        .c_i(fma_c[lane]), .ready_and_o(), .v_o(fma_valid_o[lane]),
+        .z_o(fma_z[lane])
+      );
+      assign core_fma_valid_o[lane] = fma_valid_o[lane] && !owner_ba_1_r[lane];
+      assign core_fma_z_o[lane] = fma_z[lane];
+      assign ba_fma_valid_o[lane] = fma_valid_o[lane] && owner_ba_1_r[lane];
+      assign ba_fma_z_o[lane] = fma_z[lane];
+      assign ba_fma_tag_o[lane] = ba_tag_1_r[lane];
+    end else begin : gen_no_physical_fma
+      assign core_fma_valid_o[lane] = 1'b0;
+      assign core_fma_z_o[lane] = '0;
+      assign ba_fma_valid_o[lane] = 1'b0;
+      assign ba_fma_z_o[lane] = '0;
+      assign ba_fma_tag_o[lane] = '0;
+    end
   end
 
   always_ff @(posedge clk_i) begin
     if (reset_i) begin
       owner_ba_0_r <= '0;
       owner_ba_1_r <= '0;
-      for (int lane = 0; lane < FMA_LANES; lane++) begin
+      for (int lane = 0; lane < PHYSICAL_FMA_LANES; lane++) begin
         ba_tag_0_r[lane] <= '0;
         ba_tag_1_r[lane] <= '0;
       end
     end else begin
-      for (int lane = 0; lane < FMA_LANES; lane++) begin
+      for (int lane = 0; lane < PHYSICAL_FMA_LANES; lane++) begin
         owner_ba_0_r[lane] <= lane_uses_ba[lane];
         owner_ba_1_r[lane] <= owner_ba_0_r[lane];
         if (lane_uses_ba[lane])

@@ -25,6 +25,8 @@ namespace {
 constexpr int kMeshX = 4;
 constexpr int kMeshY = 4;
 constexpr int kNumPe = kMeshX * kMeshY;
+constexpr int kPhysicalFmaLanes = 9;
+constexpr int kFmaPipelineStages = 2;
 constexpr int kNumDmaTile = 4;
 constexpr int kNumBanks = 8;
 constexpr uint32_t kSpmWords = 1u << 14;
@@ -35,7 +37,7 @@ constexpr uint32_t kDramTotalBytes = kRegionCount * kDramImageBytes;
 constexpr uint32_t kVarNodeBase = 128;
 constexpr uint32_t kFacNodeBase = 512;
 constexpr int kCtxDepth = 8;
-constexpr uint32_t kNumCameras = 20;
+constexpr unsigned kRemoteMessageFifoDepth = 4;
 constexpr uint32_t kCameraStateWords = 60;
 constexpr uint32_t kLandmarkStateWords = 22;
 constexpr uint32_t kFactorStateWords = 72;
@@ -67,6 +69,7 @@ std::array<std::unique_ptr<RamulatorAxiReadBfm>, kNumDmaTile> g_dma_ramulator;
 uint64_t g_time = 0;
 uint64_t g_last_dma_load_cycles = 0;
 uint64_t g_last_dma_store_cycles = 0;
+uint32_t g_num_cameras = 20;
 
 bool use_dma_ramulator() {
   const char* value = std::getenv("NOCBP_BA_DMA_RAMULATOR");
@@ -94,7 +97,13 @@ struct PerfStats {
   uint64_t ba_core_responses = 0;
   uint64_t ba_core_failures = 0;
   uint64_t ba_core_stream_errors = 0;
+  uint64_t variable_responses = 0;
+  uint64_t variable_failures = 0;
+  uint64_t variable_stream_errors = 0;
+  uint64_t variable_degree_mismatches = 0;
   std::array<uint64_t, 15> ba_state{};
+  std::array<bool, kNumPe> previous_bop_stream_error{};
+  std::array<uint8_t, kNumPe> previous_bop_state{};
   std::array<uint64_t, 14> ba_core_state{};
   std::array<uint64_t, 5> ba_load_reason{};
   uint64_t ba_load_issue = 0;
@@ -125,7 +134,127 @@ struct PerfStats {
   std::array<uint64_t, kNumPe> pe_scheduler{};
   std::array<uint64_t, kNumPe> pe_done_wait{};
   std::array<uint64_t, kNumPe> pe_other{};
+  std::array<std::array<uint64_t, kSchedulerReasonCount>, kNumPe> pe_scheduler_reason{};
+  std::array<std::array<uint64_t, 7>, kNumPe> pull_server_state{};
+  std::array<uint64_t, kNumPe> pull_req_fifo_occupancy_sum{};
+  std::array<uint64_t, kNumPe> pull_req_fifo_full_cycles{};
+  std::array<uint8_t, kNumPe> pull_req_fifo_peak{};
+  std::array<uint64_t, kNumPe> pe8_remote_wait_source{};
+  uint64_t pe8_remote_wait_unattributed = 0;
+  uint64_t fma_lane_issues = 0;
+  uint64_t fma_core_lane_issues = 0;
+  uint64_t fma_ba_lane_issues = 0;
+  uint64_t fma_active_lane_cycles = 0;
+  uint64_t fma_active_stage_cycles = 0;
+  uint64_t fma_any_active_cycles = 0;
+  std::array<uint64_t, 13> fma_issue_width{};
+  std::array<uint64_t, 16> fma_ba_client_issues{};
+  uint64_t div_busy_cycles = 0;
+  uint64_t div_core_busy_cycles = 0;
+  uint64_t div_ba_busy_cycles = 0;
+  uint64_t div_accepts = 0;
+  uint64_t fma_div_simultaneous_cycles = 0;
+  uint64_t remote_wait_source_credit_cycles = 0;
+  uint64_t remote_wait_notification_fifo_cycles = 0;
+  uint64_t remote_wait_inflight_response_cycles = 0;
+  uint64_t chip_cycles = 0;
+  uint64_t chip_active_fma_lanes = 0;
+  uint64_t chip_busy_dividers = 0;
+  uint64_t chip_any_compute_cycles = 0;
+  uint16_t chip_peak_active_fma_lanes = 0;
+  uint8_t chip_peak_busy_dividers = 0;
+  std::array<uint16_t, kNumPe> previous_fma_issue_mask{};
+  std::array<uint64_t, kNumPe> pe_fma_lane_issues{};
+  std::array<uint64_t, kNumPe> pe_fma_active_lane_cycles{};
+  std::array<uint64_t, kNumPe> pe_fma_any_active_cycles{};
+  std::array<uint64_t, kNumPe> pe_div_busy_cycles{};
+  std::array<uint64_t, kNumPe> pe_simultaneous_cycles{};
+  std::array<uint64_t, kNumPe> remote_message_active_accepts{};
+  std::array<uint64_t, kNumPe> remote_message_unmatched_accepts{};
+  std::array<uint64_t, kNumPe> remote_message_budget_accepts{};
+  std::array<uint64_t, kNumPe> remote_node128_active_accepts{};
+  std::array<uint64_t, kNumPe> remote_node128_unmatched_accepts{};
+  std::array<bool, kNumPe> ldlt_probe_valid{};
+  std::array<std::array<std::array<double, 6>, 6>, kNumPe> ldlt_probe_a{};
+  std::array<std::array<std::array<double, 7>, 6>, kNumPe> ldlt_probe_b{};
+  std::array<uint32_t, kNumPe> ldlt_probe_op_id{};
+  std::array<uint16_t, kNumPe> ldlt_probe_node{};
+  std::array<uint8_t, kNumPe> ldlt_probe_direction{};
+  std::array<uint8_t, kNumPe> ldlt_probe_op{};
+  std::array<uint32_t, kNumPe> ldlt_probe_diag_lambda{};
+  uint64_t ldlt_probe_count = 0;
+  uint64_t ldlt_probe_singular = 0;
+  uint64_t ldlt_probe_command_mismatches = 0;
+  uint64_t ldlt_probe_elements = 0;
+  std::array<uint64_t, 2> ldlt_probe_solves_by_class{};
+  std::array<uint64_t, 2> ldlt_probe_elements_by_class{};
+  std::array<double, 2> ldlt_loading_max_abs_by_class{};
+  uint64_t belief_loading_probe_count = 0;
+  uint64_t belief_loading_probe_singular = 0;
+  double belief_loading_max_abs = 0.0;
+  bool belief_debug_printed = false;
+  uint32_t belief_debug_beats = 0;
+  bool factor814_schur_input_printed = false;
+  bool factor814_schur_output_printed = false;
+  bool factor814_writeback_printed = false;
+  std::array<uint8_t, kNumPe> previous_schur_state{};
+  bool first_negative_schur_printed = false;
+  uint64_t negative_schur_messages = 0;
+  double most_negative_schur_diag = 0.0;
+  uint64_t ldlt_rtl_over_1m = 0;
+  uint64_t ldlt_rtl_over_10m = 0;
+  uint64_t ldlt_rtl_over_100m = 0;
+  uint64_t ldlt_rtl_over_1pct = 0;
+  uint64_t ldlt_rtl_over_10pct = 0;
+  uint64_t ldlt_loading_over_1pct = 0;
+  uint64_t ldlt_loading_over_10pct = 0;
+  double ldlt_rtl_max_abs = 0.0;
+  double ldlt_rtl_max_rel = 0.0;
+  double ldlt_loading_max_abs = 0.0;
+  double ldlt_loading_max_rel = 0.0;
+  uint32_t ldlt_worst_op_id = 0;
+  uint16_t ldlt_worst_node = 0;
+  uint8_t ldlt_worst_direction = 0;
+  uint8_t ldlt_worst_op = 0;
+  uint8_t ldlt_worst_dim = 0;
+  uint8_t ldlt_worst_nrhs = 0;
+  uint8_t ldlt_worst_row = 0;
+  uint8_t ldlt_worst_rhs = 0;
+  double ldlt_worst_rtl = 0.0;
+  double ldlt_worst_reference = 0.0;
+  std::array<std::array<double, 6>, 6> ldlt_worst_a{};
+  std::array<std::array<double, 7>, 6> ldlt_worst_b{};
 };
+
+bool partial_pivot_solve(double a[6][6], double b[6][7], int dim, int nrhs,
+                         double x[6][7]) {
+  for (int col = 0; col < dim; ++col) {
+    int pivot = col;
+    for (int row = col + 1; row < dim; ++row) {
+      if (std::fabs(a[row][col]) > std::fabs(a[pivot][col])) pivot = row;
+    }
+    if (!std::isfinite(a[pivot][col]) || std::fabs(a[pivot][col]) < 1e-12)
+      return false;
+    if (pivot != col) {
+      for (int j = 0; j < dim; ++j) std::swap(a[pivot][j], a[col][j]);
+      for (int rhs = 0; rhs < nrhs; ++rhs) std::swap(b[pivot][rhs], b[col][rhs]);
+    }
+    for (int row = col + 1; row < dim; ++row) {
+      const double scale = a[row][col] / a[col][col];
+      a[row][col] = 0.0;
+      for (int j = col + 1; j < dim; ++j) a[row][j] -= scale * a[col][j];
+      for (int rhs = 0; rhs < nrhs; ++rhs) b[row][rhs] -= scale * b[col][rhs];
+    }
+  }
+  for (int rhs = 0; rhs < nrhs; ++rhs) {
+    for (int row = dim - 1; row >= 0; --row) {
+      double value = b[row][rhs];
+      for (int col = row + 1; col < dim; ++col) value -= a[row][col] * x[col][rhs];
+      x[row][rhs] = value / a[row][row];
+    }
+  }
+  return true;
+}
 
 template <typename Wide>
 uint32_t packed_field(const Wide& value, unsigned index, unsigned width) {
@@ -160,17 +289,395 @@ std::array<PeModel*, kNumPe> pe_models(Vba_mesh_4x4_region_top* dut) {
 
 void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
                  const std::array<PeModel*, kNumPe>& pes) {
+  unsigned chip_active_fma_lanes = 0;
+  unsigned chip_busy_dividers = 0;
   for (int pe = 0; pe < kNumPe; ++pe) {
     const auto* model = pes[pe];
+    const unsigned pull_state =
+        model->__PVT__u_pull_server__DOT__state_r;
+    const unsigned pull_req_occupancy =
+        model->__PVT__u_noc_adapter__DOT__rx__DOT__req_count_r;
+    if (pull_state < stats.pull_server_state[pe].size())
+      ++stats.pull_server_state[pe][pull_state];
+    stats.pull_req_fifo_occupancy_sum[pe] += pull_req_occupancy;
+    stats.pull_req_fifo_full_cycles[pe] += pull_req_occupancy == 16;
+    stats.pull_req_fifo_peak[pe] = std::max(
+        stats.pull_req_fifo_peak[pe], uint8_t(pull_req_occupancy));
     const unsigned ba_state = model->__PVT__u_compute_subsystem__DOT__ba_state_r;
     const unsigned core_state =
         model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__state_r;
     const bool core_active = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__active_r;
+    const auto& active_core_cmd =
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__cmd_r;
+    const auto& debug_operand =
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__core_operand;
+    if (pe == 11 && unsigned(active_core_cmd.op) == 1u &&
+        unsigned(active_core_cmd.node_id) == 128u &&
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__core_operand_valid &&
+        model->__PVT__u_compute_subsystem__DOT__wrapper_operand_ready &&
+        stats.belief_debug_beats < 64) {
+      std::printf("belief_beat index=%u kind=%u last=%u base=%u data=",
+                  stats.belief_debug_beats, unsigned(debug_operand.kind),
+                  unsigned(debug_operand.last),
+                  unsigned(model->__PVT__u_compute_subsystem__DOT__u_op_asm__DOT__rse_desc_base_r));
+      for (int word = 0; word < 16; ++word) {
+        const uint32_t bits = debug_operand.data[word];
+        float value = 0.0f;
+        std::memcpy(&value, &bits, sizeof(value));
+        std::printf("%s%.9g", word == 0 ? "" : ",", double(value));
+      }
+      std::printf("\n");
+      ++stats.belief_debug_beats;
+    }
+    const unsigned schur_state =
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__state_r;
+    const bool factor814 = pe == 11 && unsigned(active_core_cmd.node_id) == 679u;
+    auto debug_float = [](uint32_t bits) {
+      float value = 0.0f;
+      std::memcpy(&value, &bits, sizeof(value));
+      return value;
+    };
+    if (schur_state == 4 && stats.previous_schur_state[pe] != 4) {
+      const int dim = unsigned(active_core_cmd.dim_i) == 2 ? 6
+                    : unsigned(active_core_cmd.dim_i) == 1 ? 3 : 1;
+      const int diagonal_index[6] = {0, 6, 11, 15, 18, 20};
+      bool negative = false;
+      for (int row = 0; row < dim; ++row) {
+        const int packed = dim == 3 ? (row == 0 ? 0 : row == 1 ? 3 : 5)
+                                    : diagonal_index[row];
+        const double diagonal = debug_float(
+            model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__msg_L[packed]);
+        negative |= std::signbit(diagonal);
+        stats.most_negative_schur_diag =
+            std::min(stats.most_negative_schur_diag, diagonal);
+      }
+      stats.negative_schur_messages += negative;
+      if (negative && !stats.first_negative_schur_printed) {
+        std::printf("first_negative_schur pe=%d node=%u direction=%u dst=%u dim=%d "
+                    "diag_lambda=%.9g eta=",
+                    pe, unsigned(active_core_cmd.node_id),
+                    unsigned(active_core_cmd.direction), unsigned(active_core_cmd.dst_addr), dim,
+                    double(debug_float(stats.ldlt_probe_diag_lambda[pe])));
+        for (int i = 0; i < dim; ++i) {
+          const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__msg_eta[i];
+          std::printf("%s%.9g", i == 0 ? "" : ",", double(debug_float(bits)));
+        }
+        std::printf(" lambda=");
+        const int packed_count = dim * (dim + 1) / 2;
+        for (int i = 0; i < packed_count; ++i) {
+          const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__msg_L[i];
+          std::printf("%s%.9g", i == 0 ? "" : ",", double(debug_float(bits)));
+        }
+        std::printf(" factor_eta=");
+        for (int i = 0; i < dim; ++i) {
+          const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__factor_eta[i];
+          std::printf("%s%.9g", i == 0 ? "" : ",", double(debug_float(bits)));
+        }
+        std::printf(" factor_lambda=");
+        for (int i = 0; i < packed_count; ++i) {
+          const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__factor_L[i];
+          std::printf("%s%.9g", i == 0 ? "" : ",", double(debug_float(bits)));
+        }
+        std::printf(" Lio=");
+        for (int row = 0; row < dim; ++row) {
+          for (int col = 0; col < 6; ++col) {
+            const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__L_io[row][col];
+            std::printf("%s%.9g", (row == 0 && col == 0) ? "" : ",",
+                        double(debug_float(bits)));
+          }
+        }
+        std::printf(" solveX=");
+        for (int row = 0; row < 6; ++row) {
+          for (int col = 0; col < dim + 1; ++col) {
+            const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__solve_X[row][col];
+            std::printf("%s%.9g", (row == 0 && col == 0) ? "" : ",",
+                        double(debug_float(bits)));
+          }
+        }
+        std::printf(" cavityA=");
+        for (int row = 0; row < 6; ++row) {
+          for (int col = 0; col < 6; ++col)
+            std::printf("%s%.9g", (row == 0 && col == 0) ? "" : ",",
+                        stats.ldlt_probe_a[pe][row][col]);
+        }
+        std::printf(" cavityB=");
+        for (int row = 0; row < 6; ++row) {
+          for (int col = 0; col < dim + 1; ++col)
+            std::printf("%s%.9g", (row == 0 && col == 0) ? "" : ",",
+                        stats.ldlt_probe_b[pe][row][col]);
+        }
+        std::printf("\n");
+        stats.first_negative_schur_printed = true;
+      }
+    }
+    stats.previous_schur_state[pe] = uint8_t(schur_state);
+    if (factor814 && schur_state == 1 && !stats.factor814_schur_input_printed) {
+      std::printf("factor814_schur_input eta=");
+      for (int i = 0; i < 3; ++i) {
+        const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__factor_eta[i];
+        std::printf("%s%.9g", i == 0 ? "" : ",", double(debug_float(bits)));
+      }
+      std::printf(" lambda=");
+      for (int i = 0; i < 6; ++i) {
+        const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__factor_L[i];
+        std::printf("%s%.9g", i == 0 ? "" : ",", double(debug_float(bits)));
+      }
+      std::printf(" Lio=");
+      for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 6; ++col) {
+          const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__L_io[row][col];
+          std::printf("%s%.9g", (row == 0 && col == 0) ? "" : ",",
+                      double(debug_float(bits)));
+        }
+      }
+      std::printf(" solveX=");
+      for (int row = 0; row < 6; ++row) {
+        for (int col = 0; col < 4; ++col) {
+          const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__solve_X[row][col];
+          std::printf("%s%.9g", (row == 0 && col == 0) ? "" : ",",
+                      double(debug_float(bits)));
+        }
+      }
+      std::printf(" old_eta=");
+      for (int i = 0; i < 3; ++i) {
+        const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__old_msg_eta[i];
+        std::printf("%s%.9g", i == 0 ? "" : ",", double(debug_float(bits)));
+      }
+      std::printf(" old_lambda=");
+      for (int i = 0; i < 6; ++i) {
+        const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__old_msg_L[i];
+        std::printf("%s%.9g", i == 0 ? "" : ",", double(debug_float(bits)));
+      }
+      std::printf("\n");
+      stats.factor814_schur_input_printed = true;
+    }
+    if (factor814 && schur_state == 4 && !stats.factor814_schur_output_printed) {
+      std::printf("factor814_schur_output eta=");
+      for (int i = 0; i < 3; ++i) {
+        const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__msg_eta[i];
+        std::printf("%s%.9g", i == 0 ? "" : ",", double(debug_float(bits)));
+      }
+      std::printf(" lambda=");
+      for (int i = 0; i < 6; ++i) {
+        const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__msg_L[i];
+        std::printf("%s%.9g", i == 0 ? "" : ",", double(debug_float(bits)));
+      }
+      std::printf("\n");
+      stats.factor814_schur_output_printed = true;
+    }
+    if (factor814
+        && model->__PVT__u_compute_subsystem__DOT__wrapper_wb_valid
+        && !stats.factor814_writeback_printed) {
+      std::printf("factor814_writeback addr=%u data=",
+                  unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_wbp__DOT__addr_r));
+      for (int i = 0; i < 9; ++i) {
+        const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_wbp__DOT__payload_r[i];
+        std::printf("%s%.9g", i == 0 ? "" : ",", double(debug_float(bits)));
+      }
+      std::printf("\n");
+      stats.factor814_writeback_printed = true;
+    }
+    if (model->__PVT__u_compute_subsystem__DOT__wrapper_wb_valid
+        && unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_wbp__DOT__addr_r) == 7435u
+        && !factor814) {
+      std::printf("factor814_overwriter op=%u node=%u factor=%u dst=%u data=",
+                  unsigned(active_core_cmd.op), unsigned(active_core_cmd.node_id),
+                  unsigned(active_core_cmd.factor_id),
+                  unsigned(active_core_cmd.dst_addr));
+      for (int i = 0; i < 9; ++i) {
+        const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_wbp__DOT__payload_r[i];
+        std::printf("%s%.9g", i == 0 ? "" : ",", double(debug_float(bits)));
+      }
+      std::printf("\n");
+    }
+    const unsigned ldlt_state =
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__state_r;
+    if (ldlt_state == 3 &&
+        (!stats.ldlt_probe_valid[pe] || unsigned(active_core_cmd.op) == 1u)) {
+      const auto& ldlt = *model;
+      const auto& cmd = active_core_cmd;
+      for (int row = 0; row < 6; ++row) {
+        for (int col = 0; col < 6; ++col) {
+          const uint32_t bits = ldlt.__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__A[row][col];
+          float value;
+          std::memcpy(&value, &bits, sizeof(value));
+          stats.ldlt_probe_a[pe][row][col] = value;
+        }
+        for (int rhs = 0; rhs < 7; ++rhs) {
+          const uint32_t bits = ldlt.__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__B[row][rhs];
+          float value;
+          std::memcpy(&value, &bits, sizeof(value));
+          stats.ldlt_probe_b[pe][row][rhs] = value;
+        }
+      }
+      stats.ldlt_probe_op_id[pe] = cmd.op_id;
+      stats.ldlt_probe_node[pe] = cmd.node_id;
+      stats.ldlt_probe_direction[pe] = cmd.direction;
+      stats.ldlt_probe_op[pe] = cmd.op;
+      stats.ldlt_probe_diag_lambda[pe] = cmd.diag_lambda;
+      stats.ldlt_probe_valid[pe] = true;
+      if (unsigned(cmd.op) == 1u) {
+        const int dim = unsigned(cmd.dim_i) == 2 ? 6 : unsigned(cmd.dim_i) == 1 ? 3 : 1;
+        double a_unreg[6][6]{}, a_reg[6][6]{};
+        double b_unreg[6][7]{}, b_reg[6][7]{};
+        double x_unreg[6][7]{}, x_reg[6][7]{};
+        float diag_lambda = 0.0f;
+        const uint32_t diag_lambda_bits = stats.ldlt_probe_diag_lambda[pe];
+        std::memcpy(&diag_lambda, &diag_lambda_bits, sizeof(diag_lambda));
+        for (int row = 0; row < dim; ++row) {
+          for (int col = 0; col < dim; ++col) {
+            a_unreg[row][col] = stats.ldlt_probe_a[pe][row][col];
+            a_reg[row][col] = a_unreg[row][col] + (row == col ? diag_lambda : 0.0);
+          }
+          b_unreg[row][0] = stats.ldlt_probe_b[pe][row][0];
+          b_reg[row][0] = b_unreg[row][0];
+        }
+        const bool unreg_ok = partial_pivot_solve(a_unreg, b_unreg, dim, 1, x_unreg);
+        const bool reg_ok = partial_pivot_solve(a_reg, b_reg, dim, 1, x_reg);
+        if (pe == 11 && unsigned(cmd.node_id) == 128u && !stats.belief_debug_printed) {
+          std::printf("belief_probe pe=%d node=%u dim=%d diag=%.9g eta=", pe,
+                      unsigned(cmd.node_id), dim, double(diag_lambda));
+          for (int row = 0; row < dim; ++row)
+            std::printf("%s%.9g", row == 0 ? "" : ",", stats.ldlt_probe_b[pe][row][0]);
+          std::printf(" lambda=");
+          for (int row = 0; row < dim; ++row) {
+            for (int col = 0; col < dim; ++col)
+              std::printf("%s%.9g", (row == 0 && col == 0) ? "" : ",",
+                          stats.ldlt_probe_a[pe][row][col]);
+          }
+          if (reg_ok) {
+            std::printf(" mu_loaded=");
+            for (int row = 0; row < dim; ++row)
+              std::printf("%s%.9g", row == 0 ? "" : ",", x_reg[row][0]);
+          }
+          std::printf("\n");
+          stats.belief_debug_printed = true;
+        }
+        ++stats.belief_loading_probe_count;
+        if (!unreg_ok || !reg_ok) {
+          ++stats.belief_loading_probe_singular;
+        } else {
+          for (int row = 0; row < dim; ++row) {
+            stats.belief_loading_max_abs = std::max(
+                stats.belief_loading_max_abs, std::fabs(x_reg[row][0] - x_unreg[row][0]));
+          }
+        }
+        stats.ldlt_probe_valid[pe] = false;
+      }
+    }
     const bool fetch_active = ((dut->tx_fetch_req_active_o >> pe) & 1u) ||
                               ((dut->tx_fetch_resp_active_o >> pe) & 1u);
     const bool scheduler_active = model->__PVT__u_control_subsystem__DOT__scheduler_has_any_pending ||
                                   model->__PVT__u_control_subsystem__DOT__context_any_valid;
+    const bool remote_message_valid =
+        model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__remote_message_count_r != 0;
+    const bool remote_message_ready = model->__PVT__fetch_remote_message_ready;
+    if (remote_message_valid && remote_message_ready) {
+      const unsigned remote_consumer = model->__PVT__fetch_remote_message_consumer_node_id;
+      if (model->__PVT__u_control_subsystem__DOT__remote_stream_ctx_active)
+        ++stats.remote_message_active_accepts[pe];
+      else if (!model->__PVT__u_control_subsystem__DOT__remote_message_ctx_found)
+        ++stats.remote_message_unmatched_accepts[pe];
+      else if (model->__PVT__u_control_subsystem__DOT__remote_stream_ctx_owned)
+        ++stats.remote_message_budget_accepts[pe];
+      if (remote_consumer == 128) {
+        if (model->__PVT__u_control_subsystem__DOT__remote_stream_ctx_active)
+          ++stats.remote_node128_active_accepts[pe];
+        else if (!model->__PVT__u_control_subsystem__DOT__remote_message_ctx_found)
+          ++stats.remote_node128_unmatched_accepts[pe];
+      }
+    }
     const bool done = (dut->region_done_o >> pe) & 1u;
+    const uint16_t fma_issue_mask = uint16_t(
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_shared_fp_fabric__DOT__fma_valid_i);
+    const uint16_t fma_ba_mask = uint16_t(
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_shared_fp_fabric__DOT__lane_uses_ba);
+    const uint16_t fma_pipeline_mask = uint16_t(
+        fma_issue_mask | stats.previous_fma_issue_mask[pe]);
+    const unsigned fma_issues = __builtin_popcount(unsigned(fma_issue_mask));
+    const unsigned fma_ba_issues = __builtin_popcount(unsigned(fma_issue_mask & fma_ba_mask));
+    const unsigned fma_active_lanes = __builtin_popcount(unsigned(fma_pipeline_mask));
+    const unsigned div_cycle = unsigned(
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_shared_fp_fabric__DOT__u_div__DOT__divSqrtRecFN__DOT__divSqrtTwoBitPerIter__DOT__divSqrtRecFN_2bit__DOT__divSqrtRecFNToRaw__DOT__cycleNum);
+    const bool div_busy = div_cycle != 0;
+    const bool div_owner_ba = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_shared_fp_fabric__DOT__div_owner_ba_r;
+    const bool div_accept = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_shared_fp_fabric__DOT__div_in_valid;
+
+    stats.fma_lane_issues += fma_issues;
+    stats.fma_ba_lane_issues += fma_ba_issues;
+    stats.fma_core_lane_issues += fma_issues - fma_ba_issues;
+    stats.fma_active_lane_cycles += fma_active_lanes;
+    stats.fma_active_stage_cycles += fma_issues
+                                  + __builtin_popcount(unsigned(stats.previous_fma_issue_mask[pe]));
+    stats.fma_any_active_cycles += fma_pipeline_mask != 0;
+    ++stats.fma_issue_width[fma_issues];
+    stats.div_busy_cycles += div_busy;
+    stats.div_core_busy_cycles += div_busy && !div_owner_ba;
+    stats.div_ba_busy_cycles += div_busy && div_owner_ba;
+    stats.div_accepts += div_accept;
+    stats.fma_div_simultaneous_cycles += (fma_pipeline_mask != 0) && div_busy;
+    stats.pe_fma_lane_issues[pe] += fma_issues;
+    stats.pe_fma_active_lane_cycles[pe] += fma_active_lanes;
+    stats.pe_fma_any_active_cycles[pe] += fma_pipeline_mask != 0;
+    stats.pe_div_busy_cycles[pe] += div_busy;
+    stats.pe_simultaneous_cycles[pe] += (fma_pipeline_mask != 0) && div_busy;
+    chip_active_fma_lanes += fma_active_lanes;
+    chip_busy_dividers += div_busy;
+    for (int lane = 0; lane < kPhysicalFmaLanes; ++lane) {
+      if (((fma_issue_mask & fma_ba_mask) >> lane) & 1u) {
+        const unsigned tag = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_shared_fp_fabric__DOT__selected_ba_tag[lane];
+        ++stats.fma_ba_client_issues[(tag >> 4) & 0xfu];
+      }
+    }
+    stats.previous_fma_issue_mask[pe] = fma_issue_mask;
+    const bool variable_done =
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__done_hold_valid_r
+        && model->__PVT__u_compute_subsystem__DOT__wrapper_done_ready
+        && model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__done_op_r == 1;
+    if (variable_done) {
+      const bool failed =
+          model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_fail_r;
+      const bool stream_error =
+          model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_stream_error_r;
+      const bool degree_mismatch =
+          model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_degree_mismatch_r;
+      ++stats.variable_responses;
+      stats.variable_failures += failed;
+      stats.variable_stream_errors += stream_error;
+      stats.variable_degree_mismatches += degree_mismatch;
+      if ((failed || stream_error || degree_mismatch)
+          && (stats.variable_failures + stats.variable_stream_errors
+              + stats.variable_degree_mismatches == 1)) {
+        std::printf("variable_failure pe=%d node=%u fail=%u stream_error=%u degree_mismatch=%u\n",
+                    pe,
+                    unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__done_node_id_r),
+                    unsigned(failed), unsigned(stream_error), unsigned(degree_mismatch));
+      }
+    }
+    const bool bop_stream_error =
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__bop_stream_error;
+    if (bop_stream_error && !stats.previous_bop_stream_error[pe]) {
+      const auto& operand =
+          model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__core_operand;
+      const auto& command =
+          model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__cmd_r;
+      std::printf("bop_stream_error pe=%d node=%u expected_op_id=%u beat_op_id=%u beat_kind=%u "
+                  "unpacker_state=%u previous_unpacker_state=%u core_state=%u prior_count=%u "
+                  "msg_in_count=%u msg_out_count=%u wrapper_desc_idx=%u stream_desc_count=%u\n",
+                  pe, unsigned(command.node_id), unsigned(command.op_id),
+                  unsigned(operand.op_id), unsigned(operand.kind),
+                  unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__state_r),
+                  unsigned(stats.previous_bop_state[pe]),
+                  unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__state_r),
+                  unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__prior_cnt_r),
+                  unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__msg_in_cnt_r),
+                  unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__msg_out_cnt_r),
+                  unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__desc_idx_r),
+                  unsigned(model->__PVT__u_control_subsystem__DOT__stream_descriptor_count_r));
+    }
+    stats.previous_bop_stream_error[pe] = bop_stream_error;
+    stats.previous_bop_state[pe] =
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__state_r;
     ++stats.pe_slots;
     stats.fetch_req += (dut->tx_fetch_req_active_o >> pe) & 1u;
     stats.fetch_resp += (dut->tx_fetch_resp_active_o >> pe) & 1u;
@@ -211,6 +718,92 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
       stats.ba_core_failures += core_failed;
       stats.ba_core_stream_errors +=
           model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_stream_error_r;
+      if (stats.ldlt_probe_valid[pe]) {
+        const auto& cmd =
+            model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__cmd_r;
+        const bool command_matches =
+            stats.ldlt_probe_op_id[pe] == unsigned(cmd.op_id);
+        stats.ldlt_probe_command_mismatches += !command_matches;
+        if (command_matches) {
+        const bool belief_solve = stats.ldlt_probe_op[pe] == 1;
+        const unsigned dim_code = belief_solve ? unsigned(cmd.dim_i) : unsigned(cmd.dim_o);
+        const int dim = dim_code == 2 ? 6 : dim_code == 1 ? 3 : 1;
+        const int nrhs = belief_solve ? 1
+            : (unsigned(cmd.dim_i) == 2 ? 6 : unsigned(cmd.dim_i) == 1 ? 3 : 1) + 1;
+        float diag_lambda = 0.0f;
+        const uint32_t diag_lambda_bits = stats.ldlt_probe_diag_lambda[pe];
+        std::memcpy(&diag_lambda, &diag_lambda_bits, sizeof(diag_lambda));
+        double a_unreg[6][6]{};
+        double a_reg[6][6]{};
+        double b_unreg[6][7]{};
+        double b_reg[6][7]{};
+        double x_unreg[6][7]{};
+        double x_reg[6][7]{};
+        for (int row = 0; row < dim; ++row) {
+          for (int col = 0; col < dim; ++col) {
+            a_unreg[row][col] = stats.ldlt_probe_a[pe][row][col];
+            a_reg[row][col] = a_unreg[row][col] + (row == col ? diag_lambda : 0.0);
+          }
+          for (int rhs = 0; rhs < nrhs; ++rhs) {
+            b_unreg[row][rhs] = stats.ldlt_probe_b[pe][row][rhs];
+            b_reg[row][rhs] = b_unreg[row][rhs];
+          }
+        }
+        const bool unreg_ok = partial_pivot_solve(a_unreg, b_unreg, dim, nrhs, x_unreg);
+        const bool reg_ok = partial_pivot_solve(a_reg, b_reg, dim, nrhs, x_reg);
+        ++stats.ldlt_probe_count;
+        const unsigned solve_class = belief_solve ? 1u : 0u;
+        ++stats.ldlt_probe_solves_by_class[solve_class];
+        if (!unreg_ok || !reg_ok) {
+          ++stats.ldlt_probe_singular;
+        } else {
+          stats.ldlt_probe_elements += uint64_t(dim) * uint64_t(nrhs);
+          stats.ldlt_probe_elements_by_class[solve_class] +=
+              uint64_t(dim) * uint64_t(nrhs);
+          const auto& solve_x =
+              model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__ldlt_X_hold_r;
+          for (int row = 0; row < dim; ++row) {
+            for (int rhs = 0; rhs < nrhs; ++rhs) {
+              const uint32_t bits = packed_field(solve_x, row * 7 + rhs, 32);
+              float rtl_value;
+              std::memcpy(&rtl_value, &bits, sizeof(rtl_value));
+              const double rtl_abs = std::fabs(double(rtl_value) - x_reg[row][rhs]);
+              const double rtl_rel = rtl_abs / std::max(1e-9, std::fabs(x_reg[row][rhs]));
+              const double loading_abs = std::fabs(x_reg[row][rhs] - x_unreg[row][rhs]);
+              const double loading_rel = loading_abs / std::max(1e-9, std::fabs(x_unreg[row][rhs]));
+              if (rtl_abs > stats.ldlt_rtl_max_abs) {
+                stats.ldlt_worst_op_id = stats.ldlt_probe_op_id[pe];
+                stats.ldlt_worst_node = stats.ldlt_probe_node[pe];
+                stats.ldlt_worst_direction = stats.ldlt_probe_direction[pe];
+                stats.ldlt_worst_op = stats.ldlt_probe_op[pe];
+                stats.ldlt_worst_dim = uint8_t(dim);
+                stats.ldlt_worst_nrhs = uint8_t(nrhs);
+                stats.ldlt_worst_row = uint8_t(row);
+                stats.ldlt_worst_rhs = uint8_t(rhs);
+                stats.ldlt_worst_rtl = rtl_value;
+                stats.ldlt_worst_reference = x_reg[row][rhs];
+                stats.ldlt_worst_a = stats.ldlt_probe_a[pe];
+                stats.ldlt_worst_b = stats.ldlt_probe_b[pe];
+              }
+              stats.ldlt_rtl_max_abs = std::max(stats.ldlt_rtl_max_abs, rtl_abs);
+              stats.ldlt_rtl_max_rel = std::max(stats.ldlt_rtl_max_rel, rtl_rel);
+              stats.ldlt_loading_max_abs = std::max(stats.ldlt_loading_max_abs, loading_abs);
+              stats.ldlt_loading_max_abs_by_class[solve_class] = std::max(
+                  stats.ldlt_loading_max_abs_by_class[solve_class], loading_abs);
+              stats.ldlt_loading_max_rel = std::max(stats.ldlt_loading_max_rel, loading_rel);
+              stats.ldlt_rtl_over_1pct += rtl_rel > 0.01;
+              stats.ldlt_rtl_over_10pct += rtl_rel > 0.10;
+              stats.ldlt_loading_over_1pct += loading_rel > 0.01;
+              stats.ldlt_loading_over_10pct += loading_rel > 0.10;
+              stats.ldlt_rtl_over_1m += rtl_abs > 1e-3;
+              stats.ldlt_rtl_over_10m += rtl_abs > 1e-2;
+              stats.ldlt_rtl_over_100m += rtl_abs > 1e-1;
+            }
+          }
+        }
+        }
+        stats.ldlt_probe_valid[pe] = false;
+      }
       if (core_failed) {
         const auto& cmd = model->__PVT__u_compute_subsystem__DOT__ba_core_cmd_r;
         const auto& ldlt = *model;
@@ -345,6 +938,7 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
       bool ready_queue = false;
       bool in_compute = false;
       bool metadata_queue = false;
+      uint16_t remote_wait_sources = 0;
 
       for (int i = 0; i < kCtxDepth; ++i) {
         const uint8_t mask = uint8_t{1} << i;
@@ -375,8 +969,69 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
         local_base_wait |= meta_done && scan_done && !streaming && !local_done;
         remote_base_wait |= meta_done && scan_done && !streaming && local_done
                          && has_remote && !remote_bases_done;
-        remote_data_wait |= meta_done && scan_done && !streaming && local_done
-                         && has_remote && remote_bases_done && !node_ready;
+        const bool context_remote_data_wait =
+            meta_done && scan_done && !streaming && local_done
+            && has_remote && remote_bases_done && !node_ready;
+        remote_data_wait |= context_remote_data_wait;
+        if (context_remote_data_wait) {
+          const uint64_t inflight_valid =
+              ctrl.__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__inflight_valid_r;
+          const unsigned fifo_rd =
+              ctrl.__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__fifo_rd_ptr_r;
+          const unsigned fifo_count =
+              ctrl.__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__fifo_count_r;
+          bool source_credit_blocked = false;
+          for (unsigned q = 0; q < fifo_count; ++q) {
+            const uint64_t queued_desc =
+                ctrl.__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__fetch_fifo[(fifo_rd + q) & 63u];
+            const unsigned consumer = unsigned((queued_desc >> 19) & 0x7ffu);
+            if (consumer != node) continue;
+            const unsigned queued_txn = unsigned((queued_desc >> 1) & 0x3fu);
+            const unsigned queued_source = unsigned((queued_desc >> 7) & 0x7ffu);
+            bool staging_slot_busy = false;
+            unsigned same_source_inflight = 0;
+            for (unsigned txn = 0; txn < 64; ++txn) {
+              if (((inflight_valid >> txn) & 1u) == 0) continue;
+              const uint64_t inflight_desc =
+                  ctrl.__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__inflight_desc_r[txn];
+              staging_slot_busy |= unsigned((inflight_desc >> 1) & 0x3fu) == queued_txn;
+              same_source_inflight += unsigned((inflight_desc >> 7) & 0x7ffu) == queued_source;
+            }
+            source_credit_blocked |= !staging_slot_busy && same_source_inflight >= 2;
+          }
+          const bool notification_fifo_blocked =
+              ctrl.__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__complete_buf_valid_r
+              && ctrl.__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__remote_message_count_r
+                     >= kRemoteMessageFifoDepth
+              && !ctrl.__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__remote_message_accept_w;
+          stats.remote_wait_source_credit_cycles += source_credit_blocked;
+          stats.remote_wait_notification_fifo_cycles += notification_fifo_blocked;
+          stats.remote_wait_inflight_response_cycles +=
+              !source_credit_blocked && !notification_fifo_blocked;
+        }
+        if (pe == 8 && context_remote_data_wait) {
+          const auto mark_source = [&](uint64_t desc) {
+            const unsigned consumer = unsigned((desc >> 19) & 0x7ffu);
+            if (consumer != node) return;
+            const unsigned source = unsigned((desc >> 7) & 0x7ffu);
+            const unsigned source_x = (source >> 5) & 0x3fu;
+            const unsigned source_y = source & 0x1fu;
+            if (source_x < kMeshX && source_y < kMeshY)
+              remote_wait_sources |= uint16_t{1} << (source_y * kMeshX + source_x);
+          };
+          const uint64_t inflight_valid =
+              ctrl.__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__inflight_valid_r;
+          for (int txn = 0; txn < 64; ++txn) {
+            if ((inflight_valid >> txn) & 1u)
+              mark_source(ctrl.__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__inflight_desc_r[txn]);
+          }
+          const unsigned fifo_rd =
+              ctrl.__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__fifo_rd_ptr_r;
+          const unsigned fifo_count =
+              ctrl.__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__fifo_count_r;
+          for (unsigned q = 0; q < fifo_count; ++q)
+            mark_source(ctrl.__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__fetch_fifo[(fifo_rd + q) & 63u]);
+        }
         ready_queue |= meta_done && !computing
                     && (streaming || (scan_done && local_done
                         && (!has_remote || (remote_bases_done && node_ready))));
@@ -398,6 +1053,12 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
           break;
         }
       }
+      ++stats.pe_scheduler_reason[pe][selected_reason];
+      if (pe == 8 && remote_data_wait) {
+        if (remote_wait_sources == 0) ++stats.pe8_remote_wait_unattributed;
+        for (int source = 0; source < kNumPe; ++source)
+          stats.pe8_remote_wait_source[source] += (remote_wait_sources >> source) & 1u;
+      }
       if (ctrl.__PVT__u_control_subsystem__DOT__u_phase_controller__DOT__phase_factor_r) {
         ++stats.scheduler_factor_phase;
         ++stats.scheduler_factor_reason[selected_reason];
@@ -415,6 +1076,14 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
       ++stats.pe_other[pe];
     }
   }
+  ++stats.chip_cycles;
+  stats.chip_active_fma_lanes += chip_active_fma_lanes;
+  stats.chip_busy_dividers += chip_busy_dividers;
+  stats.chip_any_compute_cycles += (chip_active_fma_lanes != 0) || (chip_busy_dividers != 0);
+  stats.chip_peak_active_fma_lanes = std::max(
+      stats.chip_peak_active_fma_lanes, uint16_t(chip_active_fma_lanes));
+  stats.chip_peak_busy_dividers = std::max(
+      stats.chip_peak_busy_dividers, uint8_t(chip_busy_dividers));
 }
 
 void print_perf(const PerfStats& stats) {
@@ -429,6 +1098,56 @@ void print_perf(const PerfStats& stats) {
               static_cast<unsigned long long>(stats.pe_slots), pct(stats.shared_core),
               pct(stats.ba_frontend), pct(stats.fetch), pct(stats.scheduler_wait),
               pct(stats.done_wait), pct(stats.other), pct(stats.fetch_req), pct(stats.fetch_resp));
+  const double active_pe_slots = stats.pe_slots == stats.done_wait
+                               ? 1.0 : double(stats.pe_slots - stats.done_wait);
+  const auto ratio = [](uint64_t value, double capacity) {
+    return capacity == 0.0 ? 0.0 : 100.0 * double(value) / capacity;
+  };
+  std::printf("perf compute_resources fma_issue_slot_util=%.2f%% active_window=%.2f%% "
+              "fma_lane_occupied=%.2f%% fma_stage_occupied=%.2f%% any_fma_active=%.2f%% "
+              "divider_busy=%.2f%% active_window=%.2f%% fma_div_simultaneous=%.2f%% "
+              "fma_issues=%llu div_accepts=%llu\n",
+              ratio(stats.fma_lane_issues, denom * kPhysicalFmaLanes),
+              ratio(stats.fma_lane_issues, active_pe_slots * kPhysicalFmaLanes),
+              ratio(stats.fma_active_lane_cycles, denom * kPhysicalFmaLanes),
+              ratio(stats.fma_active_stage_cycles,
+                    denom * kPhysicalFmaLanes * kFmaPipelineStages),
+              pct(stats.fma_any_active_cycles), pct(stats.div_busy_cycles),
+              ratio(stats.div_busy_cycles, active_pe_slots),
+              pct(stats.fma_div_simultaneous_cycles),
+              static_cast<unsigned long long>(stats.fma_lane_issues),
+              static_cast<unsigned long long>(stats.div_accepts));
+  std::printf("perf fma_owners core=%llu(%.2f%%) ba=%llu(%.2f%%) "
+              "ba_clients={jac=%llu huber=%llu residual=%llu canonical=%llu policy=%llu}\n",
+              static_cast<unsigned long long>(stats.fma_core_lane_issues),
+              ratio(stats.fma_core_lane_issues, double(stats.fma_lane_issues)),
+              static_cast<unsigned long long>(stats.fma_ba_lane_issues),
+              ratio(stats.fma_ba_lane_issues, double(stats.fma_lane_issues)),
+              static_cast<unsigned long long>(stats.fma_ba_client_issues[1]),
+              static_cast<unsigned long long>(stats.fma_ba_client_issues[2]),
+              static_cast<unsigned long long>(stats.fma_ba_client_issues[3]),
+              static_cast<unsigned long long>(stats.fma_ba_client_issues[4]),
+              static_cast<unsigned long long>(stats.fma_ba_client_issues[5]));
+  std::printf("perf divider_owners core_busy=%llu(%.2f%%) ba_busy=%llu(%.2f%%)\n",
+              static_cast<unsigned long long>(stats.div_core_busy_cycles),
+              ratio(stats.div_core_busy_cycles, double(stats.div_busy_cycles)),
+              static_cast<unsigned long long>(stats.div_ba_busy_cycles),
+              ratio(stats.div_ba_busy_cycles, double(stats.div_busy_cycles)));
+  uint64_t issue_width_1_4 = 0, issue_width_5_8 = 0, issue_width_9 = 0;
+  for (int width = 1; width <= 4; ++width) issue_width_1_4 += stats.fma_issue_width[width];
+  for (int width = 5; width <= 8; ++width) issue_width_5_8 += stats.fma_issue_width[width];
+  for (int width = 9; width <= kPhysicalFmaLanes; ++width) issue_width_9 += stats.fma_issue_width[width];
+  std::printf("perf fma_issue_width zero=%.2f%% lanes1_4=%.2f%% lanes5_8=%.2f%% "
+              "lanes9=%.2f%%\n", pct(stats.fma_issue_width[0]), pct(issue_width_1_4),
+              pct(issue_width_5_8), pct(issue_width_9));
+  const double chip_cycles = stats.chip_cycles == 0 ? 1.0 : double(stats.chip_cycles);
+  std::printf("perf chip_compute avg_active_fma_lanes=%.2f/%d peak_active_fma_lanes=%u "
+              "avg_busy_dividers=%.2f/16 peak_busy_dividers=%u any_compute=%.2f%%\n",
+              double(stats.chip_active_fma_lanes) / chip_cycles, kNumPe * kPhysicalFmaLanes,
+              unsigned(stats.chip_peak_active_fma_lanes),
+              double(stats.chip_busy_dividers) / chip_cycles,
+              unsigned(stats.chip_peak_busy_dividers),
+              ratio(stats.chip_any_compute_cycles, chip_cycles));
   std::printf("perf ba_states load=%.2f%% policy=%.2f%% relinearize=%.2f%% cache_emit=%.2f%% "
               "neutral_drop=%.2f%% reuse_prep=%.2f%% dispatches=%llu reuse_hits=%llu "
               "reuse_hit_rate=%.2f%% core_phase=%.2f%%\n",
@@ -482,6 +1201,11 @@ void print_perf(const PerfStats& stats) {
               double(scoreboard_occupancy_sum) / denom, pct(scoreboard_parallel_cycles),
               pct(stats.same_source_parallel), unsigned(stats.max_scoreboard_occupancy),
               unsigned(stats.max_same_source_requests));
+  std::printf("perf remote_wait_causes source_credit=%.2f%% notification_fifo=%.2f%% "
+              "inflight_response=%.2f%%\n",
+              pct(stats.remote_wait_source_credit_cycles),
+              pct(stats.remote_wait_notification_fifo_cycles),
+              pct(stats.remote_wait_inflight_response_cycles));
   const auto& s = stats.scheduler_reason;
   std::printf("perf scheduler_exclusive local_reader=%.2f%% metadata_scan=%.2f%% range_seed=%.2f%% "
               "cmd_backpressure=%.2f%% remote_base_wait=%.2f%% remote_data_wait=%.2f%% "
@@ -539,6 +1263,64 @@ void print_perf(const PerfStats& stats) {
                    + stats.ba_core_state[4] + stats.ba_core_state[5]
                    + stats.ba_core_state[6] + stats.ba_core_state[7]
                    + stats.ba_core_state[1]) / responses);
+  std::printf("perf variable_core responses=%llu failures=%llu stream_errors=%llu "
+              "degree_mismatches=%llu\n",
+              static_cast<unsigned long long>(stats.variable_responses),
+              static_cast<unsigned long long>(stats.variable_failures),
+              static_cast<unsigned long long>(stats.variable_stream_errors),
+              static_cast<unsigned long long>(stats.variable_degree_mismatches));
+  std::printf("perf schur_numeric negative_messages=%llu most_negative_diag=%.9g\n",
+              static_cast<unsigned long long>(stats.negative_schur_messages),
+              stats.most_negative_schur_diag);
+  const double ldlt_elements = stats.ldlt_probe_elements == 0
+                             ? 1.0 : double(stats.ldlt_probe_elements);
+  std::printf("perf ldlt_numeric solves=%llu singular=%llu command_mismatches=%llu elements=%llu "
+              "rtl_vs_pivoted_loaded={max_abs=%.9g max_rel=%.9g over_1pct=%.2f%% "
+              "over_10pct=%.2f%% abs_over_1m=%llu abs_over_10m=%llu abs_over_100m=%llu} "
+              "loading_vs_unloaded={max_abs=%.9g max_rel=%.9g "
+              "over_1pct=%.2f%% over_10pct=%.2f%%}\n",
+              static_cast<unsigned long long>(stats.ldlt_probe_count),
+              static_cast<unsigned long long>(stats.ldlt_probe_singular),
+              static_cast<unsigned long long>(stats.ldlt_probe_command_mismatches),
+              static_cast<unsigned long long>(stats.ldlt_probe_elements),
+              stats.ldlt_rtl_max_abs, stats.ldlt_rtl_max_rel,
+              ratio(stats.ldlt_rtl_over_1pct, ldlt_elements),
+              ratio(stats.ldlt_rtl_over_10pct, ldlt_elements),
+              static_cast<unsigned long long>(stats.ldlt_rtl_over_1m),
+              static_cast<unsigned long long>(stats.ldlt_rtl_over_10m),
+              static_cast<unsigned long long>(stats.ldlt_rtl_over_100m),
+              stats.ldlt_loading_max_abs, stats.ldlt_loading_max_rel,
+              ratio(stats.ldlt_loading_over_1pct, ldlt_elements),
+              ratio(stats.ldlt_loading_over_10pct, ldlt_elements));
+  std::printf("perf ldlt_worst op_id=%u node=%u direction=%u dim=%u nrhs=%u row=%u rhs=%u "
+              "op=%u rtl=%.9g reference=%.9g\n",
+              stats.ldlt_worst_op_id, unsigned(stats.ldlt_worst_node),
+              unsigned(stats.ldlt_worst_direction), unsigned(stats.ldlt_worst_dim),
+              unsigned(stats.ldlt_worst_nrhs), unsigned(stats.ldlt_worst_row),
+              unsigned(stats.ldlt_worst_rhs), unsigned(stats.ldlt_worst_op),
+              stats.ldlt_worst_rtl,
+              stats.ldlt_worst_reference);
+  std::printf("perf ldlt_classes factor={solves=%llu elements=%llu loading_max_abs=%.9g} "
+              "belief={solves=%llu elements=%llu loading_max_abs=%.9g}\n",
+              static_cast<unsigned long long>(stats.ldlt_probe_solves_by_class[0]),
+              static_cast<unsigned long long>(stats.ldlt_probe_elements_by_class[0]),
+              stats.ldlt_loading_max_abs_by_class[0],
+              static_cast<unsigned long long>(stats.ldlt_probe_solves_by_class[1]),
+              static_cast<unsigned long long>(stats.ldlt_probe_elements_by_class[1]),
+              stats.ldlt_loading_max_abs_by_class[1]);
+  std::printf("perf belief_loading solves=%llu singular=%llu max_abs_mu_delta=%.9g\n",
+              static_cast<unsigned long long>(stats.belief_loading_probe_count),
+              static_cast<unsigned long long>(stats.belief_loading_probe_singular),
+              stats.belief_loading_max_abs);
+  for (int row = 0; row < stats.ldlt_worst_dim; ++row) {
+    std::printf("perf ldlt_worst_A row=%d", row);
+    for (int col = 0; col < stats.ldlt_worst_dim; ++col)
+      std::printf(" %.9g", stats.ldlt_worst_a[row][col]);
+    std::printf("\nperf ldlt_worst_B row=%d", row);
+    for (int rhs = 0; rhs < stats.ldlt_worst_nrhs; ++rhs)
+      std::printf(" %.9g", stats.ldlt_worst_b[row][rhs]);
+    std::printf("\n");
+  }
   for (int pe = 0; pe < kNumPe; ++pe) {
     const uint64_t total = stats.pe_shared_core[pe] + stats.pe_ba_frontend[pe]
                          + stats.pe_fetch[pe] + stats.pe_scheduler[pe]
@@ -553,7 +1335,40 @@ void print_perf(const PerfStats& stats) {
                 static_cast<unsigned long long>(stats.pe_scheduler[pe]),
                 static_cast<unsigned long long>(stats.pe_done_wait[pe]),
                 static_cast<unsigned long long>(stats.pe_other[pe]));
+    const double pe_cycles = stats.chip_cycles == 0 ? 1.0 : double(stats.chip_cycles);
+    std::printf("perf resource_pe=%d fma_issue_slot_util=%.2f%% fma_lane_occupied=%.2f%% "
+                "any_fma_active=%.2f%% divider_busy=%.2f%% simultaneous=%.2f%%\n", pe,
+                ratio(stats.pe_fma_lane_issues[pe], pe_cycles * kPhysicalFmaLanes),
+                ratio(stats.pe_fma_active_lane_cycles[pe], pe_cycles * kPhysicalFmaLanes),
+                ratio(stats.pe_fma_any_active_cycles[pe], pe_cycles),
+                ratio(stats.pe_div_busy_cycles[pe], pe_cycles),
+                ratio(stats.pe_simultaneous_cycles[pe], pe_cycles));
+    const auto& ps = stats.pe_scheduler_reason[pe];
+    std::printf("perf scheduler_pe=%d metadata=%.2f%% remote_base=%.2f%% "
+                "remote_data=%.2f%% other=%.2f%%\n", pe,
+                ratio(ps[kSchedMetadataScan], pe_cycles),
+                ratio(ps[kSchedRemoteBaseWait], pe_cycles),
+                ratio(ps[kSchedRemoteDataWait], pe_cycles),
+                ratio(stats.pe_scheduler[pe] - ps[kSchedMetadataScan]
+                    - ps[kSchedRemoteBaseWait] - ps[kSchedRemoteDataWait], pe_cycles));
+    const auto& pull = stats.pull_server_state[pe];
+    std::printf("perf pull_server_pe=%d idle=%.2f%% lookup=%.2f%% lookup_wait=%.2f%% "
+                "req_data=%.2f%% wait_data=%.2f%% send_data=%.2f%% send_done=%.2f%% "
+                "req_fifo_avg=%.2f peak=%u full=%.2f%%\n", pe,
+                ratio(pull[0], pe_cycles), ratio(pull[1], pe_cycles),
+                ratio(pull[2], pe_cycles), ratio(pull[3], pe_cycles),
+                ratio(pull[4], pe_cycles), ratio(pull[5], pe_cycles),
+                ratio(pull[6], pe_cycles),
+                double(stats.pull_req_fifo_occupancy_sum[pe]) / pe_cycles,
+                unsigned(stats.pull_req_fifo_peak[pe]),
+                ratio(stats.pull_req_fifo_full_cycles[pe], pe_cycles));
   }
+  std::printf("perf pe8_remote_wait_sources");
+  for (int source = 0; source < kNumPe; ++source)
+    std::printf(" pe%d=%llu", source,
+                static_cast<unsigned long long>(stats.pe8_remote_wait_source[source]));
+  std::printf(" unattributed=%llu\n",
+              static_cast<unsigned long long>(stats.pe8_remote_wait_unattributed));
 }
 
 void print_pe_control_debug(Vba_mesh_4x4_region_top* dut, int pe_id) {
@@ -704,6 +1519,11 @@ extern "C" void pmem_write(int waddr, int wdata, char byte_num) {
                 static_cast<unsigned long long>(g_time >> 1), uint32_t(wdata),
                 unsigned(uint8_t(byte_num)));
   }
+  if (pe == 11 && bank == 5 && waddr == 929) {
+    std::printf("factor814_spm_write cycle=%llu data=0x%08x byte=%u\n",
+                static_cast<unsigned long long>(g_time >> 1), uint32_t(wdata),
+                unsigned(uint8_t(byte_num)));
+  }
   const uint32_t shift = uint32_t(uint8_t(byte_num)) * 8u;
   const uint32_t mask = 0xffu << shift;
   uint32_t& word = g_spm[pe][bank][uint32_t(waddr)];
@@ -766,6 +1586,7 @@ struct BaObservation {
 };
 
 struct BaDataset {
+  uint32_t num_cameras = 0;
   std::array<double, 4> intrinsics{};
   std::vector<BaObservation> observations;
 };
@@ -808,12 +1629,17 @@ bool load_ba_dataset(const std::string& path, BaDataset& dataset) {
   const uint32_t cameras = uint32_t(values[cursor++]);
   const uint32_t landmarks = uint32_t(values[cursor++]);
   const uint32_t observations = uint32_t(values[cursor++]);
-  if (cameras != kNumCameras || landmarks != 1216u || observations != 3917u ||
+  const bool supported_shape =
+      (cameras == 20u && landmarks == 1216u && observations == 3917u) ||
+      (cameras == 10u && landmarks == 640u && observations == 1801u);
+  if (!supported_shape ||
       values.size() < cursor + 4u + 4u * observations) {
     std::printf("FAIL: BA dataset shape mismatch cameras=%u landmarks=%u observations=%u\n",
                 cameras, landmarks, observations);
     return false;
   }
+  dataset.num_cameras = cameras;
+  g_num_cameras = cameras;
   for (double& intrinsic : dataset.intrinsics) intrinsic = values[cursor++];
   dataset.observations.clear();
   dataset.observations.reserve(observations);
@@ -823,19 +1649,25 @@ bool load_ba_dataset(const std::string& path, BaDataset& dataset) {
     const double u = values[cursor++];
     const double v = values[cursor++];
     if (camera >= cameras || landmark >= landmarks) return false;
-    dataset.observations.push_back({camera, kNumCameras + landmark, u, v});
+    dataset.observations.push_back({camera, cameras + landmark, u, v});
   }
   return true;
 }
 
 double ba_are(const PersistentState& state, const BaDataset& dataset) {
   double error_sum = 0.0;
+  size_t observation_index = 0;
   for (const auto& observation : dataset.observations) {
     const auto camera = state.variables.find(observation.camera_id);
     const auto landmark = state.variables.find(observation.landmark_id);
     if (camera == state.variables.end() || landmark == state.variables.end() ||
         camera->second.size() != kCameraStateWords ||
         landmark->second.size() != kLandmarkStateWords) {
+      std::printf("ARE invalid record observation=%zu camera=%u landmark=%u "
+                  "camera_words=%zu landmark_words=%zu\n",
+                  observation_index, observation.camera_id, observation.landmark_id,
+                  camera == state.variables.end() ? 0u : camera->second.size(),
+                  landmark == state.variables.end() ? 0u : landmark->second.size());
       return std::numeric_limits<double>::infinity();
     }
     double t[3], w[3], point[3];
@@ -865,10 +1697,31 @@ double ba_are(const PersistentState& state, const BaDataset& dataset) {
     const double x = rotated[0] + t[0];
     const double y = rotated[1] + t[1];
     const double z = rotated[2] + t[2];
-    if (!std::isfinite(z) || z == 0.0) return std::numeric_limits<double>::infinity();
+    if (!std::isfinite(z) || z == 0.0) {
+      std::printf("ARE invalid geometry observation=%zu camera=%u landmark=%u "
+                  "t={%.9g,%.9g,%.9g} w={%.9g,%.9g,%.9g} "
+                  "point={%.9g,%.9g,%.9g} z=%.9g "
+                  "bits={%08x,%08x,%08x,%08x,%08x,%08x;%08x,%08x,%08x}\n",
+                  observation_index, observation.camera_id, observation.landmark_id,
+                  t[0], t[1], t[2], w[0], w[1], w[2],
+                  point[0], point[1], point[2], z,
+                  camera->second[54], camera->second[55], camera->second[56],
+                  camera->second[57], camera->second[58], camera->second[59],
+                  landmark->second[18], landmark->second[19], landmark->second[20]);
+      return std::numeric_limits<double>::infinity();
+    }
     const double pred_u = dataset.intrinsics[0] * x / z + dataset.intrinsics[2];
     const double pred_v = dataset.intrinsics[1] * y / z + dataset.intrinsics[3];
-    error_sum += std::hypot(observation.u - pred_u, observation.v - pred_v);
+    const double error = std::hypot(observation.u - pred_u, observation.v - pred_v);
+    if (!std::isfinite(error) || !std::isfinite(error_sum + error)) {
+      std::printf("ARE non-finite error observation=%zu camera=%u landmark=%u "
+                  "prediction={%.9g,%.9g} measured={%.9g,%.9g} z=%.9g\n",
+                  observation_index, observation.camera_id, observation.landmark_id,
+                  pred_u, pred_v, observation.u, observation.v, z);
+      return std::numeric_limits<double>::infinity();
+    }
+    error_sum += error;
+    ++observation_index;
   }
   return error_sum / double(dataset.observations.size());
 }
@@ -1114,7 +1967,7 @@ bool load_region_node_schedule(const std::string& image_dir, int region,
       }
       pe_nodes.resident_variables.push_back(
           {node_id, state_base, global_id,
-           global_id < kNumCameras ? kCameraStateWords : kLandmarkStateWords});
+           global_id < g_num_cameras ? kCameraStateWords : kLandmarkStateWords});
     } else if (kind == 'F' && node_id >= kFacNodeBase) {
       if (std::find(pe_nodes.factors.begin(), pe_nodes.factors.end(), node_id) != pe_nodes.factors.end()) {
         std::printf("FAIL: duplicate factor node in BA schedule pe=%d node=%u\n", pe, node_id);
@@ -1207,6 +2060,13 @@ void capture_persistent_state(const std::array<NodeLists, kNumPe>& nodes,
                               PersistentState& state) {
   for (int pe = 0; pe < kNumPe; ++pe) {
     for (const auto& variable : nodes[pe].resident_variables) {
+      // Only the core copy executes the variable solve. Halo copies are input
+      // replicas and may still contain an older state, so they must never
+      // overwrite the authoritative result during a Region commit.
+      if (std::find(nodes[pe].variables.begin(), nodes[pe].variables.end(),
+                    variable.local_node_id) == nodes[pe].variables.end()) {
+        continue;
+      }
       auto& words = state.variables[variable.global_id];
       words.resize(variable.state_words);
       for (uint32_t word = 0; word < variable.state_words; ++word) {
@@ -1224,6 +2084,128 @@ void capture_persistent_state(const std::array<NodeLists, kNumPe>& nodes,
         words[word] = spm_read_word(pe, base + word);
       }
     }
+  }
+}
+
+void print_variable_delta(const std::array<NodeLists, kNumPe>& nodes,
+                          const PersistentState& before,
+                          const PersistentState& after, int region) {
+  std::array<uint64_t, 2> negative_message_diagonals{};
+  std::array<uint64_t, 2> nonfinite_message_diagonals{};
+  std::array<double, 2> minimum_message_diagonal{
+      std::numeric_limits<double>::infinity(),
+      std::numeric_limits<double>::infinity()};
+  for (const auto& [factor_id, words] : after.factors) {
+    (void)factor_id;
+    if (words.size() != kFactorStateWords) continue;
+    constexpr unsigned camera_diag[] = {0, 6, 11, 15, 18, 20};
+    constexpr unsigned landmark_diag[] = {0, 3, 5};
+    for (unsigned packed : camera_diag) {
+      const double value = double(u2f(words[6 + packed]));
+      if (!std::isfinite(value)) ++nonfinite_message_diagonals[0];
+      else {
+        if (value < 0.0) ++negative_message_diagonals[0];
+        minimum_message_diagonal[0] = std::min(minimum_message_diagonal[0], value);
+      }
+    }
+    for (unsigned packed : landmark_diag) {
+      const double value = double(u2f(words[27 + 3 + packed]));
+      if (!std::isfinite(value)) ++nonfinite_message_diagonals[1];
+      else {
+        if (value < 0.0) ++negative_message_diagonals[1];
+        minimum_message_diagonal[1] = std::min(minimum_message_diagonal[1], value);
+      }
+    }
+  }
+  std::printf("region=%d committed_factor_diagonals "
+              "camera={negative=%llu nonfinite=%llu min=%.9g} "
+              "landmark={negative=%llu nonfinite=%llu min=%.9g}\n",
+              region,
+              static_cast<unsigned long long>(negative_message_diagonals[0]),
+              static_cast<unsigned long long>(nonfinite_message_diagonals[0]),
+              minimum_message_diagonal[0],
+              static_cast<unsigned long long>(negative_message_diagonals[1]),
+              static_cast<unsigned long long>(nonfinite_message_diagonals[1]),
+              minimum_message_diagonal[1]);
+  std::array<double, 2> sum_sq{};
+  std::array<double, 2> max_norm{};
+  std::array<uint32_t, 2> max_id{};
+  std::array<uint64_t, 2> count{};
+  for (int pe = 0; pe < kNumPe; ++pe) {
+    for (const auto& variable : nodes[pe].resident_variables) {
+      if (std::find(nodes[pe].variables.begin(), nodes[pe].variables.end(),
+                    variable.local_node_id) == nodes[pe].variables.end()) continue;
+      const auto old_it = before.variables.find(variable.global_id);
+      const auto new_it = after.variables.find(variable.global_id);
+      if (old_it == before.variables.end() || new_it == after.variables.end()) continue;
+      const unsigned cls = variable.global_id < g_num_cameras ? 0u : 1u;
+      const unsigned mean_base = cls == 0 ? 54u : 18u;
+      const unsigned dim = cls == 0 ? 6u : 3u;
+      double norm_sq = 0.0;
+      for (unsigned i = 0; i < dim; ++i) {
+        const double delta = double(u2f(new_it->second[mean_base + i]))
+                           - double(u2f(old_it->second[mean_base + i]));
+        norm_sq += delta * delta;
+      }
+      const double norm = std::sqrt(norm_sq);
+      sum_sq[cls] += norm_sq;
+      ++count[cls];
+      if (norm > max_norm[cls]) {
+        max_norm[cls] = norm;
+        max_id[cls] = variable.global_id;
+      }
+    }
+  }
+  std::printf("region=%d variable_delta camera={count=%llu rms=%.9g max=%.9g id=%u} "
+              "landmark={count=%llu rms=%.9g max=%.9g id=%u}\n",
+              region, static_cast<unsigned long long>(count[0]),
+              count[0] == 0 ? 0.0 : std::sqrt(sum_sq[0] / double(count[0])),
+              max_norm[0], max_id[0], static_cast<unsigned long long>(count[1]),
+              count[1] == 0 ? 0.0 : std::sqrt(sum_sq[1] / double(count[1])),
+              max_norm[1], max_id[1]);
+  for (unsigned cls = 0; cls < 2; ++cls) {
+    const auto old_it = before.variables.find(max_id[cls]);
+    const auto new_it = after.variables.find(max_id[cls]);
+    if (old_it == before.variables.end() || new_it == after.variables.end()) continue;
+    const unsigned mean_base = cls == 0 ? 54u : 18u;
+    const unsigned dim = cls == 0 ? 6u : 3u;
+    std::printf("region=%d variable_delta_worst class=%s id=%u before=", region,
+                cls == 0 ? "camera" : "landmark", max_id[cls]);
+    for (unsigned i = 0; i < dim; ++i)
+      std::printf("%s%.9g", i == 0 ? "" : ",", double(u2f(old_it->second[mean_base + i])));
+    std::printf(" after=");
+    for (unsigned i = 0; i < dim; ++i)
+      std::printf("%s%.9g", i == 0 ? "" : ",", double(u2f(new_it->second[mean_base + i])));
+    const unsigned belief_base = cls == 0 ? 27u : 9u;
+    const unsigned lambda_base = belief_base + dim;
+    double residual_max = 0.0;
+    double residual_scale = 0.0;
+    double diagonal_min = std::numeric_limits<double>::infinity();
+    double diagonal_max = 0.0;
+    for (unsigned row = 0; row < dim; ++row) {
+      double lhs = 0.0;
+      double row_scale = 0.0;
+      for (unsigned col = 0; col < dim; ++col) {
+        const unsigned lo = std::min(row, col);
+        const unsigned hi = std::max(row, col);
+        const unsigned packed = lo * dim - lo * (lo - 1) / 2 + (hi - lo);
+        const double lambda = double(u2f(new_it->second[lambda_base + packed]));
+        const double mean = double(u2f(new_it->second[mean_base + col]));
+        lhs += lambda * mean;
+        row_scale += std::fabs(lambda * mean);
+        if (row == col) {
+          diagonal_min = std::min(diagonal_min, lambda);
+          diagonal_max = std::max(diagonal_max, lambda);
+        }
+      }
+      const double eta = double(u2f(new_it->second[belief_base + row]));
+      residual_max = std::max(residual_max, std::fabs(lhs - eta));
+      residual_scale = std::max(residual_scale, row_scale + std::fabs(eta));
+    }
+    std::printf(" solve={residual_max=%.9g relative=%.9g diag_min=%.9g diag_max=%.9g}\n",
+                residual_max,
+                residual_max / std::max(residual_scale, 1.0e-30),
+                diagonal_min, diagonal_max);
   }
 }
 
@@ -1537,7 +2519,10 @@ bool program_region_transition(
       if (range.type != "factor_state") continue;
       const uint8_t tag = uint8_t(descriptor_count[tile]++);
       const uint32_t dram = region_dram_addr(current_region, pe, range.spm_word_addr);
-      if (!push_transition_desc(dut, tile, true, 3, 0, 0, false,
+      const uint32_t expected_factor_commits =
+          uint32_t(current_nodes[pe].directed_factors.size()) * 2u;
+      if (!push_transition_desc(dut, tile, true, 2, local_pe,
+                                expected_factor_commits, false,
                                 false, 0, 0, false, 0, local_pe, dram,
                                 range.spm_word_addr, range.word_count, tag)) return false;
     }
@@ -1944,6 +2929,9 @@ bool run_region(Vba_mesh_4x4_region_top* dut, int region,
   const auto pes = pe_models(dut);
   uint16_t factor_phase_seen = 0;
   uint16_t variable_phase_seen = 0;
+  std::array<uint64_t, kNumPe> factor_exit_cycle{};
+  std::array<uint64_t, kNumPe> variable_exit_cycle{};
+  uint64_t mixed_phase_cycles = 0;
   std::map<std::pair<int, uint32_t>, unsigned> completion_counts;
   const unsigned expected_messages = count_expected_messages(nodes);
   unsigned last_progress_messages = 0;
@@ -1955,6 +2943,105 @@ bool run_region(Vba_mesh_4x4_region_top* dut, int region,
     fetch_req_cycles += popcount16(uint16_t(dut->tx_fetch_req_active_o));
     fetch_resp_cycles += popcount16(uint16_t(dut->tx_fetch_resp_active_o));
     sample_perf(perf, dut, pes);
+    if (region == 1) {
+      constexpr std::array<unsigned, kNumPe> watched_node = {
+          0, 0, 0, 0, 0, 694, 0, 0, 573, 0, 694, 0, 0, 0, 575, 0};
+      for (int pe = 0; pe < kNumPe; ++pe) {
+        if (watched_node[pe] == 0) continue;
+        const auto* model = pes[pe];
+        const unsigned control_node =
+            model->__PVT__u_control_subsystem__DOT__cmd_node_id_r;
+        const unsigned wrapper_node =
+            model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__done_node_id_r
+            & 0x7ffu;
+        const unsigned reset_node = model->__PVT__ctrl_reset_node_id;
+        const bool command = model->__PVT__u_control_subsystem__DOT__cmd_fire_w
+                          && control_node == watched_node[pe];
+        const bool push = model->__PVT__u_compute_subsystem__DOT__done_q_push_w
+                       && wrapper_node == watched_node[pe];
+        const bool reset = model->__PVT__comp_done_valid
+                        && reset_node == watched_node[pe];
+        if (command || push || reset) {
+          std::printf("completion_trace region_cycle=%d pe=%d target=%u event={cmd=%u push=%u "
+                      "reset=%u} ids={control=%u wrapper=%u reset=%u} q={count=%u "
+                      "committed=%u head=%u tail=%u}\n",
+                      cycle + 1, pe, watched_node[pe], unsigned(command),
+                      unsigned(push), unsigned(reset), control_node, wrapper_node,
+                      reset_node,
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__done_q_count_r),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__done_q_committed_count_r),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__done_q_head_r),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__done_q_tail_r));
+        }
+      }
+    }
+    constexpr std::array<unsigned, kNumPe> drop_watch_node = {
+        0, 0, 0, 0, 629, 0, 0, 0, 0, 0, 641, 0, 618, 0, 0, 0};
+    for (int pe = 0; pe < kNumPe; ++pe) {
+      const unsigned target = drop_watch_node[pe];
+      if (target == 0) continue;
+      const auto* model = pes[pe];
+      const auto& compute = model->__PVT__u_compute_subsystem__DOT__ba_cmd_r;
+      const unsigned ba_node = unsigned(compute.node_id) & 0x7ffu;
+      const unsigned control_node =
+          model->__PVT__u_control_subsystem__DOT__cmd_node_id_r & 0x7ffu;
+      const unsigned core_node = unsigned(
+          model->__PVT__u_compute_subsystem__DOT__ba_core_cmd_r.node_id) & 0x7ffu;
+      const unsigned wrapper_node =
+          model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__done_node_id_r
+          & 0x7ffu;
+      const unsigned queue_nodes =
+          model->__PVT__u_compute_subsystem__DOT__done_q_node_id_r;
+      const unsigned queue_node0 = queue_nodes & 0x7ffu;
+      const unsigned queue_node1 = (queue_nodes >> 11) & 0x7ffu;
+      const bool desc_fire = model->__PVT__u_compute_subsystem__DOT__wse_desc_valid
+                          && model->__PVT__u_compute_subsystem__DOT__wse_desc_ready;
+      const bool wse_done = model->__PVT__u_compute_subsystem__DOT__wse_done_valid;
+      const bool queue_push = model->__PVT__u_compute_subsystem__DOT__done_q_push_w;
+      const bool queue_commit = model->__PVT__u_compute_subsystem__DOT__done_q_commit_w;
+      const bool external_done = model->__PVT__comp_done_valid;
+      const bool control_fire = model->__PVT__u_control_subsystem__DOT__cmd_fire_w
+                             && control_node == target;
+      const bool ba_accept = model->__PVT__u_compute_subsystem__DOT__ba_cmd_accept
+                          && control_node == target;
+      const bool bank_load = model->__PVT__u_compute_subsystem__DOT__ba_core_bank_load
+                          && ba_node == target;
+      const bool wrapper_fire = model->__PVT__u_compute_subsystem__DOT__wrapper_cmd_valid
+                             && model->__PVT__u_compute_subsystem__DOT__wrapper_cmd_ready
+                             && core_node == target;
+      const bool wb_fire = model->__PVT__u_compute_subsystem__DOT__wrapper_wb_valid
+                        && model->__PVT__u_compute_subsystem__DOT__wrapper_wb_ready
+                        && wrapper_node == target;
+      const bool target_owned = ba_node == target || wrapper_node == target
+                             || queue_node0 == target || queue_node1 == target;
+      if (control_fire || ba_accept || bank_load || wrapper_fire || wb_fire
+          || (target_owned && (desc_fire || wse_done || queue_push || queue_commit
+                               || external_done))) {
+        std::printf("drop_trace region=%d cycle=%d pe=%d target=%u "
+                    "nodes={control=%u ba=%u core=%u wrapper=%u} "
+                    "states={ba=%u core=%u prefetched=%u} "
+                    "events={control=%u accept=%u bank=%u wrapper=%u wb=%u desc=%u "
+                    "wse_done=%u owner=%u drop_push=%u q_push=%u q_commit=%u external=%u} "
+                    "q={count=%u committed=%u "
+                    "head=%u tail=%u nodes=%u,%u}\n",
+                    region, cycle + 1, pe, target,
+                    control_node, ba_node, core_node, wrapper_node,
+                    unsigned(model->__PVT__u_compute_subsystem__DOT__ba_state_r),
+                    unsigned(model->__PVT__u_compute_subsystem__DOT__ba_core_state_r),
+                    unsigned(model->__PVT__u_compute_subsystem__DOT__ba_core_prefetched_r),
+                    unsigned(control_fire), unsigned(ba_accept), unsigned(bank_load),
+                    unsigned(wrapper_fire), unsigned(wb_fire), unsigned(desc_fire),
+                    unsigned(wse_done),
+                    unsigned(model->__PVT__u_compute_subsystem__DOT__wse_completion_write_r),
+                    unsigned(model->__PVT__u_compute_subsystem__DOT__ba_drop_done_push_w),
+                    unsigned(queue_push), unsigned(queue_commit), unsigned(external_done),
+                    unsigned(model->__PVT__u_compute_subsystem__DOT__done_q_count_r),
+                    unsigned(model->__PVT__u_compute_subsystem__DOT__done_q_committed_count_r),
+                    unsigned(model->__PVT__u_compute_subsystem__DOT__done_q_head_r),
+                    unsigned(model->__PVT__u_compute_subsystem__DOT__done_q_tail_r),
+                    queue_node0, queue_node1);
+      }
+    }
     for (int pe = 0; pe < kNumPe; ++pe) {
       const uint32_t retired =
           pes[pe]->__PVT__u_completed_node_walker__DOT__active_r;
@@ -1967,6 +3054,18 @@ bool run_region(Vba_mesh_4x4_region_top* dut, int region,
     }
     factor_phase_seen |= uint16_t(dut->region_factor_done_o);
     variable_phase_seen |= uint16_t(dut->region_variable_done_o);
+    uint16_t factor_phase_mask = 0;
+    for (int pe = 0; pe < kNumPe; ++pe) {
+      const bool factor_phase =
+          pes[pe]->__PVT__u_control_subsystem__DOT__u_phase_controller__DOT__phase_factor_r;
+      factor_phase_mask |= uint16_t(factor_phase) << pe;
+      if (factor_exit_cycle[pe] == 0 && ((dut->region_factor_done_o >> pe) & 1u))
+        factor_exit_cycle[pe] = uint64_t(cycle) + 1u;
+      if (variable_exit_cycle[pe] == 0 && ((dut->region_variable_done_o >> pe) & 1u))
+        variable_exit_cycle[pe] = uint64_t(cycle) + 1u;
+    }
+    if (factor_phase_mask != 0u && factor_phase_mask != 0xffffu)
+      ++mixed_phase_cycles;
     if ((cycle + 1) % 10000 == 0) {
       const unsigned completed_messages = count_completed_messages(nodes);
       std::printf("region=%d progress cycles=%d active=0x%04x completed_messages=%u "
@@ -1978,6 +3077,135 @@ bool run_region(Vba_mesh_4x4_region_top* dut, int region,
                   static_cast<unsigned long long>(fetch_req_cycles),
                   static_cast<unsigned long long>(fetch_resp_cycles));
       std::fflush(stdout);
+      if (cycle + 1 == 150000) {
+        for (int pe = 0; pe < kNumPe; ++pe) {
+          const auto* model = pes[pe];
+          const unsigned cmd_ctx = model->__PVT__u_control_subsystem__DOT__cmd_ctx_idx_r;
+          const unsigned ctx_local_count = packed_field(
+              model->__PVT__u_control_subsystem__DOT__ctx_local_count_r, cmd_ctx, 11);
+          const unsigned ctx_remote_count = packed_field(
+              model->__PVT__u_control_subsystem__DOT__ctx_remote_count_r, cmd_ctx, 11);
+          const auto fetch_inflight =
+              model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__inflight_valid_r;
+          const auto fetch_ctx_valid =
+              model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__ctx_valid_r;
+          const auto response_txn_valid =
+              model->__PVT__u_fetch_subsystem__DOT__u_response_collector__DOT__txn_valid_r;
+          const auto response_done_pending =
+              model->__PVT__u_fetch_subsystem__DOT__u_response_collector__DOT__done_pending_r;
+          const auto& core_cmd =
+              model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__cmd_r;
+          std::printf("stream_stall pe=%d ctrl={cmd_valid=%u node=%u degree=%u active=%u "
+                      "descriptors=%u pending=%u remote_accept={active=%llu unmatched=%llu budget=%llu "
+                      "node128_active=%llu node128_unmatched=%llu} ctx={idx=%u valid=%u "
+                      "scan_done=%u local=%u remote=%u lr_state=%u lr_ctx=%u}} "
+                      "core={state=%u node=%u degree=%u "
+                      "bop_state=%u msg_in=%u msg_out=%u}\n",
+                      pe,
+                      unsigned(model->__PVT__u_control_subsystem__DOT__cmd_valid_r),
+                      unsigned(model->__PVT__u_control_subsystem__DOT__cmd_node_id_r),
+                      unsigned(model->__PVT__u_control_subsystem__DOT__cmd_adj_count_r),
+                      unsigned(model->__PVT__u_control_subsystem__DOT__stream_cmd_active_r),
+                      unsigned(model->__PVT__u_control_subsystem__DOT__stream_descriptor_count_r),
+                      unsigned(model->__PVT__u_control_subsystem__DOT__stream_msg_valid_r),
+                      static_cast<unsigned long long>(perf.remote_message_active_accepts[pe]),
+                      static_cast<unsigned long long>(perf.remote_message_unmatched_accepts[pe]),
+                      static_cast<unsigned long long>(perf.remote_message_budget_accepts[pe]),
+                      static_cast<unsigned long long>(perf.remote_node128_active_accepts[pe]),
+                      static_cast<unsigned long long>(perf.remote_node128_unmatched_accepts[pe]),
+                      cmd_ctx,
+                      unsigned((model->__PVT__u_control_subsystem__DOT__ctx_valid_r >> cmd_ctx) & 1u),
+                      unsigned((model->__PVT__u_control_subsystem__DOT__ctx_scan_done_r >> cmd_ctx) & 1u),
+                      ctx_local_count, ctx_remote_count,
+                      unsigned(model->__PVT__u_control_subsystem__DOT__lr_state_r),
+                      unsigned(model->__PVT__u_control_subsystem__DOT__lr_ctx_idx_r),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__state_r),
+                      unsigned(core_cmd.node_id), unsigned(core_cmd.degree),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__state_r),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__msg_in_cnt_r),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__msg_out_cnt_r));
+          std::printf("  fetch={fifo=%u inflight_count=%u inflight_bits=%u pending=%u "
+                      "reserve=%u reserved=%u complete_buf=%u remote_msg=%u next_txn=%u "
+                      "ctx_valid=0x%02x ctx_done=0x%02x ctx_pending=[",
+                      unsigned(model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__fifo_count_r),
+                      unsigned(model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__in_flight_count_r),
+                      unsigned(__builtin_popcountll(fetch_inflight)),
+                      unsigned(model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__fetch_pending_r),
+                      unsigned(model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__fetch_reserve_valid_r),
+                      unsigned(model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__fetch_reserved_r),
+                      unsigned(model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__complete_buf_valid_r),
+                      unsigned(model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__remote_message_count_r != 0),
+                      unsigned(model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__next_txn_id_r),
+                      unsigned(fetch_ctx_valid),
+                      unsigned(model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__ctx_adj_done_r));
+          for (int i = 0; i < 8; ++i) {
+            std::printf("%s%u", i == 0 ? "" : ",",
+                        unsigned((model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__ctx_pending_r
+                                  >> (i * 7)) & 0x7fu));
+          }
+          std::printf("]} response={txn_valid=%u done_pending=%u beat_fifo=%u pull_state=%u}\n",
+                      unsigned(__builtin_popcountll(response_txn_valid)),
+                      unsigned(__builtin_popcountll(response_done_pending)),
+                      unsigned(model->__PVT__u_fetch_subsystem__DOT__u_response_collector__DOT__beat_fifo_count_r),
+                      unsigned(model->__PVT__u_fetch_subsystem__DOT__u_pull_client__DOT__state_r));
+          std::printf("  control_ctx masks={valid=0x%02x meta=0x%02x scan=0x%02x "
+                      "compute=0x%02x remote=0x%02x stream=0x%02x} slots=",
+                      unsigned(model->__PVT__u_control_subsystem__DOT__ctx_valid_r),
+                      unsigned(model->__PVT__u_control_subsystem__DOT__ctx_meta_done_r),
+                      unsigned(model->__PVT__u_control_subsystem__DOT__ctx_scan_done_r),
+                      unsigned(model->__PVT__u_control_subsystem__DOT__ctx_in_compute_r),
+                      unsigned(model->__PVT__u_control_subsystem__DOT__ctx_has_remote_r),
+                      unsigned(model->__PVT__u_control_subsystem__DOT__ctx_stream_messages_r));
+          for (int i = 0; i < kCtxDepth; ++i) {
+            if (((model->__PVT__u_control_subsystem__DOT__ctx_valid_r >> i) & 1u) == 0u)
+              continue;
+            const unsigned node = packed_field(
+                model->__PVT__u_control_subsystem__DOT__ctx_node_id_r, i, 11);
+            const unsigned adjacent = packed_field(
+                model->__PVT__u_control_subsystem__DOT__ctx_adj_count_r, i, 11);
+            const unsigned local = packed_field(
+                model->__PVT__u_control_subsystem__DOT__ctx_local_count_r, i, 11);
+            const unsigned local_base = packed_field(
+                model->__PVT__u_control_subsystem__DOT__ctx_local_base_count_r, i, 11);
+            const unsigned remote = packed_field(
+                model->__PVT__u_control_subsystem__DOT__ctx_remote_count_r, i, 11);
+            const unsigned remote_base = packed_field(
+                model->__PVT__u_control_subsystem__DOT__ctx_remote_base_count_r, i, 11);
+            const bool node_ready =
+                (model->__PVT__u_fetch_subsystem__DOT__u_scoreboard__DOT__node_ready_r[node >> 5]
+                 >> (node & 31u)) & 1u;
+            const auto completion_it = completion_counts.find({pe, node});
+            const unsigned completions = completion_it == completion_counts.end()
+                                             ? 0u
+                                             : completion_it->second;
+            std::printf("%s%d:n%u/a%u/l%u:%u/r%u:%u/nr%u/c%u",
+                        i == 0 ? "" : ",", i, node, adjacent, local_base, local,
+                        remote_base, remote, unsigned(node_ready), completions);
+          }
+          std::printf("\n");
+          const unsigned done_nodes =
+              model->__PVT__u_compute_subsystem__DOT__done_q_node_id_r;
+          std::printf("  completion compute={ba=%u core=%u q_count=%u committed=%u "
+                      "head=%u tail=%u nodes=%u,%u wb=%u wse={active=%u done=%u "
+                      "desc=%u wb_state=%u}} walker={state=%u count=%u head=%u tail=%u}\n",
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__ba_state_r),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__ba_core_state_r),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__done_q_count_r),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__done_q_committed_count_r),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__done_q_head_r),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__done_q_tail_r),
+                      done_nodes & 0x7ffu, (done_nodes >> 11) & 0x7ffu,
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__wrapper_wb_valid),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__u_wse__DOT__active_r),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__wse_done_valid),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__wse_desc_valid),
+                      unsigned(model->__PVT__u_compute_subsystem__DOT__u_wb_adapter__DOT__state_r),
+                      unsigned(model->__PVT__u_completed_node_walker__DOT__state_r),
+                      unsigned(model->__PVT__u_completed_node_walker__DOT__count_r),
+                      unsigned(model->__PVT__u_completed_node_walker__DOT__head_r),
+                      unsigned(model->__PVT__u_completed_node_walker__DOT__tail_r));
+        }
+      }
       stagnant_checkpoints = completed_messages == last_progress_messages
                            ? stagnant_checkpoints + 1 : 0;
       last_progress_messages = completed_messages;
@@ -2000,12 +3228,20 @@ bool run_region(Vba_mesh_4x4_region_top* dut, int region,
       unsigned completed_messages = 0;
       if (!check_factor_records(region, nodes, completed_messages)) return false;
       if (perf.ba_core_responses == 0 || perf.ba_core_failures != 0
-          || perf.ba_core_stream_errors != 0) {
-        std::printf("FAIL: region=%d invalid BA core completion responses=%llu failures=%llu stream_errors=%llu\n",
+          || perf.ba_core_stream_errors != 0 || perf.variable_responses == 0
+          || perf.variable_failures != 0 || perf.variable_stream_errors != 0
+          || perf.variable_degree_mismatches != 0) {
+        std::printf("FAIL: region=%d invalid compute completion BA={responses=%llu failures=%llu "
+                    "stream_errors=%llu} variable={responses=%llu failures=%llu "
+                    "stream_errors=%llu degree_mismatches=%llu}\n",
                     region,
                     static_cast<unsigned long long>(perf.ba_core_responses),
                     static_cast<unsigned long long>(perf.ba_core_failures),
-                    static_cast<unsigned long long>(perf.ba_core_stream_errors));
+                    static_cast<unsigned long long>(perf.ba_core_stream_errors),
+                    static_cast<unsigned long long>(perf.variable_responses),
+                    static_cast<unsigned long long>(perf.variable_failures),
+                    static_cast<unsigned long long>(perf.variable_stream_errors),
+                    static_cast<unsigned long long>(perf.variable_degree_mismatches));
         print_perf(perf);
         return false;
       }
@@ -2014,6 +3250,18 @@ bool run_region(Vba_mesh_4x4_region_top* dut, int region,
                     unsigned(factor_phase_seen), unsigned(variable_phase_seen));
         return false;
       }
+      const auto print_phase_cycles = [](const char* label,
+                                         const std::array<uint64_t, kNumPe>& cycles) {
+        std::printf("region phase_timing %s=[", label);
+        for (int pe = 0; pe < kNumPe; ++pe)
+          std::printf("%s%llu", pe == 0 ? "" : ",",
+                      static_cast<unsigned long long>(cycles[pe]));
+        std::printf("]\n");
+      };
+      print_phase_cycles("factor_exit", factor_exit_cycle);
+      print_phase_cycles("variable_exit", variable_exit_cycle);
+      std::printf("region phase_timing mixed_phase_cycles=%llu\n",
+                  static_cast<unsigned long long>(mixed_phase_cycles));
       if (fetch_req_cycles == 0 || fetch_resp_cycles == 0) {
         std::printf("FAIL: region=%d missing physical remote fetch activity req=%llu resp=%llu\n", region,
                     static_cast<unsigned long long>(fetch_req_cycles),
@@ -2132,16 +3380,24 @@ int main(int argc, char** argv) {
     }
   }
   int region_first = 0;
-  int region_count = target_run ? std::numeric_limits<int>::max()
+  const int active_region_count = std::max(
+      1, std::min(int(kRegionCount),
+                  positive_env_or("NOCBP_BA_REGION_COUNT", int(kRegionCount))));
+  int region_count = target_run
+                                ? ((target_dwells_env != nullptr &&
+                                    std::atoi(target_dwells_env) > 0)
+                                   ? std::atoi(target_dwells_env)
+                                   : std::numeric_limits<int>::max())
                                 : persistent_run
                                 ? std::max(1, std::atoi(target_dwells_env)) : 3;
   if (!persistent_run) {
     if (const char* value = std::getenv("NOCBP_BA_REGION_FIRST")) {
-      region_first = std::max(0, std::min(2, std::atoi(value)));
+      region_first = std::max(0, std::min(active_region_count - 1, std::atoi(value)));
     }
-    region_count = 3 - region_first;
+    region_count = active_region_count - region_first;
     if (const char* value = std::getenv("NOCBP_BA_REGION_COUNT")) {
-      region_count = std::max(1, std::min(3 - region_first, std::atoi(value)));
+      region_count = std::max(
+          1, std::min(active_region_count - region_first, std::atoi(value)));
     }
   }
 
@@ -2149,6 +3405,20 @@ int main(int argc, char** argv) {
   bool passed = true;
   bool converged = false;
   PersistentState persistent_state;
+  if (target_run) {
+    // ARE is defined over the full graph. Seed variables that have not yet
+    // appeared in the Region sequence with their image initial state.
+    for (int region = 0; region < active_region_count; ++region) {
+      std::array<NodeLists, kNumPe> initial_nodes;
+      if (!load_region_images(image_dir, region, initial_nodes)) {
+        std::printf("FAIL: cannot seed target ARE state from region=%d images\n", region);
+        delete dut;
+        return 2;
+      }
+      capture_persistent_state(initial_nodes, persistent_state);
+    }
+    std::printf("target initial ARE=%.9f\n", ba_are(persistent_state, dataset));
+  }
   StateLocations planned_locations;
   for (int dwell = 0; dwell < region_count; ++dwell) {
     if (target_run && (g_time / 2) >= kTargetMaxCycles) {
@@ -2157,7 +3427,8 @@ int main(int argc, char** argv) {
       passed = false;
       break;
     }
-    const int region = persistent_run ? dwell % 3 : region_first + dwell;
+    const int region = persistent_run ? dwell % active_region_count
+                                      : region_first + dwell;
     const int epoch = persistent_run ? dwell : 0;
     const bool reset_relinearization = persistent_run && (epoch == 3 || epoch == 8);
     if (reset_relinearization) {
@@ -2168,6 +3439,9 @@ int main(int argc, char** argv) {
     std::array<NodeLists, kNumPe> nodes;
     if (!use_dma_ramulator() || dwell == 0) {
       reset_with_images(dut, image_dir, region, nodes);
+      if (!use_dma_ramulator() && persistent_run && dwell > 0) {
+        restore_persistent_state(nodes, persistent_state);
+      }
     } else {
       reset_control_preserve_spm(dut);
       if (!load_region_node_schedule(image_dir, region, nodes)) {
@@ -2194,7 +3468,7 @@ int main(int argc, char** argv) {
                 epoch, region, factor_count, variable_count, unsigned(persistent_run));
     uint64_t region_cycles = 0;
     if (use_dma_ramulator()) {
-      const int next_region = (region + 1) % int(kRegionCount);
+      const int next_region = (region + 1) % active_region_count;
       std::array<NodeLists, kNumPe> next_nodes;
       DmaRanges current_ranges;
       DmaRanges next_ranges;
@@ -2208,6 +3482,8 @@ int main(int argc, char** argv) {
         break;
       }
     }
+    PersistentState starting_state;
+    capture_persistent_state(nodes, starting_state);
     PersistentState completed_state = persistent_state;
     if (!run_region(dut, region, nodes, region_cycles, completed_state)) {
       passed = false;
@@ -2229,14 +3505,20 @@ int main(int argc, char** argv) {
                   static_cast<unsigned long long>(timed_total));
     }
     if (persistent_run) {
+      print_variable_delta(nodes, starting_state, completed_state, region);
       persistent_state = std::move(completed_state);
-      if (target_run && region == 2) {
+      if (target_run) {
         const double are = ba_are(persistent_state, dataset);
-        std::printf("target sweep=%d cycles=%llu ARE=%.9f threshold=%.9f\n",
-                    dwell / 3, static_cast<unsigned long long>(g_time / 2), are, kTargetAre);
-        if (std::isfinite(are) && are <= kTargetAre) {
-          converged = true;
-          break;
+        std::printf("target step=%d region=%d cycles=%llu ARE=%.9f\n",
+                    dwell, region, static_cast<unsigned long long>(g_time / 2), are);
+        if (region == active_region_count - 1) {
+          std::printf("target sweep=%d cycles=%llu ARE=%.9f threshold=%.9f\n",
+                      dwell / active_region_count,
+                      static_cast<unsigned long long>(g_time / 2), are, kTargetAre);
+          if (std::isfinite(are) && are <= kTargetAre) {
+            converged = true;
+            break;
+          }
         }
       }
     }

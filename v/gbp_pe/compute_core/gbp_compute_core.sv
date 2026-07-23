@@ -134,7 +134,7 @@ module gbp_compute_core
     ST_MSG_M3_RHS,
     ST_MSG_M4_SOLVE,
     ST_MSG_M5_SCHUR,
-    ST_MSG_M6_DAMP,
+    ST_MSG_M6_DAMP, // Reserved encoding; production damping is fused in Schur.
     // OP_BELIEF path
     ST_BEL_B1_PRIOR,
     ST_BEL_B2_MSG,
@@ -274,10 +274,6 @@ module gbp_compute_core
   logic [2:0] schur_fma_req_op [9];
   fp32_t schur_fma_req_a [9], schur_fma_req_b [9], schur_fma_req_c [9];
   fp32_t schur_fma_rsp_z [9];
-  logic [8:0] damp_fma_req_valid, damp_fma_rsp_valid;
-  logic [2:0] damp_fma_req_op [9];
-  fp32_t damp_fma_req_a[9], damp_fma_req_b[9], damp_fma_req_c[9];
-  fp32_t damp_fma_rsp_z[9];
 
   always_comb begin
     shared_fma_valid_o = '0;
@@ -289,10 +285,8 @@ module gbp_compute_core
     end
     ldlt_fma_rsp_valid = '0;
     schur_fma_rsp_valid = '0;
-    damp_fma_rsp_valid = '0;
     for (int lane = 0; lane < 8; lane++) ldlt_fma_rsp_z[lane] = '0;
     for (int lane = 0; lane < 9; lane++) schur_fma_rsp_z[lane] = '0;
-    for (int lane = 0; lane < 9; lane++) damp_fma_rsp_z[lane] = '0;
 
     if (state_r == ST_MSG_M5_SCHUR) begin
       // LDLT is idle in this phase.  Reuse lanes 0..8 for one 27-output Schur
@@ -305,16 +299,6 @@ module gbp_compute_core
         shared_fma_c_o[lane] = schur_fma_req_c[lane];
         schur_fma_rsp_valid[lane] = shared_fma_valid_i[lane];
         schur_fma_rsp_z[lane] = shared_fma_z_i[lane];
-      end
-    end else if (state_r == ST_MSG_M6_DAMP) begin
-      for (int lane = 0; lane < 9; lane++) begin
-        shared_fma_valid_o[lane] = damp_fma_req_valid[lane];
-        shared_fma_op_o[lane] = damp_fma_req_op[lane];
-        shared_fma_a_o[lane] = damp_fma_req_a[lane];
-        shared_fma_b_o[lane] = damp_fma_req_b[lane];
-        shared_fma_c_o[lane] = damp_fma_req_c[lane];
-        damp_fma_rsp_valid[lane] = shared_fma_valid_i[lane];
-        damp_fma_rsp_z[lane] = shared_fma_z_i[lane];
       end
     end else begin
       for (int lane = 0; lane < 8; lane++) begin
@@ -344,6 +328,7 @@ module gbp_compute_core
   logic [2:0]                            ldlt_req_nrhs;
   logic [GBP_MAX_PACKED_VAR*32-1:0]      ldlt_req_A_flat;
   logic [GBP_MAX_VAR_DIM*GBP_MAX_RHS*32-1:0] ldlt_req_B_flat;
+  fp32_t ldlt_req_diag_lambda;
 
   always_comb begin
     if (is_belief_r) begin
@@ -359,12 +344,14 @@ module gbp_compute_core
     end
   end
 
+  assign ldlt_req_diag_lambda = cmd_r.diag_lambda;
+
   assign ext_ldlt_req_valid_o        = ldlt_req_valid;
   assign ext_ldlt_req_dim_o          = ldlt_req_dim;
   assign ext_ldlt_req_nrhs_o         = ldlt_req_nrhs;
   assign ext_ldlt_req_A_flat_o       = ldlt_req_A_flat;
   assign ext_ldlt_req_B_flat_o       = ldlt_req_B_flat;
-  assign ext_ldlt_req_diag_lambda_o  = cmd_r.diag_lambda;
+  assign ext_ldlt_req_diag_lambda_o  = ldlt_req_diag_lambda;
   assign ext_ldlt_req_pivot_eps_o    = cmd_r.pivot_eps;
   assign ext_ldlt_req_regularize_en_o= cmd_r.regularize_en;
   assign ext_ldlt_rsp_ready_o        = ldlt_rsp_ready;
@@ -398,7 +385,7 @@ module gbp_compute_core
           .req_nrhs_i         (ldlt_req_nrhs),
           .req_A_flat_i       (ldlt_req_A_flat),
           .req_B_flat_i       (ldlt_req_B_flat),
-          .req_diag_lambda_i  (cmd_r.diag_lambda),
+          .req_diag_lambda_i  (ldlt_req_diag_lambda),
           .req_pivot_eps_i    (cmd_r.pivot_eps),
           .req_regularize_en_i(cmd_r.regularize_en),
           .rsp_valid_o        (int_ldlt_rsp_valid),
@@ -439,9 +426,28 @@ module gbp_compute_core
   logic schur_valid_i, schur_ready_o, schur_valid_o, schur_ready_i;
   logic [GBP_MAX_VAR_DIM*32-1:0]    schur_eta_flat;
   logic [GBP_MAX_PACKED_VAR*32-1:0] schur_L_flat;
+  logic schur_negative_diag, schur_invalid_ba;
+
+  always_comb begin
+    schur_negative_diag = 1'b0;
+    unique case (cmd_r.dim_i)
+      DIM_3: schur_negative_diag = schur_L_flat[0*32 + 31]
+                                        || schur_L_flat[3*32 + 31]
+                                        || schur_L_flat[5*32 + 31];
+      DIM_6: schur_negative_diag = schur_L_flat[0*32 + 31]
+                                        || schur_L_flat[6*32 + 31]
+                                        || schur_L_flat[11*32 + 31]
+                                        || schur_L_flat[15*32 + 31]
+                                        || schur_L_flat[18*32 + 31]
+                                        || schur_L_flat[20*32 + 31];
+      default: schur_negative_diag = schur_L_flat[31];
+    endcase
+    schur_invalid_ba = (cmd_r.factor_type == FACTOR_BA) && schur_negative_diag;
+  end
 
   schur_update_unit #(
-      .EXTERNAL_SHARED_ARITH_P(EXTERNAL_SHARED_ARITH_P)
+      .EXTERNAL_SHARED_ARITH_P(EXTERNAL_SHARED_ARITH_P),
+      .FUSED_DAMP_P(1'b1)
   ) u_schur (
       .clk_i              (clk_i),
       .reset_i            (reset_i),
@@ -453,6 +459,12 @@ module gbp_compute_core
       .factor_L_ii_flat_i (ow_L_ii_flat),
       .L_io_dense_flat_i  (ow_L_io_flat),
       .solve_X_flat_i     (ldlt_X_hold_r),
+      .damping_i          (cmd_r.damping),
+      // The BA image folds Region commit damping into the command coefficient.
+      // Reuse it for Lambda so the retained fraction follows the image config.
+      .lambda_damping_i   (cmd_r.damping),
+      .old_msg_eta_flat_i (ow_old_eta_flat),
+      .old_msg_L_flat_i   (ow_old_L_flat),
       .valid_o            (schur_valid_o),
       .ready_i            (schur_ready_i),
       .msg_eta_raw_flat_o (schur_eta_flat),
@@ -464,37 +476,6 @@ module gbp_compute_core
       .shared_fma_c_o     (schur_fma_req_c),
       .shared_fma_valid_i (schur_fma_rsp_valid),
       .shared_fma_z_i     (schur_fma_rsp_z)
-  );
-
-  // Damping unit
-  logic damp_valid_i, damp_ready_o, damp_valid_o, damp_ready_i;
-  logic [GBP_MAX_VAR_DIM*32-1:0]    damp_eta_flat;
-  logic [GBP_MAX_PACKED_VAR*32-1:0] damp_L_flat;
-
-  damping_unit #(
-      .EXTERNAL_SHARED_ARITH_P(EXTERNAL_SHARED_ARITH_P)
-  ) u_damp (
-      .clk_i               (clk_i),
-      .reset_i             (reset_i),
-      .valid_i             (damp_valid_i),
-      .ready_o             (damp_ready_o),
-      .dim_i_i             (cmd_r.dim_i),
-      .damping_i           (cmd_r.damping),
-      .msg_eta_raw_flat_i  (schur_eta_flat),
-      .msg_L_raw_flat_i    (schur_L_flat),
-      .old_msg_eta_flat_i  (ow_old_eta_flat),
-      .old_msg_L_flat_i    (ow_old_L_flat),
-      .valid_o             (damp_valid_o),
-      .ready_i             (damp_ready_i),
-      .msg_eta_flat_o      (damp_eta_flat),
-      .msg_L_flat_o        (damp_L_flat),
-      .shared_fma_valid_o  (damp_fma_req_valid),
-      .shared_fma_op_o     (damp_fma_req_op),
-      .shared_fma_a_o      (damp_fma_req_a),
-      .shared_fma_b_o      (damp_fma_req_b),
-      .shared_fma_c_o      (damp_fma_req_c),
-      .shared_fma_valid_i  (damp_fma_rsp_valid),
-      .shared_fma_z_i      (damp_fma_rsp_z)
   );
 
   // Belief operand unpacker
@@ -745,16 +726,12 @@ module gbp_compute_core
   // Schur input
   assign schur_valid_i = (state_r == ST_MSG_M5_SCHUR);
 
-  // Damping input
-  assign damp_valid_i = (state_r == ST_MSG_M6_DAMP);
-
   // Result builder input pulse
   assign brb_valid = (state_r == ST_BEL_B5_RESULT) && (state_1d_r != ST_BEL_B5_RESULT);
 
   // Ready pulses to consume submodule outputs
   assign cav_ready     = (state_r == ST_MSG_M3_RHS) && ldlt_req_ready && is_msg_r;
-  assign schur_ready_i = (state_r == ST_MSG_M6_DAMP) && (state_1d_r != ST_MSG_M6_DAMP);
-  assign damp_ready_i  = (state_r == ST_RSP) && (state_1d_r != ST_RSP) && is_msg_r;
+  assign schur_ready_i = (state_r == ST_MSG_M5_SCHUR) && schur_valid_o;
   assign brb_ready_i   = (state_r == ST_RSP) && (state_1d_r != ST_RSP) && is_belief_r;
 
   // Accumulator ready: release once result builder has accepted its input
@@ -890,16 +867,10 @@ module gbp_compute_core
 
         ST_MSG_M5_SCHUR: begin
           if (schur_valid_o) begin
-            state_r <= ST_MSG_M6_DAMP;
-          end
-        end
-
-        ST_MSG_M6_DAMP: begin
-          if (damp_valid_o) begin
             for (int i = 0; i < GBP_MAX_VAR_DIM; i++)
-              msg_eta_r[i] <= damp_eta_flat[i*32 +: 32];
+              msg_eta_r[i] <= schur_invalid_ba ? '0 : schur_eta_flat[i*32 +: 32];
             for (int i = 0; i < GBP_MAX_PACKED_VAR; i++)
-              msg_L_r[i]   <= damp_L_flat[i*32 +: 32];
+              msg_L_r[i] <= schur_invalid_ba ? '0 : schur_L_flat[i*32 +: 32];
             state_r <= ST_RSP;
           end
         end

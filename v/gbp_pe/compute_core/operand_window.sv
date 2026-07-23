@@ -56,8 +56,8 @@ module operand_window
   logic [5:0] offset2;  // E(d_i) + d_i*d_o
   logic [6:0] offset3;  // 2*E(d_i) + d_i*d_o
   assign offset1 = E(d_i);
-  assign offset2 = E(d_i) + d_i * d_o;
-  assign offset3 = 2 * E(d_i) + d_i * d_o;
+  assign offset2 = E(d_i) + dim_product(d_i, d_o);
+  assign offset3 = {E(d_i), 1'b0} + dim_product(d_i, d_o);
 
 
   function automatic logic [5:0] lio_dense_index(

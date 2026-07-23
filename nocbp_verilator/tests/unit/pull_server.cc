@@ -366,6 +366,8 @@ static int test_max_state_words(Vpull_server_top* dut) {
 
   int data_count = 0;
   int done_seen = 0;
+  int sample_cycle = 0;
+  int data_cycle[4] = {-1, -1, -1, -1};
   uint32_t expected_data[4] = {
     0xA0000000, 0xA0000001, 0xA0000002, 0xA0000003
   };
@@ -375,6 +377,7 @@ static int test_max_state_words(Vpull_server_top* dut) {
 
     if (dut->tx_fetch_resp_valid_o) {
       if (dut->tx_fetch_resp_data_valid_o) {
+        if (data_count < 4) data_cycle[data_count] = sample_cycle;
         if (data_count < 4) {
           if (dut->tx_fetch_resp_data_o != expected_data[data_count]) {
             fprintf(stderr, "\n    FAIL: data[%d]=0x%x, expected 0x%x",
@@ -397,6 +400,7 @@ static int test_max_state_words(Vpull_server_top* dut) {
     }
 
     tick(dut);
+    sample_cycle++;
   }
 
   if (data_count != 4) {
@@ -405,6 +409,11 @@ static int test_max_state_words(Vpull_server_top* dut) {
   }
   if (done_seen != 1) {
     fprintf(stderr, "\n    FAIL: done_seen=%d, expected 1", done_seen);
+    pass = 0;
+  }
+  if (data_cycle[2] - data_cycle[1] != 2) {
+    fprintf(stderr, "\n    FAIL: next-beat response gap=%d, expected 2",
+            data_cycle[2] - data_cycle[1]);
     pass = 0;
   }
 

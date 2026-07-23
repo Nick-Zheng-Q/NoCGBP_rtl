@@ -119,6 +119,7 @@ module compute_unit_wrapper_top
     .cmd_diag_lambda_i,
     .cmd_pivot_eps_i,
     .cmd_regularize_en_i,
+    .cmd_omit_belief_residual_i(1'b0),
     .cmd_operand_desc_valid_i (desc_valid_v),
     .cmd_operand_desc_kind_i  (desc_kind_v),
     .cmd_operand_desc_base_addr_i (desc_base_addr_v),

@@ -20,6 +20,7 @@ static void reset_dut(Vscoreboard_prefetcher_top* d) {
   d->fetch_req_ready_i=1; d->complete_valid_i=0; d->complete_txn_id_i=0;
   d->complete_node_id_i=0; d->complete_consumer_node_id_i=0;
   d->staging_reserve_ready_i=1; d->staging_batch_closed_i=0;
+  d->remote_message_ready_i=1;
   d->adj_valid_i=0; d->adj_neighbor_id_i=0; d->adj_neighbor_x_i=0;
   d->adj_neighbor_y_i=0; d->adj_is_local_i=0; d->adj_last_i=0;
   d->adj_edge_idx_i=0; d->adj_current_node_id_i=0;
@@ -190,30 +191,57 @@ static int test_out_of_order_complete(Vscoreboard_prefetcher_top* d) {
   printf("%s\n", pass ? "PASS" : "FAIL"); return pass ? 0 : 1;
 }
 
-static int test_same_source_serialization(Vscoreboard_prefetcher_top* d) {
-  printf("  Test Case 10: Same Source Serialization...");
+static int test_same_source_parallelism(Vscoreboard_prefetcher_top* d) {
+  printf("  Test Case 10: Same Source Parallelism...");
   reset_dut(d); int pass = 1;
   reg_edge(d, 52, 0x70, 3, 2, 0, 0, 0);
   reg_edge(d, 52, 0x71, 3, 2, 0, 1, 1);
   int t0 = consume_fetch(d);
   if (t0 < 0) { fprintf(stderr, "\n    FAIL: no first fetch"); pass = 0; }
   int t1 = consume_fetch(d);
-  if (t1 >= 0) {
-    fprintf(stderr, "\n    FAIL: second same-source fetch issued while first was live"); pass = 0;
+  if (t1 < 0 || t1 == t0) {
+    fprintf(stderr, "\n    FAIL: second same-source fetch did not issue in parallel"); pass = 0;
   }
   eval_fall(d);
-  if (d->scoreboard_occupancy_o != 1) {
-    fprintf(stderr, "\n    FAIL: occ=%d exp 1", d->scoreboard_occupancy_o); pass = 0;
-  }
-  complete_fetch(d, t0, 52);
-  t1 = consume_fetch(d);
-  if (t1 < 0 || t1 == t0) {
-    fprintf(stderr, "\n    FAIL: second fetch did not issue after first completed"); pass = 0;
+  if (d->scoreboard_occupancy_o != 2) {
+    fprintf(stderr, "\n    FAIL: occ=%d exp 2", d->scoreboard_occupancy_o); pass = 0;
   }
   complete_fetch(d, t1, 52);
   eval_fall(d);
+  if (READY(52)) {
+    fprintf(stderr, "\n    FAIL: node became ready after one of two completions"); pass = 0;
+  }
+  complete_fetch(d, t0, 52);
+  eval_fall(d);
   if (!READY(52) || d->scoreboard_occupancy_o != 0) {
     fprintf(stderr, "\n    FAIL: final ready=%d occ=%d", READY(52), d->scoreboard_occupancy_o); pass = 0;
+  }
+  printf("%s\n", pass ? "PASS" : "FAIL"); return pass ? 0 : 1;
+}
+
+static int test_remote_message_fifo(Vscoreboard_prefetcher_top* d) {
+  printf("  Test Case 12: Remote Message FIFO Backpressure...");
+  reset_dut(d); int pass = 1;
+  reg_edge(d, 54, 0x74, 1, 1, 0, 0, 0);
+  reg_edge(d, 55, 0x75, 2, 2, 0, 0, 1);
+  int t0 = consume_fetch(d);
+  int t1 = consume_fetch(d);
+  if (t0 < 0 || t1 < 0) { fprintf(stderr, "\n    FAIL: missing fetches"); pass = 0; }
+  d->remote_message_ready_i = 0;
+  complete_fetch(d, t0, 54);
+  complete_fetch(d, t1, 55);
+  eval_fall(d);
+  if (!d->remote_message_valid_o || d->remote_message_consumer_node_id_o != 54) {
+    fprintf(stderr, "\n    FAIL: first notification missing or reordered"); pass = 0;
+  }
+  d->remote_message_ready_i = 1;
+  tick(d); eval_fall(d);
+  if (!d->remote_message_valid_o || d->remote_message_consumer_node_id_o != 55) {
+    fprintf(stderr, "\n    FAIL: second notification was not retained"); pass = 0;
+  }
+  tick(d); eval_fall(d);
+  if (d->remote_message_valid_o) {
+    fprintf(stderr, "\n    FAIL: notification FIFO did not drain"); pass = 0;
   }
   printf("%s\n", pass ? "PASS" : "FAIL"); return pass ? 0 : 1;
 }
@@ -362,8 +390,9 @@ int run_test(int argc, char** argv) {
   f += test_serialized_fetches(d);
   f += test_adj_ready_basic(d);
   f += test_staging_slot_wrap(d);
-  f += test_same_source_serialization(d);
+  f += test_same_source_parallelism(d);
   f += test_duplicate_completion_ignored(d);
-  printf(f ? "\n%d of 11 tests FAILED\n" : "\nAll 11 tests PASSED\n", f);
+  f += test_remote_message_fifo(d);
+  printf(f ? "\n%d of 12 tests FAILED\n" : "\nAll 12 tests PASSED\n", f);
   delete d; return f ? 1 : 0;
 }

@@ -18,7 +18,9 @@ module gbp_pe_compute_subsystem
     parameter int ADJ_COUNT_W   = gbp_pkg::NODE_ADJ_COUNT_W,
     parameter int DOF_W         = gbp_pkg::DOF_W,
     parameter int BEAT_BITS     = gbp_pkg::BEAT_BITS,
-    parameter int FP32_W        = gbp_pkg::FP32_W
+    parameter int FP32_W        = gbp_pkg::FP32_W,
+    parameter int PHYSICAL_FMA_LANES_P = 9,
+    parameter int BA_NUM_UNDAMPED_ITERS_P = 6
 ) (
     input logic clk,
     input logic rst_n,
@@ -126,6 +128,9 @@ module gbp_pe_compute_subsystem
 
   ba_state_e ba_state_r;
   ba_core_state_e ba_core_state_r;
+  logic      ba_core_prefetched_r;
+  logic      ba_core_bank_available;
+  logic      ba_core_bank_load;
   cu_cmd_t   ba_cmd_r;
   cu_cmd_t   ba_core_cmd_r;
   cu_cmd_t   ba_pending_cmd_r;
@@ -203,6 +208,8 @@ module gbp_pe_compute_subsystem
   logic [15:0] ba_raw_req_nbeats;
   logic ba_raw_req_fire;
   logic ba_cmd_accept;
+  logic ba_variable_cmd;
+  logic wrapper_cmd_omit_belief_residual;
 
   cu_cmd_t wrapper_cu_cmd;
   cu_cmd_t ba_launch_cmd;
@@ -230,6 +237,14 @@ module gbp_pe_compute_subsystem
       default: compact_words_for_val = 16'd2;
     endcase
   endfunction
+
+  always_comb begin
+    ba_variable_cmd = !cmd_is_factor_i
+                   && (((cmd_dof_i == DOF_W'(6))
+                        && (cmd_state_words_i == STATE_WORDS_W'(BA_CAMERA_STATE_WORDS)))
+                       || ((cmd_dof_i == DOF_W'(3))
+                           && (cmd_state_words_i == STATE_WORDS_W'(BA_LANDMARK_STATE_WORDS))));
+  end
 
   always_comb begin
     cu_cmd.op = cmd_is_factor_i ? OP_MSG_F2V : OP_BELIEF;
@@ -269,18 +284,22 @@ module gbp_pe_compute_subsystem
     cu_cmd.op_id             = {{32 - NODE_ID_W{1'b0}}, cmd_node_id_i};
     cu_cmd.node_id           = {{32 - NODE_ID_W{1'b0}}, cmd_node_id_i};
     cu_cmd.factor_id         = '0;
-    // Write results back to the current node's STATE.  For factor nodes this
-    // is the factor-owned per-edge message slot at state_base.  For variable
-    // nodes this is the variable belief STATE.
-    cu_cmd.dst_addr          = {{32 - SPM_ADDR_W{1'b0}}, cmd_state_base_i};
+    // BA variables retain an immutable prior at state_base and store the
+    // current compact belief/mean immediately after it. Generic variables
+    // retain their legacy contiguous writeback at state_base.
+    cu_cmd.dst_addr          = ba_variable_cmd
+      ? {{32 - SPM_ADDR_W{1'b0}},
+         SPM_ADDR_W'(cmd_state_base_i + compact_words_for_val(cu_cmd_d_i))}
+      : {{32 - SPM_ADDR_W{1'b0}}, cmd_state_base_i};
     cu_cmd.aux_addr          = '0;
     cu_cmd.damping           = '0;
     // The simulator uses a general pivoted solve for BA cavities. The shared
     // hardware LDLT instead uses its existing diagonal-loading control to
     // absorb small FP32 indefiniteness without adding an application solver.
-    cu_cmd.diag_lambda       = cmd_is_ba_factor_i ? 32'h3A83126F : '0;  // 1e-3
+    cu_cmd.diag_lambda       = (cmd_is_ba_factor_i || ba_variable_cmd)
+                             ? 32'h3A83126F : '0;  // 1e-3
     cu_cmd.pivot_eps         = 32'h2B8CBCCC;  // FP32 1e-12
-    cu_cmd.regularize_en     = cmd_is_ba_factor_i;
+    cu_cmd.regularize_en     = cmd_is_ba_factor_i || ba_variable_cmd;
     cu_cmd.degree            = 16'(cmd_adj_count_i);
 
     // Message scalar count E(dim_i) = dim_i + P(dim_i).  The current
@@ -288,7 +307,7 @@ module gbp_pe_compute_subsystem
     // so the static stream length is E(dim_i) + dim_i*dim_o + E(dim_i).
     cu_cmd_e_i = compact_words_for_val(cu_cmd_d_i);
     cu_cmd_e_o = compact_words_for_val(cu_cmd_d_o);
-    cu_cmd_static_words_i = cu_cmd_e_i + (16'(cu_cmd_d_i) * 16'(cu_cmd_d_o)) + cu_cmd_e_i;
+    cu_cmd_static_words_i = cu_cmd_e_i + 16'(dim_product(cu_cmd_d_i, cu_cmd_d_o)) + cu_cmd_e_i;
     cu_cmd_nbeats_per_stream = (cu_cmd_e_i + 16'd15) >> 4;
     cu_cmd_other_nbeats_per_stream = (cu_cmd_e_o + 16'd15) >> 4;
     cu_cmd_static_nbeats     = (cu_cmd_static_words_i + 16'd15) >> 4;
@@ -350,7 +369,9 @@ module gbp_pe_compute_subsystem
       cu_cmd.operand_desc[0].valid     = 1'b1;
       cu_cmd.operand_desc[0].kind      = OST_BELIEF_PRIOR;
       cu_cmd.operand_desc[0].base_addr =
-        (cmd_state_words_i > STATE_WORDS_W'(cu_cmd_stream_stride_i + 16'd6))
+        ba_variable_cmd
+          ? {{32 - SPM_ADDR_W{1'b0}}, cmd_state_base_i}
+          : (cmd_state_words_i > STATE_WORDS_W'(cu_cmd_stream_stride_i + 16'd6))
           ? {{32 - SPM_ADDR_W{1'b0}}, SPM_ADDR_W'(cmd_state_base_i + cu_cmd_stream_stride_i)}
           : {{32 - SPM_ADDR_W{1'b0}}, cmd_state_base_i};
       cu_cmd.operand_desc[0].nbeats    = cu_cmd_prior_nbeats;
@@ -538,6 +559,7 @@ module gbp_pe_compute_subsystem
   // ------------------------------------------------------------------
   logic wrapper_cmd_valid, wrapper_cmd_ready;
   logic stream_messages_active_r;
+  logic [31:0] stream_messages_op_id_r;
   logic wrapper_belief_msg_phase;
 
   logic wrapper_rd_req_valid, wrapper_rd_req_ready;
@@ -589,9 +611,15 @@ module gbp_pe_compute_subsystem
   logic                                   done_q_commit_w;
   logic                                   done_q_pop_w;
   logic                                   done_q_push_w;
+  logic                                   wrapper_completion_desc_fire_w;
+  logic                                   wrapper_done_push_w;
   logic                                   ba_drop_done_push_w;
+  logic                                   wrapper_completion_pending_r;
+  logic [NODE_ID_W-1:0]                   wrapper_completion_node_id_r;
+  logic                                   wrapper_completion_is_factor_r;
 
   logic wse_done_valid;
+  logic wse_completion_write_r;
 
   // Reconstruct writeback_record_t for wb_to_wse_adapter.  BA owns only the
   // nonlinear control path; all GBP arithmetic and message formation remain
@@ -628,7 +656,7 @@ module gbp_pe_compute_subsystem
   // committed its final beat and the notification walker can accept it.
   // Keeping both conditions preserves the original writeback commit point
   // while adding walker backpressure.
-  assign done_q_commit_w    = wse_done_valid && (ba_state_r != BA_CACHE_WAIT);
+  assign done_q_commit_w    = wse_done_valid && wse_completion_write_r;
   assign done_q_pop_w       = !done_q_empty_w
                             && (done_q_committed_count_r != 2'd0)
                             && done_ready_i;
@@ -637,9 +665,20 @@ module gbp_pe_compute_subsystem
   // queued when the neutral-message descriptor is accepted, and is released
   // at the same write-stream commit point as ordinary wrapper writeback.
   assign ba_drop_done_push_w = (ba_state_r == BA_DROP_DESC)
+                            && ba_drop_write_active
                             && wse_desc_valid && wse_desc_ready && !done_q_full_w;
-  assign done_q_push_w      = (wrapper_done_valid && wrapper_done_ready)
-                            || ba_drop_done_push_w;
+  assign wrapper_done_push_w = wrapper_completion_desc_fire_w;
+  assign done_q_push_w = wrapper_done_push_w || ba_drop_done_push_w;
+
+  // Once all four streams have entered the wrapper, the core bank no longer
+  // belongs to the active solve.  Reuse that same bank for one following BA
+  // command while the shared arithmetic pipeline finishes the active command.
+  assign ba_core_bank_available = (ba_core_state_r == BA_CORE_IDLE)
+                                || ((ba_core_state_r == BA_CORE_ACTIVE)
+                                    && (ba_emit_stream_r >= 3'd4)
+                                    && !ba_core_prefetched_r);
+  assign ba_core_bank_load = (ba_state_r == BA_QUEUE)
+                           && ba_core_bank_available;
 
   assign ba_pending_dequeue = ba_pending_valid_r
                            && (ba_state_r == BA_IDLE)
@@ -662,6 +701,8 @@ module gbp_pe_compute_subsystem
                                && (ba_state_r == BA_IDLE) && cmd_valid_i
                                && !cmd_is_ba_factor_i && !ba_pending_valid_r))
                           && !done_q_full_w;
+  assign wrapper_cmd_omit_belief_residual =
+      (ba_core_state_r == BA_CORE_IDLE) && ba_variable_cmd;
   assign cmd_ready_o = !region_clear_i && !done_q_full_w
                      && (cmd_is_ba_factor_i
                          ? (!ba_pending_valid_r || ba_pending_dequeue)
@@ -674,6 +715,7 @@ module gbp_pe_compute_subsystem
   // descriptor per resolved adjacency, preserving FIFO order behind PRIOR.
   logic dispatcher_req_valid;
   logic dispatcher_req_ready;
+  logic wrapper_rd_req_dispatch;
   logic [31:0] dispatcher_req_op_id;
   operand_stream_kind_e dispatcher_req_kind;
   logic [SPM_ADDR_W-1:0] dispatcher_req_base_addr;
@@ -711,27 +753,31 @@ module gbp_pe_compute_subsystem
     endcase
   end
 
-  assign dispatcher_req_valid = ba_raw_req_valid || wrapper_rd_req_valid
+  // BA core operands are emitted from the retained frontend bank. The wrapper
+  // descriptor handshake advances its local walker without issuing an SPM read.
+  assign wrapper_rd_req_dispatch = wrapper_rd_req_valid
+                                && (ba_core_state_r != BA_CORE_ACTIVE);
+  assign dispatcher_req_valid = ba_raw_req_valid || wrapper_rd_req_dispatch
                              || (stream_messages_active_r && wrapper_belief_msg_phase
                                  && stream_msg_valid_i);
   assign dispatcher_req_op_id = ba_raw_req_valid
                               ? ba_raw_req_op_id
-                              : wrapper_rd_req_valid
+                              : wrapper_rd_req_dispatch
                               ? wrapper_rd_req_op_id
-                              : cu_cmd.op_id;
+                              : stream_messages_op_id_r;
   assign dispatcher_req_kind = ba_raw_req_valid
                              ? ba_raw_req_kind
-                             : wrapper_rd_req_valid
+                             : wrapper_rd_req_dispatch
                              ? operand_stream_kind_e'(wrapper_rd_req_kind)
                              : OST_BELIEF_MSG;
   assign dispatcher_req_base_addr = ba_raw_req_valid
                                   ? ba_raw_req_base_addr
-                                  : wrapper_rd_req_valid
+                                  : wrapper_rd_req_dispatch
                                   ? SPM_ADDR_W'(wrapper_rd_req_base_addr)
                                   : stream_msg_base_i;
   assign dispatcher_req_nbeats = ba_raw_req_valid
                                ? ba_raw_req_nbeats
-                               : wrapper_rd_req_valid
+                               : wrapper_rd_req_dispatch
                                ? wrapper_rd_req_nbeats
                                : stream_msg_nbeats_i;
   assign ba_raw_req_fire = ba_raw_req_valid && dispatcher_req_ready;
@@ -911,6 +957,7 @@ module gbp_pe_compute_subsystem
     if (!rst_n) begin
       ba_state_r <= BA_IDLE;
       ba_core_state_r <= BA_CORE_IDLE;
+      ba_core_prefetched_r <= 1'b0;
       ba_pending_valid_r <= 1'b0;
       ba_raw_desc_idx_r <= '0;
       ba_emit_stream_r <= '0;
@@ -1039,7 +1086,7 @@ module gbp_pe_compute_subsystem
           ba_factor_o_r <= ba_factor_o_next;
           ba_belief_o_r <= ba_belief_o_next;
           ba_old_o_r <= ba_old_o_next;
-          ba_cmd_r.damping <= ba_cmd_r.direction ? ba_record_r[40] : ba_record_r[39];
+          ba_cmd_r.damping <= ba_command_damping;
           ba_reuse_valid_r <= 1'b1;
           ba_reuse_node_id_r <= ba_cmd_r.node_id[NODE_ID_W-1:0];
           ba_reuse_direction_r <= ba_cmd_r.direction;
@@ -1054,7 +1101,7 @@ module gbp_pe_compute_subsystem
         ba_factor_o_r <= ba_factor_o_next;
         ba_belief_o_r <= ba_belief_o_next;
         ba_old_o_r <= ba_old_o_next;
-        ba_cmd_r.damping <= ba_cmd_r.direction ? ba_record_r[40] : ba_record_r[39];
+        ba_cmd_r.damping <= ba_command_damping;
         ba_state_r <= BA_QUEUE;
       end
 
@@ -1093,19 +1140,32 @@ module gbp_pe_compute_subsystem
       end
 
       // The work bank is released as soon as its operands are copied into the
-      // dedicated core bank.  A following BA command may then linearize while
-      // this command occupies the single shared GBP arithmetic pipeline.
-      if ((ba_state_r == BA_QUEUE) && (ba_core_state_r == BA_CORE_IDLE)) begin
+      // reusable core bank.  After the active command's final operand beat,
+      // that bank may hold one prefetched command during the active solve.
+      if (ba_core_bank_load) begin
         ba_core_cmd_r <= ba_cmd_r;
         ba_core_static_r <= ba_static_r;
         ba_core_factor_o_r <= ba_factor_o_r;
         ba_core_belief_o_r <= ba_belief_o_r;
         ba_core_old_o_r <= ba_old_o_r;
-        ba_core_state_r <= BA_CORE_READY;
         ba_state_r <= BA_IDLE;
       end
 
-      if ((ba_core_state_r == BA_CORE_READY) && wrapper_cmd_valid && wrapper_cmd_ready) begin
+      if ((ba_core_state_r == BA_CORE_ACTIVE) && wrapper_done_valid && wrapper_done_ready) begin
+        // ba_core_bank_load may coincide with completion.  In both that case
+        // and the already-prefetched case, retain the bank as the next command.
+        ba_core_state_r <= (ba_core_prefetched_r || ba_core_bank_load)
+                         ? BA_CORE_READY : BA_CORE_IDLE;
+        ba_core_prefetched_r <= 1'b0;
+      end else if (ba_core_bank_load) begin
+        if (ba_core_state_r == BA_CORE_ACTIVE) begin
+          ba_core_prefetched_r <= 1'b1;
+        end else begin
+          ba_core_state_r <= BA_CORE_READY;
+          ba_core_prefetched_r <= 1'b0;
+        end
+      end else if ((ba_core_state_r == BA_CORE_READY)
+                   && wrapper_cmd_valid && wrapper_cmd_ready) begin
         ba_emit_stream_r <= '0;
         ba_emit_beat_r <= '0;
         ba_core_state_r <= BA_CORE_ACTIVE;
@@ -1120,13 +1180,12 @@ module gbp_pe_compute_subsystem
         end
       end
 
-      if ((ba_core_state_r == BA_CORE_ACTIVE) && wrapper_done_valid && wrapper_done_ready) begin
-        ba_core_state_r <= BA_CORE_IDLE;
-      end
     end
   end
 
-  compute_unit_wrapper u_compute_unit_wrapper (
+  compute_unit_wrapper #(
+      .PHYSICAL_FMA_LANES_P(PHYSICAL_FMA_LANES_P)
+  ) u_compute_unit_wrapper (
       .clk_i(clk),
       .reset_i(~rst_n),
       .cmd_valid_i(wrapper_cmd_valid),
@@ -1147,6 +1206,7 @@ module gbp_pe_compute_subsystem
       .cmd_diag_lambda_i(wrapper_cu_cmd.diag_lambda),
       .cmd_pivot_eps_i(wrapper_cu_cmd.pivot_eps),
       .cmd_regularize_en_i(wrapper_cu_cmd.regularize_en),
+      .cmd_omit_belief_residual_i(wrapper_cmd_omit_belief_residual),
       .cmd_operand_desc_valid_i({
         wrapper_cu_cmd.operand_desc[8].valid,
         wrapper_cu_cmd.operand_desc[7].valid,
@@ -1260,6 +1320,7 @@ module gbp_pe_compute_subsystem
   logic wb_wse_word_valid, wb_wse_word_ready;
   logic [FP32_W-1:0] wb_wse_word_data;
   logic [FP32_W-1:0] ba_cache_word_data;
+  logic [FP32_W-1:0] ba_command_damping;
   logic [15:0] ba_drop_word_count;
   // Start cache maintenance during core arithmetic when the shared writer is
   // idle.  A core writeback already at either adapter boundary keeps priority;
@@ -1270,15 +1331,39 @@ module gbp_pe_compute_subsystem
                                 && wse_desc_ready
                                 && !wrapper_wb_valid
                                 && !wb_wse_desc_valid
+                                && !wrapper_completion_pending_r
                                 && done_q_empty_w);
   wire ba_drop_write_active = (ba_state_r == BA_DROP_WORDS)
                            || (ba_state_r == BA_DROP_WAIT)
                            || ((ba_state_r == BA_DROP_DESC)
                                && (ba_core_state_r == BA_CORE_IDLE)
-                               && done_q_empty_w);
+                               && done_q_empty_w
+                               // A neutral write must not overtake a normal
+                               // core write already waiting at either adapter
+                               // boundary. Completion tokens are committed in
+                               // WSE transaction order.
+                               && !wrapper_wb_valid
+                               && !wb_wse_desc_valid
+                               && !wrapper_completion_pending_r
+                               // The completion queue has one write port.
+                               // Do not consume a held wrapper completion and
+                               // a neutral-drop completion in the same cycle.
+                               && !wrapper_done_valid);
   wire [SPM_ADDR_W-1:0] ba_physical_state_base =
       SPM_ADDR_W'(ba_cmd_r.dst_addr)
       - (ba_cmd_r.direction ? SPM_ADDR_W'(27) : '0);
+
+  always_comb begin
+    ba_command_damping = ba_cmd_r.direction ? ba_record_r[40]
+                                             : ba_record_r[39];
+    if (ba_intrinsics_r[6] != '0) begin
+      if (ba_relinearize_r) begin
+        ba_command_damping = ba_intrinsics_r[7];
+      end else if ((ba_record_r[41] + 1'b1) >= BA_NUM_UNDAMPED_ITERS_P) begin
+        ba_command_damping = ba_intrinsics_r[6];
+      end
+    end
+  end
 
   always_comb begin
     ba_cache_word_data = '0;
@@ -1286,10 +1371,14 @@ module gbp_pe_compute_subsystem
       6'd0: ba_cache_word_data = ba_record_r[38];
       // Config word 6 is the target-specific composition of message damping
       // and Region commit_alpha. Zero retains legacy unit-test behavior.
-      6'd1: ba_cache_word_data = (ba_intrinsics_r[6] == '0)
-                                   ? ba_record_r[39] : ba_intrinsics_r[6];
-      6'd2: ba_cache_word_data = (ba_intrinsics_r[6] == '0)
-                                   ? ba_record_r[40] : ba_intrinsics_r[6];
+      6'd1: ba_cache_word_data = ba_relinearize_r ? ba_intrinsics_r[7]
+                            : ((ba_intrinsics_r[6] != '0)
+                               && ((ba_record_r[41] + 1'b1) >= BA_NUM_UNDAMPED_ITERS_P))
+                            ? ba_intrinsics_r[6] : ba_record_r[39];
+      6'd2: ba_cache_word_data = ba_relinearize_r ? ba_intrinsics_r[7]
+                            : ((ba_intrinsics_r[6] != '0)
+                               && ((ba_record_r[41] + 1'b1) >= BA_NUM_UNDAMPED_ITERS_P))
+                            ? ba_intrinsics_r[6] : ba_record_r[40];
       6'd3: ba_cache_word_data = ba_relinearize_r ? '0 : ba_record_r[41] + 1'b1;
       6'd4: ba_cache_word_data = ba_record_r[42] + 1'b1;
       6'd5, 6'd6, 6'd7, 6'd8, 6'd9, 6'd10, 6'd11, 6'd12, 6'd13:
@@ -1325,7 +1414,11 @@ module gbp_pe_compute_subsystem
   assign wse_word_data = ba_cache_write_active ? ba_cache_word_data
                        : ba_drop_write_active ? '0 : wb_wse_word_data;
   assign wb_wse_desc_ready = (ba_cache_write_active || ba_drop_write_active)
-                           ? 1'b0 : wse_desc_ready;
+                           ? 1'b0
+                           : (wrapper_completion_pending_r && !done_q_full_w
+                              && wse_desc_ready);
+  assign wrapper_completion_desc_fire_w = wb_wse_desc_valid
+                                         && wb_wse_desc_ready;
   assign wb_wse_word_ready = (ba_cache_write_active || ba_drop_write_active)
                            ? 1'b0 : wse_word_ready;
 
@@ -1371,16 +1464,40 @@ module gbp_pe_compute_subsystem
       done_q_tail_r  <= '0;
       done_q_count_r <= '0;
       done_q_committed_count_r <= '0;
+      wse_completion_write_r <= 1'b0;
+      wrapper_completion_pending_r <= 1'b0;
+      wrapper_completion_node_id_r <= '0;
+      wrapper_completion_is_factor_r <= 1'b0;
       for (int i = 0; i < DONE_Q_DEPTH; i++) begin
         done_q_node_id_r[i]   <= '0;
         done_q_is_factor_r[i] <= 1'b0;
       end
       stream_messages_active_r <= 1'b0;
+      stream_messages_op_id_r <= '0;
     end else begin
+      if (wrapper_wb_valid && wrapper_wb_ready) begin
+        wrapper_completion_pending_r <= 1'b1;
+        wrapper_completion_node_id_r <= NODE_ID_W'(wrapper_done_node_id);
+        wrapper_completion_is_factor_r
+            <= (gbp_op_e'(wrapper_done_op) == OP_MSG_F2V);
+      end
+      if (wrapper_completion_desc_fire_w) begin
+        wrapper_completion_pending_r <= 1'b0;
+      end
+      if (wse_desc_valid && wse_desc_ready) begin
+        // Classify the accepted WSE transaction once. The BA frontend may
+        // advance to another command before this write finishes, so its live
+        // state cannot identify the owner at wse_done_valid time.
+        wse_completion_write_r <= !ba_cache_write_active;
+      end
       if (wrapper_cmd_valid && wrapper_cmd_ready) begin
         stream_messages_active_r <= (ba_core_state_r == BA_CORE_IDLE)
                                   && (ba_state_r == BA_IDLE)
                                   && cmd_stream_messages_i && !cmd_is_factor_i;
+        if ((ba_core_state_r == BA_CORE_IDLE) && (ba_state_r == BA_IDLE)
+            && cmd_stream_messages_i && !cmd_is_factor_i) begin
+          stream_messages_op_id_r <= cu_cmd.op_id;
+        end
       end
       if (wrapper_done_valid && wrapper_done_ready) begin
         stream_messages_active_r <= 1'b0;
@@ -1388,10 +1505,10 @@ module gbp_pe_compute_subsystem
       if (done_q_push_w) begin
         done_q_node_id_r[done_q_tail_r] <= ba_drop_done_push_w
                                            ? ba_cmd_r.node_id
-                                           : NODE_ID_W'(wrapper_done_node_id);
+                                           : wrapper_completion_node_id_r;
         done_q_is_factor_r[done_q_tail_r] <= ba_drop_done_push_w
                                            ? 1'b1
-                                           : (gbp_op_e'(wrapper_done_op) == OP_MSG_F2V);
+                                           : wrapper_completion_is_factor_r;
       end
 
       unique case ({done_q_push_w, done_q_pop_w})

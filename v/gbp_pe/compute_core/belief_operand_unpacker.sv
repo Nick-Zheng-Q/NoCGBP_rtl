@@ -61,7 +61,19 @@ module belief_operand_unpacker
   // high-degree stream cannot wrap before its final message.
   logic [16:0] msg_total;
   assign prior_total = 6'(e_i + d_i);
-  assign msg_total   = {1'b0, degree_i} * 17'(e_i);
+  // E(dim) is restricted to {2, 9, 27}; spell out the constant products so
+  // this stream counter cannot infer a general-purpose runtime multiplier.
+  always_comb begin
+    unique case (e_i)
+      5'd27: msg_total = ({1'b0, degree_i} << 4)
+                          + ({1'b0, degree_i} << 3)
+                          + ({1'b0, degree_i} << 1)
+                          + {1'b0, degree_i};
+      5'd9:  msg_total = ({1'b0, degree_i} << 3)
+                          + {1'b0, degree_i};
+      default: msg_total = {degree_i, 1'b0};
+    endcase
+  end
 
   // ----------------------------------------------------------
   // Scalar buffer

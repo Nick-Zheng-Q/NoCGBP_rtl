@@ -633,8 +633,12 @@ static int test_stream_context_waits_for_command_slot(Vgbp_pe_control_subsystem_
     pass = 0;
   }
 
+  // Model the system handoff where the previous writeback retires in the same
+  // cycle that this streaming command enters the compute subsystem.
+  dut->wb_done_i = 1;
   dut->comp_cmd_ready_i = 1;
   tick(dut);
+  dut->wb_done_i = 0;
   dut->stream_msg_ready_i = 1;
   int descriptor_count = 0;
   for (int cycles = 0; pass && cycles < 500 && descriptor_count < 9; ++cycles) {
@@ -643,6 +647,59 @@ static int test_stream_context_waits_for_command_slot(Vgbp_pe_control_subsystem_
   }
   if (pass && descriptor_count != 9) {
     fprintf(stderr, "\n    FAIL: stream resumed with %d/9 descriptors", descriptor_count);
+    pass = 0;
+  }
+
+  printf("%s\n", pass ? "PASS" : "FAIL");
+  return pass ? 0 : 1;
+}
+
+// A future streaming context may read its header while the current stream is
+// active, but it must not enqueue fetches whose completions could block the
+// current stream at the scoreboard's single completion output.
+static int test_stream_context_adjacency_interlock(Vgbp_pe_control_subsystem_top* dut) {
+  printf("  Test 13: Stream Context Adjacency Interlock...");
+  reset_dut(dut);
+  int pass = 1;
+
+  set_no_nodes_ready(dut);
+  if (!issue_start(dut, 300, 0) || !wait_for_cmd(dut, 100)) {
+    fprintf(stderr, "\n    FAIL: first stream command was not issued");
+    pass = 0;
+  }
+
+  int first_descriptors = 0;
+  for (int cycles = 0; pass && cycles < 500 && first_descriptors < 9; ++cycles) {
+    if (dut->stream_msg_valid_o) first_descriptors++;
+    tick(dut);
+  }
+  if (pass && first_descriptors != 9) {
+    fprintf(stderr, "\n    FAIL: first stream produced %d/9 descriptors", first_descriptors);
+    pass = 0;
+  }
+  if (pass && !issue_start(dut, 301, 0)) {
+    fprintf(stderr, "\n    FAIL: second stream start was not accepted");
+    pass = 0;
+  }
+
+  for (int cycles = 0; pass && cycles < 100; ++cycles) {
+    tick(dut);
+    if (dut->adj_valid_o) {
+      fprintf(stderr, "\n    FAIL: future stream adjacency escaped before reset");
+      pass = 0;
+    }
+  }
+
+  dut->wb_done_i = 1;
+  tick(dut);
+  dut->wb_done_i = 0;
+  int release_cycles = 0;
+  while (pass && !dut->adj_valid_o && release_cycles < 100) {
+    tick(dut);
+    release_cycles++;
+  }
+  if (pass && release_cycles >= 100) {
+    fprintf(stderr, "\n    FAIL: future stream adjacency did not resume after reset");
     pass = 0;
   }
 
@@ -667,11 +724,12 @@ int run_test(int argc, char** argv) {
   failures += test_high_degree_stream_messages(dut);
   failures += test_degree_287_stream_messages(dut);
   failures += test_stream_context_waits_for_command_slot(dut);
+  failures += test_stream_context_adjacency_interlock(dut);
 
   if (failures == 0) {
-    printf("\nAll 11 tests PASSED\n");
+    printf("\nAll 12 tests PASSED\n");
   } else {
-    printf("\n%d of 11 tests FAILED\n", failures);
+    printf("\n%d of 12 tests FAILED\n", failures);
   }
 
   delete dut;

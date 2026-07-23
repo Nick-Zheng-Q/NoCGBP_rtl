@@ -112,7 +112,7 @@ int run_test(int, char**) {
 
   bool pass = true;
   pass &= push_desc(dut, true, 1, 1, 140, false, false, 0, 0, 0x1000, 0x200, 60, 10);
-  pass &= push_desc(dut, false, 2, 1, 0, false, false, 0, 10, 0x2000, 0x200, 60, 11);
+  pass &= push_desc(dut, false, 2, 1, 2, false, false, 0, 10, 0x2000, 0x200, 60, 11);
   pass &= push_desc(dut, true, 1, 2, 520, true, true, 521, 0, 0x3000, 0x400, 72, 12);
   pass &= push_desc(dut, false, 3, 0, 0, false, false, 0, 0, 0x4000, 0x600, 16, 13);
   pass &= push_desc(dut, true, 3, 0, 0, false, false, 0, 0, 0x5000, 0x700, 32, 14);
@@ -141,6 +141,18 @@ int run_test(int, char**) {
   dut->node_commit_writes_idle_i = 0xf;
   pass &= accept_desc(dut, true, 10, 1);
   complete_dma(dut, 10, 1);
+  for (int i = 0; i < 12; ++i) tick(dut);
+  if (dut->dma_desc_valid_o) {
+    std::printf("FAIL: factor-phase trigger released before phase completion\n");
+    return 1;
+  }
+  commit(dut, 1, 600, true, true);
+  for (int i = 0; i < 12; ++i) tick(dut);
+  if (dut->dma_desc_valid_o) {
+    std::printf("FAIL: first factor commit released counted store\n");
+    return 1;
+  }
+  commit(dut, 1, 601, true, true);
   pass &= accept_desc(dut, false, 11, 1);
   complete_dma(dut, 11, 1);
 

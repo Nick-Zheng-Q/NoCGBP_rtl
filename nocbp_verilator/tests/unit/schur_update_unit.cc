@@ -35,9 +35,40 @@ static void tick(Vschur_update_unit_top* d) {
 
 static void reset(Vschur_update_unit_top* d) {
   d->reset_i = 1;
+  d->sch_damping_i = f2u(0.0f);
+  d->sch_lambda_damping_i = f2u(0.0f);
+  for (int i = 0; i < 6; ++i) d->sch_old_msg_eta_flat_i[i] = f2u(0.0f);
+  for (int i = 0; i < 21; ++i) d->sch_old_msg_L_flat_i[i] = f2u(0.0f);
   for (int i = 0; i < 5; i++) tick(d);
   d->reset_i = 0;
   for (int i = 0; i < 3; i++) tick(d);
+}
+
+static void test_separate_eta_lambda_damping(Vschur_update_unit_top* d) {
+  std::printf("\n=== schur_update_unit separate eta/Lambda damping ===\n");
+  reset(d);
+  d->sch_dim_i_i = 0;
+  d->sch_dim_o_i = 0;
+  d->sch_factor_eta_flat_i[0] = f2u(10.0f);
+  d->sch_factor_L_ii_flat_i[0] = f2u(20.0f);
+  d->sch_L_io_dense_flat_i[0] = f2u(0.0f);
+  d->sch_solve_X_flat_i[0] = f2u(0.0f);
+  d->sch_solve_X_flat_i[1] = f2u(0.0f);
+  d->sch_old_msg_eta_flat_i[0] = f2u(2.0f);
+  d->sch_old_msg_L_flat_i[0] = f2u(4.0f);
+  d->sch_damping_i = f2u(0.44f);
+  d->sch_lambda_damping_i = f2u(0.30f);
+  d->sch_ready_i = 1;
+  d->sch_valid_i = 1;
+  tick(d);
+  d->sch_valid_i = 0;
+  int cycles = 0;
+  while (!d->sch_valid_o && cycles++ < 200) tick(d);
+  check(d->sch_valid_o == 1, "separate damping: valid_o");
+  check(std::fabs(u2f(d->sch_msg_eta_flat_o[0]) - 6.48f) < 0.01f,
+        "separate damping: eta uses 0.44");
+  check(std::fabs(u2f(d->sch_msg_L_flat_o[0]) - 15.2f) < 0.01f,
+        "separate damping: Lambda uses 0.30");
 }
 
 void test_schur_update_scalar(Vschur_update_unit_top* d) {
@@ -187,6 +218,7 @@ int run_test(int argc, char** argv) {
   std::printf("========================================\n");
 
   test_schur_update_scalar(dut);
+  test_separate_eta_lambda_damping(dut);
   test_schur_update_3x3(dut);
   test_schur_asymmetric(dut, 6, 6, 2, 2, 70, "6-to-6");
   test_schur_asymmetric(dut, 6, 3, 2, 1, 45, "6-to-3");

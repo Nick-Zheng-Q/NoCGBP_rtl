@@ -238,14 +238,14 @@ static int test_ba_two_directed_messages(Vgbp_pe_compute_subsystem_top* d) {
       intrinsics[1] * -.2f + intrinsics[3]};
 
   for (int i = 0; i < 4; ++i) spm_write_word(d, i, f2u(intrinsics[i]));
-  spm_write_word(d, 6, f2u(0.58f));
-  spm_write_word(d, 7, f2u(0.44f));
+  spm_write_word(d, 6, f2u(0.44f));
+  spm_write_word(d, 7, f2u(0.30f));
   for (int i = 0; i < 80; ++i) spm_write_word(d, factor_base + i, 0);
   spm_write_word(d, factor_base + 36, f2u(prediction[0] + 1.0f));
   spm_write_word(d, factor_base + 37, f2u(prediction[1] - 0.5f));
   spm_write_word(d, factor_base + 38, f2u(4.0f));
-  spm_write_word(d, factor_base + 39, f2u(0.44f));
-  spm_write_word(d, factor_base + 40, f2u(0.44f));
+  spm_write_word(d, factor_base + 39, f2u(0.30f));
+  spm_write_word(d, factor_base + 40, f2u(0.30f));
   write_ba_snapshot(d, camera_snapshot, 6, camera);
   write_ba_snapshot(d, landmark_snapshot, 3, landmark);
 
@@ -274,6 +274,20 @@ static int test_ba_two_directed_messages(Vgbp_pe_compute_subsystem_top* d) {
         "BA FIFO: first command is active when complement is retained");
   std::printf("  BA pair complementary accept wait=%d cycles\n", pair_accept_wait);
 
+  // The complementary direction must leave the nonlinear work bank and enter
+  // the reusable core bank before the first direction completes.
+  bool prefetched_before_first_done = false;
+  for (int cycles = 0; cycles < 10000 && !d->done_valid_o; ++cycles) {
+    prefetched_before_first_done |=
+        d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__ba_core_prefetched_r;
+    if (prefetched_before_first_done) break;
+    tick(d);
+  }
+  check(prefetched_before_first_done,
+        "BA core bank: complementary direction prefetched before first completion");
+  check(d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__ba_state_r == 0,
+        "BA core bank: nonlinear work bank released after prefetch");
+
   bool camera_done = wait_done(d, 10000);
   const uint64_t camera_done_cycle = sim_cycle;
   check(camera_done, "BA 6->3: common-core completion");
@@ -293,9 +307,9 @@ static int test_ba_two_directed_messages(Vgbp_pe_compute_subsystem_top* d) {
         "BA 6->3: relinearization resets cache age");
   check(spm_read_word(d, factor_base + 42) == 1,
         "BA 6->3: relinearization creates one shared cache generation");
-  check(spm_read_word(d, factor_base + 39) == f2u(0.58f) &&
-        spm_read_word(d, factor_base + 40) == f2u(0.58f),
-        "BA 6->3: Region commit and steady damping coefficient persisted");
+  check(spm_read_word(d, factor_base + 39) == f2u(0.30f) &&
+        spm_read_word(d, factor_base + 40) == f2u(0.30f),
+        "BA 6->3: relinearization restores undamped core coefficient");
   check(d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__ba_intrinsics_valid_r,
         "BA 6->3: first full path caches intrinsics");
   const uint32_t cached_prediction0 = spm_read_word(d, factor_base + 52);
@@ -325,6 +339,38 @@ static int test_ba_two_directed_messages(Vgbp_pe_compute_subsystem_top* d) {
         "BA 3->6: opposite direction reuses shared cache generation");
   check(spm_read_word(d, factor_base + 52) == cached_prediction0,
         "BA 3->6: cache hit preserves projection model");
+
+  // Exercise the exact undamped-to-steady boundary through the complete SPM,
+  // policy, command, and state-maintenance path. The retained model remains
+  // valid because the variable means are unchanged.
+  tick(d);
+  spm_write_word(d, factor_base + 41, 5);
+  clear_msg_bases(d);
+  set_msg_base(d, 0, landmark_snapshot);
+  set_msg_base(d, 1, camera_snapshot);
+  issue_command_ex(d, 0x302, 1, 6, 2, 72, factor_base, 3);
+  const bool steady_done = wait_done(d, 10000);
+  check(steady_done, "BA damping: sixth factor update completes");
+  check(spm_read_word(d, factor_base + 41) == 6,
+        "BA damping: sixth update advances retained iteration count");
+  check(spm_read_word(d, factor_base + 39) == f2u(0.44f) &&
+        spm_read_word(d, factor_base + 40) == f2u(0.44f),
+        "BA damping: sixth update persists steady core coefficient");
+  // BA operands are emitted directly from the retained frontend bank. Its
+  // wrapper descriptors must not leak through the SPM dispatcher afterward.
+  tick(d);
+  constexpr uint32_t belief_base = 0xf00;
+  const float belief_eta[1] = {2.0f};
+  const float belief_L[1] = {4.0f};
+  const float belief_mu_old[1] = {0.0f};
+  write_belief_prior(d, belief_base, 1, belief_eta, belief_L, belief_mu_old);
+  issue_command(d, 0x306, 1, 0, 3, belief_base);
+  const bool belief_done = wait_done(d, 10000);
+  check(belief_done, "BA-to-variable: following belief completes");
+  check(!d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_stream_error_r,
+        "BA-to-variable: no stale operand stream error");
+  check(float_eq(u2f(spm_read_word(d, belief_base + 2)), 0.5f),
+        "BA-to-variable: following belief uses its own prior");
   std::printf("  PERF BA pair setup_to_first_accept=%llu first_accept_to_done=%llu "
               "second_accept_to_done=%llu pair_accept_to_both_done=%llu\n",
               static_cast<unsigned long long>(camera_accept_cycle - pair_start_cycle),
@@ -504,6 +550,117 @@ static int test_belief_dim6(Vgbp_pe_compute_subsystem_top* d) {
 }
 
 // ============================================================
+static int test_ba_variable_layout(Vgbp_pe_compute_subsystem_top* d,
+                                   int dim, uint32_t state_words,
+                                   uint32_t base, const char* name) {
+  std::printf("\n=== Compute Subsystem: %s variable layout ===\n", name);
+  reset_dut(d);
+
+  const int e = message_words(dim);
+  const int p = packed_count(dim);
+  const uint32_t record_sentinel = 0x4f123456u;
+  const uint32_t padding_sentinel = 0x4e654321u;
+  std::vector<uint32_t> prior(e, 0);
+
+  for (uint32_t i = 0; i <= state_words; ++i) {
+    spm_write_word(d, base + i, record_sentinel);
+  }
+
+  for (int i = 0; i < dim; ++i) {
+    prior[i] = f2u(float(i + 1));
+  }
+  for (int row = 0; row < dim; ++row) {
+    for (int col = row; col < dim; ++col) {
+      prior[dim + packed_index(row, col, dim)] =
+          f2u(row == col ? 1.0f : 0.0f);
+    }
+  }
+  for (int i = 0; i < e; ++i) {
+    spm_write_word(d, base + uint32_t(i), prior[i]);
+  }
+  if (dim == 3) {
+    spm_write_word(d, base + 21, padding_sentinel);
+  }
+
+  issue_command(d, 0x180u + uint32_t(dim), dim, 0, state_words, base);
+  const uint64_t accept_cycle = sim_cycle;
+  const bool ok = wait_done(d, 10000);
+  const uint64_t done_cycle = sim_cycle;
+  char label[128];
+  std::snprintf(label, sizeof(label), "%s variable: completion", name);
+  check(ok, label);
+  if (!ok) return 1;
+
+  for (int i = 0; i < e; ++i) {
+    std::snprintf(label, sizeof(label), "%s variable: prior[%d] unchanged", name, i);
+    check(spm_read_word(d, base + uint32_t(i)) == prior[i], label);
+  }
+  for (int i = 0; i < dim; ++i) {
+    const uint32_t eta_raw = spm_read_word(d, base + uint32_t(e + i));
+    const float eta = u2f(eta_raw);
+    std::snprintf(label, sizeof(label),
+                  "%s variable: belief eta[%d]=%g raw=0x%08x expected=%g",
+                  name, i, eta, eta_raw, float(i + 1));
+    check(float_eq(eta, float(i + 1)), label);
+  }
+  for (int i = 0; i < p; ++i) {
+    const uint32_t expected = prior[dim + i];
+    std::snprintf(label, sizeof(label), "%s variable: belief L[%d]", name, i);
+    check(spm_read_word(d, base + uint32_t(e + dim + i)) == expected, label);
+  }
+  for (int i = 0; i < dim; ++i) {
+    const float mean = u2f(spm_read_word(d, base + uint32_t(2 * e + i)));
+    std::snprintf(label, sizeof(label), "%s variable: mean[%d]", name, i);
+    check(float_eq(mean, float(i + 1)), label);
+  }
+
+  if (dim == 3) {
+    check(spm_read_word(d, base + 21) == padding_sentinel,
+          "landmark variable: padding word 21 unchanged");
+  }
+  std::snprintf(label, sizeof(label), "%s variable: word after record unchanged", name);
+  check(spm_read_word(d, base + state_words) == record_sentinel, label);
+  std::printf("  PERF BA %s variable accept_to_done=%llu\n", name,
+              static_cast<unsigned long long>(done_cycle - accept_cycle));
+  return 0;
+}
+
+// ============================================================
+static int test_ba_variable_failed_solve_preserves_mean(
+    Vgbp_pe_compute_subsystem_top* d) {
+  std::printf("\n=== Compute Subsystem: failed BA variable solve ===\n");
+  reset_dut(d);
+  const uint32_t base = 0x260;
+  const float old_mean[3] = {4.0f, 5.0f, 6.0f};
+
+  for (int i = 0; i < 23; ++i) spm_write_word(d, base + uint32_t(i), 0);
+  for (int i = 0; i < 3; ++i) {
+    spm_write_word(d, base + uint32_t(i), f2u(float(i + 1)));
+    spm_write_word(d, base + uint32_t(3 + packed_index(i, i, 3)), 0x7fc00000u);
+    spm_write_word(d, base + uint32_t(18 + i), f2u(old_mean[i]));
+  }
+  spm_write_word(d, base + 21, 0x4e654321u);
+  spm_write_word(d, base + 22, 0x4f123456u);
+
+  issue_command(d, 0x193, 3, 0, 22, base);
+  const bool ok = wait_done(d, 10000);
+  check(ok, "failed BA variable: completion");
+  if (!ok) return 1;
+
+  for (int i = 0; i < 3; ++i) {
+    char label[96];
+    std::snprintf(label, sizeof(label),
+                  "failed BA variable: mean[%d] preserved", i);
+    check(spm_read_word(d, base + uint32_t(18 + i)) == f2u(old_mean[i]), label);
+  }
+  check(spm_read_word(d, base + 21) == 0x4e654321u,
+        "failed BA variable: padding unchanged");
+  check(spm_read_word(d, base + 22) == 0x4f123456u,
+        "failed BA variable: word after record unchanged");
+  return 0;
+}
+
+// ============================================================
 static int test_spm_read_backpressure(Vgbp_pe_compute_subsystem_top* d) {
   std::printf("\n=== Compute Subsystem: SPM read backpressure ===\n");
   reset_dut(d);
@@ -665,6 +822,9 @@ static int test_streamed_belief_degree9_dim1(Vgbp_pe_compute_subsystem_top* d) {
   }
   std::printf("\n");
   issue_command(d, node_id, 1, 9, 3, prior_base);
+  // The control scheduler may present the next node immediately after the
+  // command handshake. Streamed descriptors must retain the accepted op_id.
+  d->cmd_node_id_i = node_id + 1;
   std::printf("  streamed degree-9 descriptors: prior=%d msg0=%d base0=0x%x degree=%u\n",
               d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__cmd_r.operand_desc[0].valid,
               d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__cmd_r.operand_desc[1].valid,
@@ -1136,6 +1296,18 @@ int run_test(int argc, char** argv) {
 
   start_err = error_count;
   test_belief_dim6(dut);
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_ba_variable_layout(dut, 6, 60, 0x180, "camera");
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_ba_variable_layout(dut, 3, 22, 0x200, "landmark");
+  failures += (error_count > start_err);
+
+  start_err = error_count;
+  test_ba_variable_failed_solve_preserves_mean(dut);
   failures += (error_count > start_err);
 
   start_err = error_count;

@@ -7,7 +7,8 @@
 module schur_update_unit
   import gbp_op_pkg::*;
 #(
-  parameter bit EXTERNAL_SHARED_ARITH_P = 1'b0
+  parameter bit EXTERNAL_SHARED_ARITH_P = 1'b0,
+  parameter bit FUSED_DAMP_P = 1'b0
 )
 (
   input  logic     clk_i,
@@ -22,6 +23,10 @@ module schur_update_unit
   input  logic [GBP_MAX_PACKED_VAR*32-1:0]              factor_L_ii_flat_i,
   input  logic [GBP_MAX_VAR_DIM*GBP_MAX_VAR_DIM*32-1:0] L_io_dense_flat_i,
   input  logic [GBP_MAX_VAR_DIM*GBP_MAX_RHS*32-1:0]     solve_X_flat_i,
+  input  fp32_t                                         damping_i,
+  input  fp32_t                                         lambda_damping_i,
+  input  logic [GBP_MAX_VAR_DIM*32-1:0]                 old_msg_eta_flat_i,
+  input  logic [GBP_MAX_PACKED_VAR*32-1:0]              old_msg_L_flat_i,
 
   output logic     valid_o,
   input  logic     ready_i,
@@ -43,6 +48,7 @@ module schur_update_unit
   localparam int LANES = 9;
   localparam int CONTEXTS_PER_LANE = 3;
   localparam int OUTPUTS_PER_BATCH = LANES * CONTEXTS_PER_LANE;
+  localparam fp32_t FP32_ONE = 32'h3f80_0000;
 
   logic [2:0] d_i, d_o;
   logic [4:0] p_i, e_i;
@@ -57,36 +63,62 @@ module schur_update_unit
   fp32_t solve_X    [GBP_MAX_VAR_DIM][GBP_MAX_RHS];
   fp32_t msg_eta    [GBP_MAX_VAR_DIM];
   fp32_t msg_L      [GBP_MAX_PACKED_VAR];
-
-  function automatic int packed_idx(input int p, input int q, input int dim);
-    packed_idx = p * dim - p * (p - 1) / 2 + (q - p);
-  endfunction
+  fp32_t old_msg_eta[GBP_MAX_VAR_DIM];
+  fp32_t old_msg_L  [GBP_MAX_PACKED_VAR];
 
   function automatic logic [2:0] packed_row(input logic [4:0] idx, input logic [2:0] dim);
-    logic [2:0] rr;
     begin
-      rr = '0;
-      for (int r = 0; r < GBP_MAX_VAR_DIM; r++) begin
-        for (int c = r; c < GBP_MAX_VAR_DIM; c++) begin
-          if ((r < dim) && (c < dim) && (packed_idx(r, c, dim) == int'(idx)))
-            rr = 3'(r);
+      case (dim)
+        3'd1: packed_row = 3'd0;
+        3'd3: begin
+          case (idx)
+            5'd0, 5'd1, 5'd2: packed_row = 3'd0;
+            5'd3, 5'd4:       packed_row = 3'd1;
+            5'd5:              packed_row = 3'd2;
+            default:           packed_row = '0;
+          endcase
         end
-      end
-      packed_row = rr;
+        3'd6: begin
+          case (idx)
+            5'd0, 5'd1, 5'd2, 5'd3, 5'd4, 5'd5: packed_row = 3'd0;
+            5'd6, 5'd7, 5'd8, 5'd9, 5'd10:       packed_row = 3'd1;
+            5'd11, 5'd12, 5'd13, 5'd14:           packed_row = 3'd2;
+            5'd15, 5'd16, 5'd17:                   packed_row = 3'd3;
+            5'd18, 5'd19:                          packed_row = 3'd4;
+            5'd20:                                 packed_row = 3'd5;
+            default:                                packed_row = '0;
+          endcase
+        end
+        default: packed_row = '0;
+      endcase
     end
   endfunction
 
   function automatic logic [2:0] packed_col(input logic [4:0] idx, input logic [2:0] dim);
-    logic [2:0] cc;
     begin
-      cc = '0;
-      for (int r = 0; r < GBP_MAX_VAR_DIM; r++) begin
-        for (int c = r; c < GBP_MAX_VAR_DIM; c++) begin
-          if ((r < dim) && (c < dim) && (packed_idx(r, c, dim) == int'(idx)))
-            cc = 3'(c);
+      case (dim)
+        3'd1: packed_col = 3'd0;
+        3'd3: begin
+          case (idx)
+            5'd0: packed_col = 3'd0;
+            5'd1, 5'd3: packed_col = 3'd1;
+            5'd2, 5'd4, 5'd5: packed_col = 3'd2;
+            default: packed_col = '0;
+          endcase
         end
-      end
-      packed_col = cc;
+        3'd6: begin
+          case (idx)
+            5'd0: packed_col = 3'd0;
+            5'd1, 5'd6: packed_col = 3'd1;
+            5'd2, 5'd7, 5'd11: packed_col = 3'd2;
+            5'd3, 5'd8, 5'd12, 5'd15: packed_col = 3'd3;
+            5'd4, 5'd9, 5'd13, 5'd16, 5'd18: packed_col = 3'd4;
+            5'd5, 5'd10, 5'd14, 5'd17, 5'd19, 5'd20: packed_col = 3'd5;
+            default: packed_col = '0;
+          endcase
+        end
+        default: packed_col = '0;
+      endcase
     end
   endfunction
 
@@ -98,6 +130,17 @@ module schur_update_unit
       end else begin
         lidx = out_idx - dim;
         output_base = factor_L[lidx];
+      end
+    end
+  endfunction
+
+  function automatic fp32_t old_output_base(input logic [4:0] out_idx, input logic [2:0] dim);
+    logic [4:0] lidx;
+    begin
+      if (out_idx < dim) old_output_base = old_msg_eta[out_idx];
+      else begin
+        lidx = out_idx - dim;
+        old_output_base = old_msg_L[lidx];
       end
     end
   endfunction
@@ -139,6 +182,8 @@ module schur_update_unit
   logic [4:0] ctx_out_idx_r [LANES][CONTEXTS_PER_LANE];
   logic [2:0] ctx_m_r       [LANES][CONTEXTS_PER_LANE];
   fp32_t      ctx_acc_r     [LANES][CONTEXTS_PER_LANE];
+  fp32_t      ctx_raw_r     [LANES][CONTEXTS_PER_LANE];
+  logic [1:0] ctx_phase_r   [LANES][CONTEXTS_PER_LANE];
 
   // Tags follow the fixed two-cycle FMA valid pipeline.  A context is visited
   // only once every three cycles, after its previous result has returned.
@@ -192,17 +237,34 @@ module schur_update_unit
       issue_col[l] = output_col(ctx_out_idx_r[l][rr_ctx_r], d_i);
       issue_valid[l] = (state_r == ST_RUN)
                     && ctx_active_r[l][rr_ctx_r]
-                    && (ctx_m_r[l][rr_ctx_r] < d_o);
+                    && (ctx_phase_r[l][rr_ctx_r] != 2'd3);
     end
   end
 
   always_comb begin
     for (int l = 0; l < LANES; l++) begin
       fma_v_i[l]  = issue_valid[l];
-      fma_op_i[l] = 3'b010; // c - a*b
-      fma_a_i[l]  = L_io[issue_row[l]][ctx_m_r[l][rr_ctx_r]];
-      fma_b_i[l]  = solve_X[ctx_m_r[l][rr_ctx_r]][issue_col[l]];
-      fma_c_i[l]  = ctx_acc_r[l][rr_ctx_r];
+      unique case (ctx_phase_r[l][rr_ctx_r])
+        2'd0: begin
+          fma_op_i[l] = 3'b010; // Schur: c - a*b
+          fma_a_i[l]  = L_io[issue_row[l]][ctx_m_r[l][rr_ctx_r]];
+          fma_b_i[l]  = solve_X[ctx_m_r[l][rr_ctx_r]][issue_col[l]];
+          fma_c_i[l]  = ctx_acc_r[l][rr_ctx_r];
+        end
+        2'd1: begin
+          fma_op_i[l] = 3'b010; // diff = old - raw
+          fma_a_i[l]  = FP32_ONE;
+          fma_b_i[l]  = ctx_raw_r[l][rr_ctx_r];
+          fma_c_i[l]  = old_output_base(ctx_out_idx_r[l][rr_ctx_r], d_i);
+        end
+        default: begin
+          fma_op_i[l] = 3'b000; // result = raw + damping*diff
+          fma_a_i[l]  = (ctx_out_idx_r[l][rr_ctx_r] < d_i)
+                      ? damping_i : lambda_damping_i;
+          fma_b_i[l]  = ctx_acc_r[l][rr_ctx_r];
+          fma_c_i[l]  = ctx_raw_r[l][rr_ctx_r];
+        end
+      endcase
     end
   end
 
@@ -213,7 +275,7 @@ module schur_update_unit
       if (tag_valid_0_r[l] || tag_valid_1_r[l] || fma_v_o[l])
         run_complete_w = 1'b0;
       for (int c = 0; c < CONTEXTS_PER_LANE; c++) begin
-        if (ctx_active_r[l][c] && (ctx_m_r[l][c] < d_o))
+        if (ctx_active_r[l][c] && (ctx_phase_r[l][c] != 2'd3))
           run_complete_w = 1'b0;
       end
     end
@@ -235,16 +297,20 @@ module schur_update_unit
           ctx_out_idx_r[l][c] <= '0;
           ctx_m_r[l][c] <= '0;
           ctx_acc_r[l][c] <= '0;
+          ctx_raw_r[l][c] <= '0;
+          ctx_phase_r[l][c] <= 2'd3;
         end
       end
       for (int i = 0; i < GBP_MAX_VAR_DIM; i++) begin
         factor_eta[i] <= '0;
+        old_msg_eta[i] <= '0;
         msg_eta[i] <= '0;
         for (int j = 0; j < GBP_MAX_VAR_DIM; j++) L_io[i][j] <= '0;
         for (int j = 0; j < GBP_MAX_RHS; j++) solve_X[i][j] <= '0;
       end
       for (int i = 0; i < GBP_MAX_PACKED_VAR; i++) begin
         factor_L[i] <= '0;
+        old_msg_L[i] <= '0;
         msg_L[i] <= '0;
       end
     end else begin
@@ -255,6 +321,7 @@ module schur_update_unit
             out_base_r <= '0;
             for (int i = 0; i < GBP_MAX_VAR_DIM; i++) begin
               factor_eta[i] <= factor_eta_flat_i[i*32 +: 32];
+              old_msg_eta[i] <= old_msg_eta_flat_i[i*32 +: 32];
               for (int j = 0; j < GBP_MAX_VAR_DIM; j++)
                 L_io[i][j] <= L_io_dense_flat_i[(i*GBP_MAX_VAR_DIM + j)*32 +: 32];
               for (int j = 0; j < GBP_MAX_RHS; j++)
@@ -262,6 +329,8 @@ module schur_update_unit
             end
             for (int i = 0; i < GBP_MAX_PACKED_VAR; i++)
               factor_L[i] <= factor_L_ii_flat_i[i*32 +: 32];
+            for (int i = 0; i < GBP_MAX_PACKED_VAR; i++)
+              old_msg_L[i] <= old_msg_L_flat_i[i*32 +: 32];
             state_r <= ST_INIT;
           end
         end
@@ -277,6 +346,8 @@ module schur_update_unit
               ctx_active_r[l][c]  <= (output_idx < e_i);
               ctx_m_r[l][c]       <= '0;
               ctx_acc_r[l][c]     <= output_base(output_idx, d_i);
+              ctx_raw_r[l][c]     <= '0;
+              ctx_phase_r[l][c]   <= 2'd0;
             end
           end
           rr_ctx_r <= '0;
@@ -291,8 +362,22 @@ module schur_update_unit
             tag_ctx_0_r[l] <= rr_ctx_r;
 
             if (fma_v_o[l] && tag_valid_1_r[l]) begin
-              ctx_acc_r[l][tag_ctx_1_r[l]] <= fma_z_o[l];
-              ctx_m_r[l][tag_ctx_1_r[l]] <= ctx_m_r[l][tag_ctx_1_r[l]] + 3'd1;
+              if (ctx_phase_r[l][tag_ctx_1_r[l]] == 2'd0) begin
+                if (ctx_m_r[l][tag_ctx_1_r[l]] + 3'd1 >= d_o) begin
+                  ctx_acc_r[l][tag_ctx_1_r[l]] <= fma_z_o[l];
+                  ctx_raw_r[l][tag_ctx_1_r[l]] <= fma_z_o[l];
+                  ctx_phase_r[l][tag_ctx_1_r[l]] <= FUSED_DAMP_P ? 2'd1 : 2'd3;
+                end else begin
+                  ctx_acc_r[l][tag_ctx_1_r[l]] <= fma_z_o[l];
+                  ctx_m_r[l][tag_ctx_1_r[l]] <= ctx_m_r[l][tag_ctx_1_r[l]] + 3'd1;
+                end
+              end else if (ctx_phase_r[l][tag_ctx_1_r[l]] == 2'd1) begin
+                ctx_acc_r[l][tag_ctx_1_r[l]] <= fma_z_o[l];
+                ctx_phase_r[l][tag_ctx_1_r[l]] <= 2'd2;
+              end else begin
+                ctx_acc_r[l][tag_ctx_1_r[l]] <= fma_z_o[l];
+                ctx_phase_r[l][tag_ctx_1_r[l]] <= 2'd3;
+              end
             end
           end
 

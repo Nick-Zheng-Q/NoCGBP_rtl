@@ -118,6 +118,11 @@ module gbp_compute_core_top
   // DUT
   // ----------------------------------------------------------
   gbp_core_rsp_t rsp;
+  fp32_t unused_shared_fma_z [12];
+
+  for (genvar lane = 0; lane < 12; lane++) begin : gen_unused_shared_fma
+    assign unused_shared_fma_z[lane] = '0;
+  end
 
   gbp_compute_core u_core (
     .clk_i,
@@ -130,7 +135,37 @@ module gbp_compute_core_top
     .operand_i(operand),
     .rsp_valid_o,
     .rsp_ready_i,
-    .rsp_o(rsp)
+    .rsp_o(rsp),
+    .belief_msg_phase_o(),
+    .ext_ldlt_req_valid_o(),
+    .ext_ldlt_req_ready_i(1'b0),
+    .ext_ldlt_req_dim_o(),
+    .ext_ldlt_req_nrhs_o(),
+    .ext_ldlt_req_A_flat_o(),
+    .ext_ldlt_req_B_flat_o(),
+    .ext_ldlt_req_diag_lambda_o(),
+    .ext_ldlt_req_pivot_eps_o(),
+    .ext_ldlt_req_regularize_en_o(),
+    .ext_ldlt_rsp_valid_i(1'b0),
+    .ext_ldlt_rsp_ready_o(),
+    .ext_ldlt_rsp_X_flat_i('0),
+    .ext_ldlt_rsp_fail_i(1'b0),
+    .ext_ldlt_rsp_regularized_i(1'b0),
+    .ext_ldlt_rsp_nan_guard_i(1'b0),
+    .ext_ldlt_rsp_min_pivot_i('0),
+    .shared_fma_valid_o(),
+    .shared_fma_op_o(),
+    .shared_fma_a_o(),
+    .shared_fma_b_o(),
+    .shared_fma_c_o(),
+    .shared_fma_valid_i('0),
+    .shared_fma_z_i(unused_shared_fma_z),
+    .shared_div_valid_o(),
+    .shared_div_ready_i(1'b0),
+    .shared_div_a_o(),
+    .shared_div_b_o(),
+    .shared_div_valid_i(1'b0),
+    .shared_div_z_i('0)
   );
 
   // ----------------------------------------------------------

@@ -16,6 +16,10 @@ module schur_update_unit_top
   input  logic [GBP_MAX_PACKED_VAR*32-1:0]              sch_factor_L_ii_flat_i,
   input  logic [GBP_MAX_VAR_DIM*GBP_MAX_VAR_DIM*32-1:0] sch_L_io_dense_flat_i,
   input  logic [GBP_MAX_VAR_DIM*GBP_MAX_RHS*32-1:0]    sch_solve_X_flat_i,
+  input  logic [31:0] sch_damping_i,
+  input  logic [31:0] sch_lambda_damping_i,
+  input  logic [GBP_MAX_VAR_DIM*32-1:0] sch_old_msg_eta_flat_i,
+  input  logic [GBP_MAX_PACKED_VAR*32-1:0] sch_old_msg_L_flat_i,
 
   output logic     sch_valid_o,
   input  logic     sch_ready_i,
@@ -24,7 +28,9 @@ module schur_update_unit_top
 
 );
 
-  schur_update_unit u_sch (
+  schur_update_unit #(
+    .FUSED_DAMP_P(1'b1)
+  ) u_sch (
     .clk_i             (clk_i),
     .reset_i           (reset_i),
     .valid_i           (sch_valid_i),
@@ -35,6 +41,10 @@ module schur_update_unit_top
     .factor_L_ii_flat_i(sch_factor_L_ii_flat_i),
     .L_io_dense_flat_i (sch_L_io_dense_flat_i),
     .solve_X_flat_i    (sch_solve_X_flat_i),
+    .damping_i         (sch_damping_i),
+    .lambda_damping_i  (sch_lambda_damping_i),
+    .old_msg_eta_flat_i(sch_old_msg_eta_flat_i),
+    .old_msg_L_flat_i  (sch_old_msg_L_flat_i),
     .valid_o           (sch_valid_o),
     .ready_i           (sch_ready_i),
     .msg_eta_raw_flat_o (sch_msg_eta_flat_o),

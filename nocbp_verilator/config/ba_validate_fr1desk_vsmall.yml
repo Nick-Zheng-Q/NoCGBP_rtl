@@ -1,0 +1,19 @@
+gbp:
+  precision: fp64
+  eta_damping: 0.2
+  beta: 0.01
+  num_undamped_iters: 6
+  min_linear_iters: 8
+  relin_damping_smoothing: false
+  relin_damping_init_ratio: 0.5
+  relin_damping_recovery_rate: 0.2
+  gauss_noise_std: 2.0
+  loss: HUBER
+  mahalanobis_threshold: 3.0
+
+region_scheduling:
+  k_local: 1
+  halo_hops: 1
+  commit_alpha: 0.05
+  relin_displacement_cap: 1.5
+  relin_warmup_reset_iters: "3,8"

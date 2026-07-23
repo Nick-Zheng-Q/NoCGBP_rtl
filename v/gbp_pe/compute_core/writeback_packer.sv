@@ -113,7 +113,10 @@ module writeback_packer
             else
               payload_r[E(bel_dim_val) + i] <= '0;
           end
-          payload_r[E(bel_dim_val) + bel_dim_val] <= bel_residual_i;
+          // E(6)+6 is 33 and needs six bits.  Without the explicit widening,
+          // the five-bit E() result truncates the index to 1 and overwrites
+          // belief eta[1] instead of the residual slot.
+          payload_r[6'(E(bel_dim_val)) + 6'(bel_dim_val)] <= bel_residual_i;
         end
         default: begin
           kind_r <= WB_MSG;

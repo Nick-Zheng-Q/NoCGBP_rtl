@@ -15,6 +15,12 @@ Scope: `ba_mesh_4x4_region_top`, its C++ harness, and its test manifest. The
 existing `gbp_pe`, image format, NoC protocol, and global RTL region controller
 are not changed by this test-only integration.
 
+Each PE owns its factor/variable phase state and switches after its own current
+phase has no pending scheduler or control context. There is no all-PE factor
+barrier: a PE may enter its variable phase while another PE remains in its
+factor phase. A single PE still schedules only its selected phase and does not
+use ready nodes of the other type to fill a blocked cycle.
+
 The DRAM-timing extension adds four instances of the existing shared
 `dma_engine`, one for each 2x2 PE tile. It does not add a BA-specific DMA or any
 GBP arithmetic. Each DMA reaches the four existing `gbp_pe` SPM client ports in
@@ -127,6 +133,10 @@ Timing and corner cases:
   harness restores the captured algorithm state before reset release.
 - The harness waits for quiescence rather than treating PE phase completion as
   a transport-complete event.
+- The harness records each PE's first factor-to-variable switch and first
+  variable completion. At least one mixed-phase cycle must be observed whenever
+  those local switch times differ; this guards against accidentally adding a
+  global factor barrier.
 
 ## Verified Four-Dwell Result
 
@@ -355,3 +365,44 @@ the quiescent SPM and checked next-Region preload contents. All three checks
 passed. The zero standalone preload for Regions 1 and 2 means those loads
 completed during the preceding Region rather than after the Region boundary.
 Region 0 including its cold preload took 332,163 cycles.
+
+## 2026-07-21 Lane And Transition Sweep
+
+The configurable physical-lane experiment kept the 12-lane logical request
+interface and instantiated nine FMA pipelines per PE. On the same Region-0
+image, the exact 12-lane baseline was 137,690 cycles and the nine-lane model
+was 139,430 cycles: +1,740 cycles or +1.264%. Removing three lanes per PE
+removes 507 registered bits per PE and 8,112 bits across 16 PEs, plus 48 FMA
+pipeline instances across the chip. It adds no register or compute instance.
+
+The transition experiment retained one contiguous factor-state store per PE
+and released it after a host-programmed final-factor-commit threshold. The
+threshold uses the descriptor's existing `trigger_node` field. RTL adds one
+11-bit saturating counter per PE (176 registered bits chip-wide), 16 11-bit
+incrementers, and four selected 11-bit comparators. It adds no FMA, divider,
+DMA engine, or descriptor entry. The scheduler unit regression verified that
+the store remains blocked below the programmed commit count and while SPM
+writes are pending.
+
+The 12-lane, four-thread O3 model passed a three-dwell Ramulator run with every
+automatic store and next-Region preload compared word-for-word:
+
+| Region | Previous compute | Previous tail | Previous total | Count-trigger compute | Count-trigger tail | Count-trigger total | Total change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 139,716 | 98,593 | 238,309 | 137,455 | 75,420 | 212,875 | -25,434 (-10.67%) |
+| 1 | 125,103 | 90,885 | 215,988 | 124,537 | 69,580 | 194,117 | -21,871 (-10.13%) |
+| 2 | 114,287 | 82,546 | 196,833 | 114,022 | 63,849 | 177,871 | -18,962 (-9.63%) |
+
+Across the three Regions, total time fell from 651,130 to 584,863 cycles,
+or 10.18%. Transition tail fell from 272,024 to 208,849 cycles, or 23.22%.
+
+The convergence gate is still open. A timed target run completed the first
+0->1->2 sweep with ARE 201.971120539, then the Region-2-to-0 transition needed
+more than the current 512 descriptors in DMA tile 2 and configuration stopped
+at descriptor 513. A functional host-overlay experiment avoids that capacity
+limit but is not equivalent to the DMA migration: Region 1 stopped with PE1
+holding one remote-data context after the NoC became empty. Neither run is a
+convergence PASS. The simulator oracle is healthy and first crosses the 1.7
+threshold at its reported iteration 37 (ARE 1.65039; iteration 36 is 1.71097).
+The manifest must retain `target_runtime_complete=false` until the RTL
+multi-sweep migration path is fixed and reaches the same threshold class.

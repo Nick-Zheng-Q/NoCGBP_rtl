@@ -63,7 +63,7 @@ module region_transition_dma_scheduler #(
 
   localparam logic [1:0] TRIGGER_IMMEDIATE  = 2'd0;
   localparam logic [1:0] TRIGGER_NODE       = 2'd1;
-  localparam logic [1:0] TRIGGER_STORE_DONE = 2'd2;
+  localparam logic [1:0] TRIGGER_FACTOR_PHASE = 2'd2;
   localparam logic [1:0] TRIGGER_REGION     = 2'd3;
   localparam int COUNT_W = $clog2(MAX_DESC + 1);
 
@@ -86,6 +86,7 @@ module region_transition_dma_scheduler #(
   logic [MAX_DESC-1:0] second_seen_r;
   logic [MAX_DESC-1:0] completed_r;
   logic [(1 << TAG_W)-1:0] store_tag_done_r;
+  logic [NUM_PE-1:0][NODE_ID_W-1:0] factor_commit_count_r;
 
   logic [COUNT_W-1:0] desc_count_r;
   logic [COUNT_W-1:0] store_count_r;
@@ -109,8 +110,10 @@ module region_transition_dma_scheduler #(
                          && first_seen_r[scan_idx_r]
                          && (!second_valid_mem[scan_idx_r] || second_seen_r[scan_idx_r])
                          && trigger_pe_writes_idle)
-                     || ((trigger_mem[scan_idx_r] == TRIGGER_STORE_DONE)
-                         && store_tag_done_r[wait_tag_mem[scan_idx_r]])
+                     || ((trigger_mem[scan_idx_r] == TRIGGER_FACTOR_PHASE)
+                         && (factor_commit_count_r[trigger_pe_mem[scan_idx_r]]
+                             >= trigger_node_mem[scan_idx_r])
+                         && trigger_pe_writes_idle)
                      || ((trigger_mem[scan_idx_r] == TRIGGER_REGION)
                          && region_quiescent_i
                          && (is_store_mem[scan_idx_r] || stores_complete));
@@ -150,6 +153,7 @@ module region_transition_dma_scheduler #(
       done_r <= 1'b0;
       error_r <= 1'b0;
       store_tag_done_r <= '0;
+      factor_commit_count_r <= '0;
       first_seen_r <= '0;
       second_seen_r <= '0;
       completed_r <= '0;
@@ -166,6 +170,7 @@ module region_transition_dma_scheduler #(
       done_r <= 1'b0;
       error_r <= 1'b0;
       store_tag_done_r <= '0;
+      factor_commit_count_r <= '0;
       first_seen_r <= '0;
       second_seen_r <= '0;
       completed_r <= '0;
@@ -200,12 +205,20 @@ module region_transition_dma_scheduler #(
         scan_idx_r <= '0;
         error_r <= 1'b0;
         store_tag_done_r <= '0;
+        factor_commit_count_r <= '0;
         first_seen_r <= '0;
         second_seen_r <= '0;
         completed_r <= '0;
       end
 
       if (running_r) begin
+        for (int pe = 0; pe < NUM_PE; pe++) begin
+          if (node_commit_valid_i[pe] && node_commit_final_i[pe]
+              && node_commit_is_factor_i[pe]
+              && (factor_commit_count_r[pe] != {NODE_ID_W{1'b1}})) begin
+            factor_commit_count_r[pe] <= factor_commit_count_r[pe] + NODE_ID_W'(1);
+          end
+        end
         for (int idx = 0; idx < MAX_DESC; idx++) begin
           if ((COUNT_W'(idx) < desc_count_r) && (trigger_mem[idx] == TRIGGER_NODE)) begin
             for (int pe = 0; pe < NUM_PE; pe++) begin

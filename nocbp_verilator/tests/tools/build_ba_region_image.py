@@ -19,7 +19,7 @@ from typing import Any
 import yaml
 import numpy as np
 
-from ba_factor_reference import canonical_blocks
+from ba_factor_reference import canonical_blocks, reprojection, reprojection_jacobian
 from export_gbp_partition_map import tokenize_bal_txt
 from plan_ba_region_image import (
     ADJ_ENTRY_WORDS,
@@ -304,12 +304,23 @@ def build_region(region_id: int, plans: list[Any], artifact: dict[str, Any],
             words[address + 39] = fp32(float(workload["initial_core_damping"]))
             words[address + 40] = fp32(float(workload["initial_core_damping"]))
             words[address + 41] = int(workload["initial_iters_since_relin"])
-            words[address + 42] = 0
+            # The following linpoint, prediction, and Jacobian are generated
+            # from the initial dataset state and are valid immediately.
+            words[address + 42] = 1
             cam = int(obs["camera_var_id"])
             lmk = int(obs["landmark_var_id"]) - int(ba["n_cameras"])
-            words[address + 43:address + 52] = [
-                fp32(value) for value in cameras[cam] + landmarks[lmk]
-            ]
+            initial_state = np.asarray(cameras[cam] + landmarks[lmk], dtype=np.float64)
+            camera_matrix = np.asarray(
+                ((intrinsics[0], 0.0, intrinsics[2]),
+                 (0.0, intrinsics[1], intrinsics[3]),
+                 (0.0, 0.0, 1.0)),
+                dtype=np.float64,
+            )
+            prediction = reprojection(initial_state, camera_matrix)
+            jacobian = reprojection_jacobian(initial_state, camera_matrix)
+            words[address + 43:address + 52] = [fp32(value) for value in initial_state]
+            words[address + 52:address + 54] = [fp32(value) for value in prediction]
+            words[address + 54:address + 72] = [fp32(value) for value in jacobian.reshape(-1)]
 
         factor_state_addr = {
             (fid, direction): physical_state_addr[fid] + (27 if direction else 0)
@@ -467,16 +478,16 @@ def main() -> int:
         raise ValueError("BA target requires HUBER loss")
     if int(region_cfg["k_local"]) != 1:
         raise ValueError("BA target image currently requires k_local=1")
-    if not bool(gbp["relin_damping_smoothing"]):
-        raise ValueError("BA target image requires relin_damping_smoothing=true")
     initial_iters_since_relin = 1
     target_damping = float(gbp["eta_damping"])
     initial_algorithm_damping = (
         0.0 if int(gbp["num_undamped_iters"]) > 0 else target_damping
     )
-    first_used_algorithm_damping = min(
-        target_damping,
-        initial_algorithm_damping + float(gbp["relin_damping_recovery_rate"]),
+    first_used_algorithm_damping = (
+        min(target_damping,
+            initial_algorithm_damping + float(gbp["relin_damping_recovery_rate"]))
+        if bool(gbp["relin_damping_smoothing"])
+        else initial_algorithm_damping
     )
     commit_alpha = float(region_cfg["commit_alpha"])
     initial_core_damping = committed_damping(first_used_algorithm_damping, commit_alpha)

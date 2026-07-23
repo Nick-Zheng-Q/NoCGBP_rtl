@@ -4,7 +4,9 @@
 // wrapper intentionally exposes only the region/bitmap control plane; factor
 // commands, remote pulls, and completion notifications use the PE's normal
 // scheduler and NoC paths.
-module ba_mesh_4x4_region_top (
+module ba_mesh_4x4_region_top #(
+    parameter int PHYSICAL_FMA_LANES_P = 9
+) (
     input  logic clk
   , input  logic rst_n
   , input  logic        bitmap_wr_valid_i
@@ -203,6 +205,7 @@ module ba_mesh_4x4_region_top (
         ,.barrier_dirs_p(barrier_dirs_p)
         ,.ipoly_hashing_p(0)
         ,.explicit_start_only_p(1)
+        ,.physical_fma_lanes_p(PHYSICAL_FMA_LANES_P)
       ) pe (
         .clk_i(clk)
         ,.reset_i(reset_i)

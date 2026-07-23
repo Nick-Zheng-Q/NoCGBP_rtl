@@ -72,15 +72,70 @@ package gbp_op_pkg;
   // ============================================================
   // Helper functions
   // ============================================================
-  function automatic int E(input int d);
-    E = d + d * (d + 1) / 2;
+  // The production datapath only admits dimensions 1, 3, and 6.  Keep the
+  // compact sizes as LUTs so width extension cannot infer generic integer
+  // multiply/divide hardware in address and packing logic.
+  function automatic logic [4:0] E(input logic [2:0] d);
+    case (d)
+      3'd0: E = 5'd0;
+      3'd1: E = 5'd2;
+      3'd2: E = 5'd5;
+      3'd3: E = 5'd9;
+      3'd4: E = 5'd14;
+      3'd5: E = 5'd20;
+      3'd6: E = 5'd27;
+      default: E = 5'd0;
+    endcase
   endfunction
 
-  function automatic int P(input int d);
-    P = d * (d + 1) / 2;
+  function automatic logic [4:0] P(input logic [2:0] d);
+    case (d)
+      3'd0: P = 5'd0;
+      3'd1: P = 5'd1;
+      3'd2: P = 5'd3;
+      3'd3: P = 5'd6;
+      3'd4: P = 5'd10;
+      3'd5: P = 5'd15;
+      3'd6: P = 5'd21;
+      default: P = 5'd0;
+    endcase
   endfunction
 
-  function automatic int dim_to_val(input gbp_dim_e d);
+  function automatic logic [5:0] dim_product(
+      input logic [2:0] lhs,
+      input logic [2:0] rhs
+  );
+    case (lhs)
+      3'd1: dim_product = {3'd0, rhs};
+      3'd3: begin
+        case (rhs)
+          3'd0: dim_product = 6'd0;
+          3'd1: dim_product = 6'd3;
+          3'd2: dim_product = 6'd6;
+          3'd3: dim_product = 6'd9;
+          3'd4: dim_product = 6'd12;
+          3'd5: dim_product = 6'd15;
+          3'd6: dim_product = 6'd18;
+          default: dim_product = 6'd21;
+        endcase
+      end
+      3'd6: begin
+        case (rhs)
+          3'd0: dim_product = 6'd0;
+          3'd1: dim_product = 6'd6;
+          3'd2: dim_product = 6'd12;
+          3'd3: dim_product = 6'd18;
+          3'd4: dim_product = 6'd24;
+          3'd5: dim_product = 6'd30;
+          3'd6: dim_product = 6'd36;
+          default: dim_product = 6'd42;
+        endcase
+      end
+      default: dim_product = 6'd0;
+    endcase
+  endfunction
+
+  function automatic logic [2:0] dim_to_val(input gbp_dim_e d);
     case (d)
       DIM_1: dim_to_val = 1;
       DIM_3: dim_to_val = 3;

@@ -10,6 +10,9 @@
 
 module compute_unit_wrapper
   import gbp_op_pkg::*;
+#(
+    parameter int PHYSICAL_FMA_LANES_P = 9
+)
 (
     input  logic clk_i,
     input  logic reset_i,
@@ -32,6 +35,7 @@ module compute_unit_wrapper
     input  logic [31:0]  cmd_diag_lambda_i,
     input  logic [31:0]  cmd_pivot_eps_i,
     input  logic         cmd_regularize_en_i,
+    input  logic         cmd_omit_belief_residual_i,
     input  logic [8:0]        cmd_operand_desc_valid_i,
     input  logic [9*4-1:0]    cmd_operand_desc_kind_i,
     input  logic [9*32-1:0]   cmd_operand_desc_base_addr_i,
@@ -185,6 +189,7 @@ module compute_unit_wrapper
   logic [GBP_MAX_VAR_DIM*32-1:0]    wbp_bel_mu_flat;
 
   logic wb_pending_r;
+  logic omit_belief_residual_r;
   logic done_hold_valid_r;
   logic [31:0] done_node_id_r, done_factor_id_r, done_residual_r, done_min_pivot_r;
   logic [3:0] done_op_r;
@@ -261,7 +266,9 @@ module compute_unit_wrapper
     end
   end
 
-  gbp_shared_fp_fabric u_shared_fp_fabric (
+  gbp_shared_fp_fabric #(
+      .PHYSICAL_FMA_LANES(PHYSICAL_FMA_LANES_P)
+  ) u_shared_fp_fabric (
       .clk_i(clk_i), .reset_i(reset_i),
       .core_fma_valid_i(core_fma_req_valid),
       .core_fma_op_i(core_fma_req_op), .core_fma_a_i(core_fma_req_a),
@@ -383,7 +390,13 @@ module compute_unit_wrapper
 
   assign wb_valid_o = wbp_wb_valid && wb_pending_r && done_can_accept_w;
   assign wb_addr_o = wbp_addr;
-  assign wb_nwords_o = wbp_nwords;
+  // BA records have no residual slot. A failed solve has no valid mu either,
+  // so stop after eta/Lambda and retain the previous persistent mean.
+  assign wb_nwords_o = omit_belief_residual_r
+                     ? ((wbp_fail || wbp_nan_guard)
+                        ? 16'(E(dim_to_val(cmd_r.dim_i)))
+                        : (wbp_nwords - 16'd1))
+                     : wbp_nwords;
   assign wb_kind_o = wbp_kind;
   assign wb_payload_flat_o = wbp_payload_flat;
   assign wb_fail_o = wbp_fail;
@@ -413,6 +426,7 @@ module compute_unit_wrapper
       desc_idx_r <= '0;
       rd_req_valid_r <= 1'b0;
       wb_pending_r <= 1'b0;
+      omit_belief_residual_r <= 1'b0;
       done_hold_valid_r <= 1'b0;
       done_node_id_r <= '0;
       done_factor_id_r <= '0;
@@ -433,6 +447,7 @@ module compute_unit_wrapper
 
       if (cmd_fire_w) begin
         cmd_r <= cmd_i;
+        omit_belief_residual_r <= cmd_omit_belief_residual_i;
         active_r <= 1'b1;
         cmd_sent_r <= 1'b0;
         desc_done_r <= 1'b0;

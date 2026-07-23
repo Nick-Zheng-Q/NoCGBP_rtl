@@ -151,13 +151,20 @@ module pull_server
   wire [SPM_ADDR_W-1:0] next_state_addr_w = state_addr_for_index(data_cnt_r + 1'b1);
   wire next_word_in_cached_beat_w =
       (next_state_addr_w[SPM_ADDR_W-1:1] == beat_addr_r[SPM_ADDR_W-1:1]);
+  wire prefetch_next_beat_w = (state_r == S_SEND_DATA)
+                           && tx_fetch_resp_ready_i
+                           && (data_cnt_r != state_words_r - 1'b1)
+                           && !next_word_in_cached_beat_w;
 
   // Output assignments
   assign req_ready_o = (state_r == S_IDLE);
 
   // SPM read
-  assign spm_rd_valid_o = (state_r == S_LOOKUP) || (state_r == S_REQ_DATA);
-  assign spm_rd_addr_o  = (state_r == S_LOOKUP) ? header_addr_w : state_addr_w;
+  assign spm_rd_valid_o = (state_r == S_LOOKUP) || (state_r == S_REQ_DATA)
+                       || prefetch_next_beat_w;
+  assign spm_rd_addr_o  = (state_r == S_LOOKUP) ? header_addr_w
+                        : prefetch_next_beat_w ? next_state_addr_w
+                        : state_addr_w;
 
   // TX output
   assign tx_fetch_resp_valid_o           = (state_r == S_SEND_DATA) || (state_r == S_SEND_DONE);
@@ -272,7 +279,9 @@ module pull_server
                            : beat_data_r[DATA_WIDTH-1:0];
             end else begin
               data_cnt_r <= data_cnt_r + 1'b1;
-              state_r <= S_REQ_DATA;
+              // The next-beat request is presented in this accepted send
+              // cycle. Wait for its delayed response before retrying.
+              state_r <= S_WAIT_DATA;
             end
           end
         end

@@ -19,6 +19,7 @@ module gbp_pe
     , barrier_dirs_p
     , ipoly_hashing_p
     , explicit_start_only_p = 0
+    , physical_fma_lanes_p = 9
 
     , localparam x_subcord_width_lp = `BSG_SAFE_CLOG2(num_tiles_x_p)
     , localparam y_subcord_width_lp = `BSG_SAFE_CLOG2(num_tiles_y_p)
@@ -808,7 +809,9 @@ module gbp_pe
   assign rx_fetch_resp_consumer_node_id_mux = rx_fetch_resp_consumer_node_id;
 `endif
 
-  gbp_pe_compute_subsystem u_compute_subsystem (
+  gbp_pe_compute_subsystem #(
+    .PHYSICAL_FMA_LANES_P(physical_fma_lanes_p)
+  ) u_compute_subsystem (
     .clk(clk_i)
     ,.rst_n(rst_n)
     ,.region_clear_i(sys_region_clear_i)
@@ -904,7 +907,7 @@ module gbp_pe
   assign local_affected_node_id  = walker_notif_target_node_id;
 
   // Reset fetch/scoreboard ownership when (and only when) the walker accepts
-  // a completed node.  Scheduler phase completion waits for drain_done.
+  // a completed node. Scheduler phase completion waits for drain_done.
   assign ctrl_reset_valid     = wb_done_valid && walker_done_ready;
   assign ctrl_reset_node_id   = comp_done_node_id;
   assign ctrl_reset_is_factor = comp_done_is_factor;
@@ -918,7 +921,7 @@ module gbp_pe
   //   1: compute rd0 (STATE)
   //   2: compute rd1 (STAGING)
   //   3: compute wr
-  //   4: fetch rd (tied off — pull_server not integrated)
+  //   4: pull_server rd
   //   5: fetch wr
   //   6: reverse_index_lookup (rd)
   //   7: external DMA / loader (rd/wr)
@@ -976,6 +979,11 @@ module gbp_pe
   assign mem_wr_data[3]  = comp_spm_wr_data;
   assign mem_wr_wstrb[3] = comp_spm_wr_wstrb;
 
+  // Compute owns only the write client.  Tie its unused read request off so
+  // the memory arbiter never observes an X-valued client request.
+  assign mem_rd_valid[3] = 1'b0;
+  assign mem_rd_addr[3]  = '0;
+
   // Client 4: pull_server (STATE read for serving remote fetches)
   assign mem_rd_valid[4] = ps_spm_rd_valid;
   assign ps_spm_rd_ready = mem_rd_ready[4];
@@ -984,6 +992,11 @@ module gbp_pe
 
   // Fetch subsystem read port unused (pull_server handles local STATE reads)
   assign fetch_spm_rd_ready = 1'b0;
+  assign fetch_spm_rd_data  = '0;
+
+  // Fetch owns only the write client.
+  assign mem_rd_valid[5] = 1'b0;
+  assign mem_rd_addr[5]  = '0;
 
   assign mem_wr_valid[5] = fetch_spm_wr_valid;
   assign fetch_spm_wr_ready = mem_wr_ready[5];
@@ -1005,6 +1018,24 @@ module gbp_pe
   assign mem_wr_addr[6]  = '0;
   assign mem_wr_data[6]  = '0;
   assign mem_wr_wstrb[6] = '0;
+
+  // Control and compute-read clients do not issue writes.
+  assign mem_wr_valid[0] = 1'b0;
+  assign mem_wr_addr[0]  = '0;
+  assign mem_wr_data[0]  = '0;
+  assign mem_wr_wstrb[0] = '0;
+  assign mem_wr_valid[1] = 1'b0;
+  assign mem_wr_addr[1]  = '0;
+  assign mem_wr_data[1]  = '0;
+  assign mem_wr_wstrb[1] = '0;
+  assign mem_wr_valid[2] = 1'b0;
+  assign mem_wr_addr[2]  = '0;
+  assign mem_wr_data[2]  = '0;
+  assign mem_wr_wstrb[2] = '0;
+  assign mem_wr_valid[4] = 1'b0;
+  assign mem_wr_addr[4]  = '0;
+  assign mem_wr_data[4]  = '0;
+  assign mem_wr_wstrb[4] = '0;
 
   // Client 8: completed-node walker rereads the header and one adjacency
   // entry at a time.  It is intentionally separate from the control reader

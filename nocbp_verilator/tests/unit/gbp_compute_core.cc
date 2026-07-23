@@ -23,6 +23,17 @@ struct CoreProfile {
   uint64_t acc_state[8] = {0};
   uint64_t brb_state[16] = {0};
   uint64_t ldlt_state[16] = {0};
+  uint64_t ldlt_wait[16] = {0};
+  uint64_t ldlt_uop[64] = {0};
+  uint64_t ldlt_solve_state[16] = {0};
+  uint64_t ldlt_recip_pending = 0;
+  uint64_t ldlt_wait_done = 0;
+  uint64_t ldlt_fma_issue_cycles = 0;
+  uint64_t ldlt_fma_lane_issues = 0;
+  uint64_t ldlt_div_issue_cycles = 0;
+  uint64_t ldlt_fma_wait_exclusive = 0;
+  uint64_t ldlt_div_wait_exclusive = 0;
+  uint64_t ldlt_control_exclusive = 0;
 };
 static CoreProfile g_prof;
 
@@ -38,10 +49,30 @@ static void profile_sample(Vgbp_compute_core_top* d) {
   g_prof.core_state[r->gbp_compute_core_top__DOT__u_core__DOT__state_r & 15]++;
   g_prof.cav_state[r->gbp_compute_core_top__DOT__u_core__DOT__u_cav__DOT__state_r & 15]++;
   g_prof.schur_state[r->gbp_compute_core_top__DOT__u_core__DOT__u_schur__DOT__state_r & 31]++;
-  g_prof.damp_state[r->gbp_compute_core_top__DOT__u_core__DOT__u_damp__DOT__state_r & 15]++;
   g_prof.acc_state[r->gbp_compute_core_top__DOT__u_core__DOT__u_acc__DOT__state_r & 7]++;
   g_prof.brb_state[r->gbp_compute_core_top__DOT__u_core__DOT__u_brb__DOT__state_r & 15]++;
   g_prof.ldlt_state[r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__state_r & 15]++;
+  const unsigned core_state = r->gbp_compute_core_top__DOT__u_core__DOT__state_r & 15;
+  if (core_state == 5 || core_state == 11) {
+    g_prof.ldlt_solve_state[r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__state_r & 15]++;
+    g_prof.ldlt_wait[r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__wait_kind_r & 15]++;
+    g_prof.ldlt_uop[r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__uop_r & 63]++;
+    g_prof.ldlt_recip_pending += r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__recip_pending_r;
+    g_prof.ldlt_wait_done += r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__fpu_wait_done;
+    const unsigned fma_issues = __builtin_popcount(
+        unsigned(r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__fma_v_i));
+    g_prof.ldlt_fma_issue_cycles += fma_issues != 0;
+    g_prof.ldlt_fma_lane_issues += fma_issues;
+    g_prof.ldlt_div_issue_cycles += r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__div_in_valid;
+    const unsigned wait_kind = r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__wait_kind_r & 15;
+    const bool recip_pending = r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__recip_pending_r;
+    if (wait_kind == 12)
+      g_prof.ldlt_fma_wait_exclusive++;
+    else if (recip_pending)
+      g_prof.ldlt_div_wait_exclusive++;
+    else
+      g_prof.ldlt_control_exclusive++;
+  }
 }
 static void profile_print(const char* name) {
   std::printf("  PERF %s total_cycles=%llu\n", name, (unsigned long long)g_prof.cycles);
@@ -55,6 +86,33 @@ static void profile_print(const char* name) {
     (unsigned long long)(g_prof.core_state[9]),
     (unsigned long long)(g_prof.core_state[12]),
     (unsigned long long)(g_prof.core_state[5] + g_prof.core_state[11]));
+  std::printf("    ldlt wait_none=%llu add=%llu mul=%llu div=%llu vec_add=%llu vec_mul=%llu d_mul=%llu d_add=%llu lcol_add=%llu lcol_mul=%llu reg_add=%llu div_ld_mul=%llu fma=%llu wait_done=%llu recip_pending=%llu\n",
+    (unsigned long long)g_prof.ldlt_wait[0], (unsigned long long)g_prof.ldlt_wait[1],
+    (unsigned long long)g_prof.ldlt_wait[2], (unsigned long long)g_prof.ldlt_wait[3],
+    (unsigned long long)g_prof.ldlt_wait[4], (unsigned long long)g_prof.ldlt_wait[5],
+    (unsigned long long)g_prof.ldlt_wait[6], (unsigned long long)g_prof.ldlt_wait[7],
+    (unsigned long long)g_prof.ldlt_wait[8], (unsigned long long)g_prof.ldlt_wait[9],
+    (unsigned long long)g_prof.ldlt_wait[10], (unsigned long long)g_prof.ldlt_wait[11],
+    (unsigned long long)g_prof.ldlt_wait[12], (unsigned long long)g_prof.ldlt_wait_done,
+    (unsigned long long)g_prof.ldlt_recip_pending);
+  std::printf("    ldlt states idle=%llu load_a=%llu load_b=%llu regularize=%llu factor=%llu forward=%llu diag=%llu backward=%llu pack=%llu done=%llu fma_issue_cycles=%llu fma_lane_issues=%llu div_issue_cycles=%llu\n",
+    (unsigned long long)g_prof.ldlt_solve_state[0], (unsigned long long)g_prof.ldlt_solve_state[1],
+    (unsigned long long)g_prof.ldlt_solve_state[2], (unsigned long long)g_prof.ldlt_solve_state[3],
+    (unsigned long long)g_prof.ldlt_solve_state[4], (unsigned long long)g_prof.ldlt_solve_state[5],
+    (unsigned long long)g_prof.ldlt_solve_state[6], (unsigned long long)g_prof.ldlt_solve_state[7],
+    (unsigned long long)g_prof.ldlt_solve_state[8], (unsigned long long)g_prof.ldlt_solve_state[9],
+    (unsigned long long)g_prof.ldlt_fma_issue_cycles, (unsigned long long)g_prof.ldlt_fma_lane_issues,
+    (unsigned long long)g_prof.ldlt_div_issue_cycles);
+  std::printf("    ldlt uops");
+  for (int i = 0; i < 64; ++i) {
+    if (g_prof.ldlt_uop[i] != 0)
+      std::printf(" %d:%llu", i, (unsigned long long)g_prof.ldlt_uop[i]);
+  }
+  std::printf("\n");
+  std::printf("    ldlt exclusive fma_wait=%llu div_wait=%llu control_or_transition=%llu\n",
+    (unsigned long long)g_prof.ldlt_fma_wait_exclusive,
+    (unsigned long long)g_prof.ldlt_div_wait_exclusive,
+    (unsigned long long)g_prof.ldlt_control_exclusive);
 }
 
 
@@ -804,8 +862,10 @@ static void test_belief_degree_mismatch(Vgbp_compute_core_top* d) {
 // operand window, cavity solve, Schur, and damping path.  The cross block is
 // rectangular (not merely a symmetric 3x3/6x6 compatibility case).
 static void test_msg_ba_asymmetric(Vgbp_compute_core_top* d, int dim_i, int dim_o,
-                                   int direction, uint32_t op_id) {
-  std::printf("\n=== OP_MSG_F2V BA %d->%d ===\n", dim_i, dim_o);
+                                   int direction, uint32_t op_id,
+                                   bool force_negative_finite = false) {
+  std::printf("\n=== OP_MSG_F2V BA %d->%d%s ===\n", dim_i, dim_o,
+              force_negative_finite ? " finite negative Schur" : "");
   reset(d);
   d->rsp_ready_i = 0;
   profile_start();
@@ -823,6 +883,12 @@ static void test_msg_ba_asymmetric(Vgbp_compute_core_top* d, int dim_i, int dim_
   std::vector<uint32_t> stat;
   for (int i = 0; i < dim_i; ++i) stat.push_back(f2u(i == 0 ? 1.0f : 0.0f));
   auto target_i = packed_identity(dim_i);
+  if (force_negative_finite) {
+    for (auto& value : target_i) value = f2u(0.0f);
+    const int diagonal_index[6] = {0, 6, 11, 15, 18, 20};
+    for (int row = 0; row < dim_i; ++row)
+      target_i[diagonal_index[row]] = f2u(0.1f);
+  }
   stat.insert(stat.end(), target_i.begin(), target_i.end());
   for (int row = 0; row < dim_i; ++row)
     for (int col = 0; col < dim_o; ++col)
@@ -849,9 +915,17 @@ static void test_msg_ba_asymmetric(Vgbp_compute_core_top* d, int dim_i, int dim_
   check(d->rsp_stream_error_o == 0, "BA asymmetric: stream_error=0");
   check(d->rsp_msg_dim_o == (dim_i == 6 ? DIM_6 : DIM_3), "BA asymmetric: produced dim");
   for (int i = 0; i < dim_i; ++i) {
-    float expected = i == 0 ? 0.5f : (i < dim_o ? -0.5f * float(i + 1) : 0.0f);
+    float expected = force_negative_finite
+                   ? 0.0f
+                   : i == 0 ? 0.5f : (i < dim_o ? -0.5f * float(i + 1) : 0.0f);
     float actual = u2f(d->rsp_msg_eta_flat_o[i]);
     check(std::fabs(actual - expected) < 0.08f, "BA asymmetric: Schur eta");
+  }
+  if (force_negative_finite) {
+    const int packed = dim_i * (dim_i + 1) / 2;
+    for (int i = 0; i < packed; ++i)
+      check(d->rsp_msg_L_flat_o[i] == f2u(0.0f),
+            "BA finite negative Schur: message dropped");
   }
   consume_rsp(d);
 }
@@ -880,6 +954,7 @@ int run_test(int argc, char** argv) {
   test_belief_degree_mismatch(dut);
   test_msg_ba_asymmetric(dut, 6, 3, 0, 0xBA63);
   test_msg_ba_asymmetric(dut, 3, 6, 1, 0xBA36);
+  test_msg_ba_asymmetric(dut, 6, 3, 0, 0xBA64, true);
 
   std::printf("\n========================================\n");
   std::printf("Test Summary: %d tests, %d errors\n", test_count, error_count);

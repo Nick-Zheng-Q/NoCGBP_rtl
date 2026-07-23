@@ -18,6 +18,7 @@ def resolve_sim_src() -> Path:
     candidates = [
         ROOT / "nocbp_simulator",
         ROOT / "../simulator/src",
+        ROOT / "../NoCBP/src",
     ]
     for candidate in candidates:
         if (candidate / "gbp" / "BAFactorGraph.cpp").is_file():
@@ -158,11 +159,12 @@ def resolve_ba_dataset(dataset_arg: str) -> Path:
         allowed_fallbacks = [
             (ROOT / "../simulator/data/fr1desk_small.txt").resolve(),
             (ROOT / "../algorithm/data/fr1desk_small.txt").resolve(),
+            (ROOT / "../backup/gbp/data/fr1desk_vsmall.txt").resolve(),
         ]
         if resolved not in allowed_fallbacks:
             raise ValueError(
-                "BA local dataset fallback only allows ../simulator/data/fr1desk_small.txt "
-                f"or ../algorithm/data/fr1desk_small.txt; got '{dataset_arg}'"
+                "BA local dataset fallback is not an approved BA dataset; "
+                f"got '{dataset_arg}'"
             )
     if not resolved.is_file():
         raise FileNotFoundError(f"BA dataset file not found: {resolved}")
@@ -804,8 +806,13 @@ def export_partition(
         },
     }
     if contract.workload == BA_WORKLOAD_TOKEN:
+        dataset_path_obj = Path(dataset_path).resolve()
+        try:
+            artifact_dataset_path = str(dataset_path_obj.relative_to(ROOT.resolve()))
+        except ValueError:
+            artifact_dataset_path = str(dataset_path_obj)
         artifact["dataset"] = {
-            "path": BA_DATASET_REL_PATH,
+            "path": artifact_dataset_path,
             "sha256": file_sha256(Path(dataset_path)),
         }
     return artifact

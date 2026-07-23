@@ -604,8 +604,11 @@ module gbp_pe_control_subsystem
   // entries.  The scoreboard uses adj_last_i to know that all dependencies for
   // the selected node have been seen; if only remote entries are sent, a node
   // whose final adjacency is local can wait forever with pending count zero.
+  assign scan_stream_allowed_w = !stream_cmd_active_r
+                              || (scan_ctx_idx_r == cmd_ctx_idx_r);
   assign ms_adj_ready = (lr_state_r == S_PASS)
                      && scan_ctx_valid_r
+                     && scan_stream_allowed_w
                      && adj_ready_i;
 
   function automatic logic [SPM_ADDR_W-1:0] compact_words_for_dof(input logic [DOF_W-1:0] dof);
@@ -616,9 +619,26 @@ module gbp_pe_control_subsystem
     endcase
   endfunction
 
+  function automatic logic [SPM_ADDR_W-1:0] msg_slot_offset(
+    input logic [ADJ_COUNT_W-1:0] slot,
+    input logic [DOF_W-1:0] dof
+  );
+    logic [SPM_ADDR_W-1:0] slot_w;
+    begin
+      slot_w = SPM_ADDR_W'(slot);
+      case (dof)
+        4'd6: msg_slot_offset = (slot_w << 4) + (slot_w << 3)
+                              + (slot_w << 1) + slot_w;
+        4'd3: msg_slot_offset = (slot_w << 3) + slot_w;
+        default: msg_slot_offset = slot_w << 1;
+      endcase
+    end
+  endfunction
+
   // Adjacency output to fetch subsystem: every entry is sent so the scoreboard
   // sees adj_last_i.  Only remote entries allocate a fetch/staging address.
-  assign adj_valid_o       = ms_adj_valid && scan_ctx_valid_r;
+  assign adj_valid_o       = ms_adj_valid && scan_ctx_valid_r
+                           && scan_stream_allowed_w;
   assign adj_neighbor_id_o = ms_adj_neighbor_id;
   assign adj_neighbor_x_o  = ms_adj_neighbor_x;
   assign adj_neighbor_y_o  = ms_adj_neighbor_y;
@@ -649,7 +669,7 @@ module gbp_pe_control_subsystem
     ? lr_hdr_data_r[HDR_STATE_BASE_LSB +: SPM_ADDR_W]
       + compact_words_for_dof(lr_neighbor_dof_r)
     : lr_hdr_data_r[HDR_STATE_BASE_LSB +: SPM_ADDR_W]
-      + (SPM_ADDR_W'(lr_msg_slot_r) * compact_words_for_dof(lr_neighbor_dof_r));
+      + msg_slot_offset(lr_msg_slot_r, lr_neighbor_dof_r);
 
   logic [CTX_IDX_W-1:0] cmd_pick_idx;
   logic                 cmd_pick_found;
@@ -668,42 +688,65 @@ module gbp_pe_control_subsystem
   logic                 stream_msg_valid_r;
   logic [SPM_ADDR_W-1:0] stream_msg_base_r;
   logic [15:0]          stream_msg_nbeats_r;
+  logic                 stream_cmd_active_r;
+  logic [ADJ_COUNT_W-1:0] stream_descriptor_count_r;
   logic                 last_ba_cmd_valid_r;
   logic [NODE_ID_W-1:0] last_ba_cmd_node_id_r;
+  logic                 remote_stream_ctx_owned;
   logic                 remote_stream_ctx_active;
+  logic                 scan_stream_allowed_w;
   wire                  lr_stream_cmd_start_w;
   wire                  cmd_load_w;
   wire                  cmd_fire_w = cmd_valid_r && cmd_ready_i;
 
   logic context_any_valid;
+  logic remote_message_ctx_found;
+  logic [CTX_IDX_W-1:0] remote_message_ctx_idx;
   logic remote_stream_ctx_found;
   logic [CTX_IDX_W-1:0] remote_stream_ctx_idx;
   wire stream_msg_fire_w = stream_msg_valid_r && stream_msg_ready_i;
   wire local_stream_enqueue_w = (lr_state_r == S_PARSE_HDR)
                               && ctx_valid_r[lr_ctx_idx_r]
+                              && stream_cmd_active_r
+                              && (lr_ctx_idx_r == cmd_ctx_idx_r)
+                              && (stream_descriptor_count_r < cmd_adj_count_r)
                               && ctx_stream_messages_r[lr_ctx_idx_r]
                               && ctx_in_compute_r[lr_ctx_idx_r]
                               && !stream_msg_valid_r;
 
   always_comb begin
+    remote_message_ctx_found = 1'b0;
+    remote_message_ctx_idx = '0;
     remote_stream_ctx_found = 1'b0;
     remote_stream_ctx_idx = '0;
     for (int i = 0; i < CTX_DEPTH; i++) begin
-      if (!remote_stream_ctx_found && ctx_valid_r[i]
-          && ctx_stream_messages_r[i]
+      if (!remote_message_ctx_found && ctx_valid_r[i]
           && (ctx_node_id_r[i] == remote_message_consumer_node_id_i)) begin
-        remote_stream_ctx_found = 1'b1;
-        remote_stream_ctx_idx = CTX_IDX_W'(i);
+        remote_message_ctx_found = 1'b1;
+        remote_message_ctx_idx = CTX_IDX_W'(i);
       end
     end
-    remote_stream_ctx_active = remote_stream_ctx_found
-                             && ctx_in_compute_r[remote_stream_ctx_idx];
+    remote_stream_ctx_found = remote_message_ctx_found
+                            && ctx_stream_messages_r[remote_message_ctx_idx];
+    remote_stream_ctx_idx = remote_message_ctx_idx;
+    remote_stream_ctx_owned = remote_stream_ctx_found
+                            && ctx_in_compute_r[remote_stream_ctx_idx]
+                            && stream_cmd_active_r
+                            && (remote_stream_ctx_idx == cmd_ctx_idx_r);
+    remote_stream_ctx_active = remote_stream_ctx_owned
+                             && (stream_descriptor_count_r < cmd_adj_count_r);
   end
 
-  assign remote_message_ready_o = !remote_stream_ctx_found
+  assign remote_message_ready_o = !remote_message_ctx_found
+                               || (remote_message_ctx_found
+                                   && ctx_meta_done_r[remote_message_ctx_idx]
+                                   && !ctx_stream_messages_r[remote_message_ctx_idx])
                                || (remote_stream_ctx_active
                                    && !stream_msg_valid_r
-                                   && !local_stream_enqueue_w);
+                                   && !local_stream_enqueue_w)
+                               || (remote_stream_ctx_owned
+                                   && (stream_descriptor_count_r
+                                       >= cmd_adj_count_r));
   always_comb begin
     context_any_valid = scan_ctx_valid_r || cmd_valid_r || (lr_state_r != S_PASS) || range_active_r;
     for (int i = 0; i < CTX_DEPTH; i++) begin
@@ -766,7 +809,9 @@ module gbp_pe_control_subsystem
                                && (cmd_pick_idx == lr_ctx_idx_r)
                                && ctx_stream_messages_r[lr_ctx_idx_r]
                                && !ctx_in_compute_r[lr_ctx_idx_r];
-  assign cmd_load_w = !cmd_valid_r && cmd_pick_found
+  // A streaming command continues to use cmd_ctx_idx_r/cmd_adj_count_r after
+  // its command handshake. Keep those registers owned until writeback.
+  assign cmd_load_w = !cmd_valid_r && !stream_cmd_active_r && cmd_pick_found
                     && ((lr_state_r == S_PASS) || lr_stream_cmd_start_w);
 
   always_ff @(posedge clk) begin
@@ -797,6 +842,8 @@ module gbp_pe_control_subsystem
       stream_msg_valid_r <= 1'b0;
       stream_msg_base_r <= '0;
       stream_msg_nbeats_r <= '0;
+      stream_cmd_active_r <= 1'b0;
+      stream_descriptor_count_r <= '0;
       last_ba_cmd_valid_r <= 1'b0;
       last_ba_cmd_node_id_r <= '0;
     end else begin
@@ -813,6 +860,7 @@ module gbp_pe_control_subsystem
 
       if (stream_msg_fire_w) begin
         stream_msg_valid_r <= 1'b0;
+        stream_descriptor_count_r <= stream_descriptor_count_r + 1'b1;
       end
       if (remote_message_valid_i && remote_message_ready_o && remote_stream_ctx_active) begin
         stream_msg_valid_r <= 1'b1;
@@ -905,7 +953,14 @@ module gbp_pe_control_subsystem
         cmd_stream_messages_r <= ctx_stream_messages_r[cmd_pick_idx];
       end
 
+      if (cmd_fire_w && cmd_stream_messages_r) begin
+        stream_cmd_active_r <= 1'b1;
+        stream_descriptor_count_r <= '0;
+      end
+
       if (reset_valid_i) begin
+        if (stream_cmd_active_r && (reset_node_id_i == cmd_node_id_r))
+          stream_cmd_active_r <= 1'b0;
         for (int i = 0; i < CTX_DEPTH; i++) begin
           if (ctx_valid_r[i] && ctx_node_id_r[i] == reset_node_id_i) begin
             ctx_valid_r[i] <= 1'b0;
@@ -1057,7 +1112,10 @@ module gbp_pe_control_subsystem
           if (ctx_stream_messages_r[lr_ctx_idx_r]) begin
             if (!ctx_valid_r[lr_ctx_idx_r]) begin
               lr_state_r <= S_PASS;
-            end else if (ctx_in_compute_r[lr_ctx_idx_r] && !stream_msg_valid_r) begin
+            end else if (ctx_in_compute_r[lr_ctx_idx_r]
+                         && stream_cmd_active_r
+                         && (lr_ctx_idx_r == cmd_ctx_idx_r)
+                         && !stream_msg_valid_r) begin
               lr_state_r <= S_PASS;
             end
           end else if (!READ_LOCAL_STATE_STREAM ||
