@@ -49,6 +49,14 @@ module ldlt_solve_core
     output fp32_t shared_fma_c_o [8],
     input logic [7:0] shared_fma_valid_i,
     input fp32_t shared_fma_z_i [8],
+    output logic [7:0] shared_aux_fma_valid_o,
+    input logic [7:0] shared_aux_fma_ready_i,
+    output logic [2:0] shared_aux_fma_op_o [8],
+    output fp32_t shared_aux_fma_a_o [8],
+    output fp32_t shared_aux_fma_b_o [8],
+    output fp32_t shared_aux_fma_c_o [8],
+    input logic [7:0] shared_aux_fma_valid_i,
+    input fp32_t shared_aux_fma_z_i [8],
     output logic shared_div_valid_o,
     input logic shared_div_ready_i,
     output fp32_t shared_div_a_o,
@@ -215,7 +223,10 @@ module ldlt_solve_core
   fp32_t fwd_acc_r[GBP_MAX_RHS];
   logic [2:0] fwd_next_row_r, fwd_ready_row_r, fwd_j_r;
   logic fwd_busy_r, fwd_wait_r;
-  logic fma_owner_fwd_0_r, fma_owner_fwd_1_r;
+  logic fma_owner_fwd_0_r, fma_owner_fwd_1_r, fma_owner_fwd_2_r;
+  logic fma_owner_fwd_rsp;
+  assign fma_owner_fwd_rsp = EXTERNAL_SHARED_ARITH_P
+                           ? fma_owner_fwd_2_r : fma_owner_fwd_1_r;
   logic fma_issue_forward, fwd_rsp_done;
 
 
@@ -227,53 +238,12 @@ module ldlt_solve_core
   logic add_sub_i;
   logic add_yumi;
 
-  bsg_fpu_add_sub #(
-      .e_p(FP_E),
-      .m_p(FP_M)
-  ) u_add (
-      .clk_i(clk_i),
-      .reset_i(reset_i),
-      .en_i(1'b1),
-      .v_i(add_v_i),
-      .a_i(add_a_i),
-      .b_i(add_b_i),
-      .sub_i(add_sub_i),
-      .ready_and_o(add_ready),
-      .v_o(add_v_o),
-      .z_o(add_z_o),
-      .unimplemented_o(),
-      .invalid_o(),
-      .overflow_o(),
-      .underflow_o(),
-      .yumi_i(add_yumi)
-  );
-
   // ----------------------------------------------------------
   // FP mul unit
   // ----------------------------------------------------------
   logic mul_v_i, mul_ready, mul_v_o;
   fp32_t mul_a_i, mul_b_i, mul_z_o;
   logic mul_yumi;
-
-  bsg_fpu_mul #(
-      .e_p(FP_E),
-      .m_p(FP_M)
-  ) u_mul (
-      .clk_i(clk_i),
-      .reset_i(reset_i),
-      .en_i(1'b1),
-      .v_i(mul_v_i),
-      .a_i(mul_a_i),
-      .b_i(mul_b_i),
-      .ready_and_o(mul_ready),
-      .v_o(mul_v_o),
-      .z_o(mul_z_o),
-      .unimplemented_o(),
-      .invalid_o(),
-      .overflow_o(),
-      .underflow_o(),
-      .yumi_i(mul_yumi)
-  );
 
   // ----------------------------------------------------------
   // RHS-parallel FP units
@@ -315,48 +285,92 @@ module ldlt_solve_core
   fp32_t                   fma_z_o[SOLVE_LANES];
   logic                    fma_done_all;
 
-  for (genvar rhs_lane = 0; rhs_lane < GBP_MAX_RHS; rhs_lane++) begin : gen_rhs_fpu
-    bsg_fpu_add_sub #(
-        .e_p(FP_E),
-        .m_p(FP_M)
-    ) u_add_vec (
-        .clk_i(clk_i),
-        .reset_i(reset_i),
-        .en_i(1'b1),
-        .v_i(add_vec_v_i[rhs_lane]),
-        .a_i(add_vec_a_i[rhs_lane]),
-        .b_i(add_vec_b_i[rhs_lane]),
-        .sub_i(add_vec_sub_i[rhs_lane]),
-        .ready_and_o(add_vec_ready[rhs_lane]),
-        .v_o(add_vec_v_o[rhs_lane]),
-        .z_o(add_vec_z_o[rhs_lane]),
-        .unimplemented_o(),
-        .invalid_o(),
-        .overflow_o(),
-        .underflow_o(),
-        .yumi_i(add_vec_yumi[rhs_lane])
-    );
-
-    bsg_fpu_mul #(
-        .e_p(FP_E),
-        .m_p(FP_M)
-    ) u_mul_vec (
-        .clk_i(clk_i),
-        .reset_i(reset_i),
-        .en_i(1'b1),
-        .v_i(mul_vec_v_i[rhs_lane]),
-        .a_i(mul_vec_a_i[rhs_lane]),
-        .b_i(mul_vec_b_i[rhs_lane]),
-        .ready_and_o(mul_vec_ready[rhs_lane]),
-        .v_o(mul_vec_v_o[rhs_lane]),
-        .z_o(mul_vec_z_o[rhs_lane]),
-        .unimplemented_o(),
-        .invalid_o(),
-        .overflow_o(),
-        .underflow_o(),
-        .yumi_i(mul_vec_yumi[rhs_lane])
-    );
+  always_comb begin
+    shared_aux_fma_valid_o = '0;
+    for (int lane = 0; lane < SOLVE_LANES; lane++) begin
+      shared_aux_fma_op_o[lane] = 3'b000;
+      shared_aux_fma_a_o[lane] = '0;
+      shared_aux_fma_b_o[lane] = '0;
+      shared_aux_fma_c_o[lane] = '0;
+      if (EXTERNAL_SHARED_ARITH_P) begin
+        if ((lane == 0) && add_v_i) begin
+          shared_aux_fma_valid_o[lane] = 1'b1;
+          shared_aux_fma_op_o[lane] = add_sub_i ? 3'b010 : 3'b000;
+          shared_aux_fma_a_o[lane] = 32'h3f80_0000;
+          shared_aux_fma_b_o[lane] = add_sub_i ? add_b_i : add_a_i;
+          shared_aux_fma_c_o[lane] = add_sub_i ? add_a_i : add_b_i;
+        end else if ((lane == 0) && mul_v_i) begin
+          shared_aux_fma_valid_o[lane] = 1'b1;
+          shared_aux_fma_a_o[lane] = mul_a_i;
+          shared_aux_fma_b_o[lane] = mul_b_i;
+        end else if ((lane < GBP_MAX_RHS) && add_vec_v_i[lane]) begin
+          shared_aux_fma_valid_o[lane] = 1'b1;
+          shared_aux_fma_op_o[lane] = add_vec_sub_i[lane] ? 3'b010 : 3'b000;
+          shared_aux_fma_a_o[lane] = 32'h3f80_0000;
+          shared_aux_fma_b_o[lane] =
+              add_vec_sub_i[lane] ? add_vec_b_i[lane] : add_vec_a_i[lane];
+          shared_aux_fma_c_o[lane] =
+              add_vec_sub_i[lane] ? add_vec_a_i[lane] : add_vec_b_i[lane];
+        end else if ((lane < GBP_MAX_RHS) && mul_vec_v_i[lane]) begin
+          shared_aux_fma_valid_o[lane] = 1'b1;
+          shared_aux_fma_a_o[lane] = mul_vec_a_i[lane];
+          shared_aux_fma_b_o[lane] = mul_vec_b_i[lane];
+        end
+      end
+    end
   end
+
+  generate
+    if (EXTERNAL_SHARED_ARITH_P) begin : gen_shared_add_mul
+      assign add_ready = shared_aux_fma_ready_i[0];
+      assign add_v_o = shared_aux_fma_valid_i[0];
+      assign add_z_o = shared_aux_fma_z_i[0];
+      assign mul_ready = shared_aux_fma_ready_i[0];
+      assign mul_v_o = shared_aux_fma_valid_i[0];
+      assign mul_z_o = shared_aux_fma_z_i[0];
+      for (genvar rhs_lane = 0; rhs_lane < GBP_MAX_RHS; rhs_lane++) begin : gen_shared_rhs
+        assign add_vec_ready[rhs_lane] = shared_aux_fma_ready_i[rhs_lane];
+        assign add_vec_v_o[rhs_lane] = shared_aux_fma_valid_i[rhs_lane];
+        assign add_vec_z_o[rhs_lane] = shared_aux_fma_z_i[rhs_lane];
+        assign mul_vec_ready[rhs_lane] = shared_aux_fma_ready_i[rhs_lane];
+        assign mul_vec_v_o[rhs_lane] = shared_aux_fma_valid_i[rhs_lane];
+        assign mul_vec_z_o[rhs_lane] = shared_aux_fma_z_i[rhs_lane];
+      end
+    end else begin : gen_local_add_mul
+      bsg_fpu_add_sub #(.e_p(FP_E), .m_p(FP_M)) u_add (
+        .clk_i(clk_i), .reset_i(reset_i), .en_i(1'b1),
+        .v_i(add_v_i), .a_i(add_a_i), .b_i(add_b_i), .sub_i(add_sub_i),
+        .ready_and_o(add_ready), .v_o(add_v_o), .z_o(add_z_o),
+        .unimplemented_o(), .invalid_o(), .overflow_o(), .underflow_o(),
+        .yumi_i(add_yumi)
+      );
+      bsg_fpu_mul #(.e_p(FP_E), .m_p(FP_M)) u_mul (
+        .clk_i(clk_i), .reset_i(reset_i), .en_i(1'b1),
+        .v_i(mul_v_i), .a_i(mul_a_i), .b_i(mul_b_i),
+        .ready_and_o(mul_ready), .v_o(mul_v_o), .z_o(mul_z_o),
+        .unimplemented_o(), .invalid_o(), .overflow_o(), .underflow_o(),
+        .yumi_i(mul_yumi)
+      );
+      for (genvar rhs_lane = 0; rhs_lane < GBP_MAX_RHS; rhs_lane++) begin : gen_rhs_fpu
+        bsg_fpu_add_sub #(.e_p(FP_E), .m_p(FP_M)) u_add_vec (
+          .clk_i(clk_i), .reset_i(reset_i), .en_i(1'b1),
+          .v_i(add_vec_v_i[rhs_lane]), .a_i(add_vec_a_i[rhs_lane]),
+          .b_i(add_vec_b_i[rhs_lane]), .sub_i(add_vec_sub_i[rhs_lane]),
+          .ready_and_o(add_vec_ready[rhs_lane]), .v_o(add_vec_v_o[rhs_lane]),
+          .z_o(add_vec_z_o[rhs_lane]), .unimplemented_o(), .invalid_o(),
+          .overflow_o(), .underflow_o(), .yumi_i(add_vec_yumi[rhs_lane])
+        );
+        bsg_fpu_mul #(.e_p(FP_E), .m_p(FP_M)) u_mul_vec (
+          .clk_i(clk_i), .reset_i(reset_i), .en_i(1'b1),
+          .v_i(mul_vec_v_i[rhs_lane]), .a_i(mul_vec_a_i[rhs_lane]),
+          .b_i(mul_vec_b_i[rhs_lane]), .ready_and_o(mul_vec_ready[rhs_lane]),
+          .v_o(mul_vec_v_o[rhs_lane]), .z_o(mul_vec_z_o[rhs_lane]),
+          .unimplemented_o(), .invalid_o(), .overflow_o(), .underflow_o(),
+          .yumi_i(mul_vec_yumi[rhs_lane])
+        );
+      end
+    end
+  endgenerate
 
 
   always_comb begin
@@ -479,10 +493,10 @@ module ldlt_solve_core
     d_add_ready_all    = 1'b1;
     d_add_done_all     = 1'b1;
     fma_done_all        = 1'b1;
-    fwd_rsp_done        = fma_owner_fwd_1_r;
+    fwd_rsp_done        = fma_owner_fwd_rsp;
     for (int ll = 0; ll < SOLVE_LANES; ll++) begin
       if (fma_active_r[ll])
-        fma_done_all &= fma_v_o[ll] && !fma_owner_fwd_1_r;
+        fma_done_all &= fma_v_o[ll] && !fma_owner_fwd_rsp;
       if (ll < req_nrhs_i)
         fwd_rsp_done &= fma_v_o[ll];
     end
@@ -1031,6 +1045,7 @@ module ldlt_solve_core
       fwd_wait_r        <= 1'b0;
       fma_owner_fwd_0_r <= 1'b0;
       fma_owner_fwd_1_r <= 1'b0;
+      fma_owner_fwd_2_r <= 1'b0;
       recip_pending_r  <= 1'b0;
       recip_k_r        <= '0;
       invD_valid_r     <= '0;
@@ -1045,6 +1060,7 @@ module ldlt_solve_core
 
       fma_owner_fwd_0_r <= fma_issue_forward && (|fma_v_i);
       fma_owner_fwd_1_r <= fma_owner_fwd_0_r;
+      fma_owner_fwd_2_r <= fma_owner_fwd_1_r;
 
       if (state_r == ST_FACTOR) begin
         if (!fwd_busy_r && (fwd_next_row_r <= fwd_ready_row_r)
@@ -1326,6 +1342,7 @@ module ldlt_solve_core
               fwd_wait_r <= 1'b0;
               fma_owner_fwd_0_r <= 1'b0;
               fma_owner_fwd_1_r <= 1'b0;
+              fma_owner_fwd_2_r <= 1'b0;
               fail_r        <= 1'b0;
               regularized_r <= req_regularize_en_i;
               nan_guard_r   <= 1'b0;

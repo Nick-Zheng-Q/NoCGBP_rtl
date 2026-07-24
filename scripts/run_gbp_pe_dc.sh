@@ -7,7 +7,8 @@ set -euo pipefail
 #   DO_COMPILE=1 ./scripts/run_gbp_pe_dc.sh
 #
 # Optional overrides are passed through to syn/dc/run_gbp_pe_dc.tcl:
-#   TOP_MODULE, TOP_PARAMS, CLK_PERIOD_NS, PROCESS, TARGET_LIB, LINK_LIB, DO_COMPILE, DC_MAX_CORES
+#   TOP_MODULE, TOP_PARAMS, CLK_PERIOD_NS, PROCESS, TARGET_LIB, LINK_LIB,
+#   DO_COMPILE, COMPILE_MODE, BASIC_MAP_EFFORT, DC_RUN_TAG, DC_MAX_CORES
 #
 # Examples:
 #   TOP_MODULE=gbp_pe DO_COMPILE=1 ./scripts/run_gbp_pe_dc.sh
@@ -29,12 +30,15 @@ if ! command -v module >/dev/null 2>&1; then
   fi
 fi
 
+DC_VERSION=${DC_VERSION:-2023.12}
+LC_VERSION=${LC_VERSION:-$DC_VERSION}
+
 if command -v module >/dev/null 2>&1; then
   module load lic/eda
-  module load dc/2023.12
-  module load library_compiler/2023.12 2>/dev/null || true
+  module load "dc/$DC_VERSION"
+  module load "library_compiler/$LC_VERSION" 2>/dev/null || true
 else
-  echo "ERROR: 'module' command is not available; cannot load lic/eda and dc/2023.12" >&2
+  echo "ERROR: 'module' command is not available; cannot load lic/eda and dc/$DC_VERSION" >&2
   exit 1
 fi
 

@@ -636,7 +636,7 @@ module ba_reprojection_jacobian
 
         ST_PRED: begin
           for (int lane = 0; lane < 12; lane++) if (ext_fma_valid_i[lane])
-            prediction_r[ext_fma_tag_flat_i[lane*4 +: 4][0]] <=
+            prediction_r[ext_fma_tag_flat_i[lane*4]] <=
               ext_fma_z_flat_i[lane*32 +: 32];
           if ((response_count_r + response_seen) == 5'd2) begin
             k_r <= 2'd0;

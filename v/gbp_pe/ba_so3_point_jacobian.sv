@@ -721,7 +721,8 @@ module ba_so3_point_jacobian_shared
                   fail_r <= 1'b1;
                   issue_pending_r <= '0;
                   state_r <= STS_DONE;
-                end else if (ext_fma_z_flat_i[lane*32 +: 32][30:0] < FP_EPSILON_SQ[30:0]) begin
+                end else if ((ext_fma_z_flat_i[lane*32 +: 32] & 32'h7fff_ffff)
+                             < (FP_EPSILON_SQ & 32'h7fff_ffff)) begin
                   issue_pending_r <= '0;
                   state_r <= STS_DONE;
                 end else begin

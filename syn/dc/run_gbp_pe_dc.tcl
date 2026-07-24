@@ -9,6 +9,13 @@
 #   TARGET_LIB="/path/to/stdcell.db"
 #   LINK_LIB="/path/to/stdcell.db /path/to/macro.db"
 #   DO_COMPILE=1
+#   COMPILE_MODE=ultra|basic
+#   BASIC_MAP_EFFORT=low|medium|high
+#   DC_RUN_TAG=optional_output_subdirectory
+#   INPUT_DELAY_FRACTION=0.30
+#   OUTPUT_DELAY_FRACTION=0.70
+#   BOTTOM_UP_DDCS="/path/a.ddc /path/b.ddc"
+#   BOTTOM_UP_BLOCK_PATTERNS="block_a* block_b*"
 
 # -----------------------------------------------------------------------------
 # Locate repository and load source list
@@ -18,7 +25,17 @@ set script_dir  [file dirname $script_path]
 set repo_root   [file normalize [file join $script_dir ../..]]
 
 cd $repo_root
-source [file join $script_dir gbp_pe_sources.tcl]
+set source_tcl_name [expr {
+  [info exists ::env(GBP_DC_SOURCE_TCL)] && $::env(GBP_DC_SOURCE_TCL) ne ""
+    ? $::env(GBP_DC_SOURCE_TCL)
+    : "gbp_pe_sources.tcl"
+}]
+set source_tcl_path [file join $script_dir $source_tcl_name]
+if {![file exists $source_tcl_path]} {
+  puts "ERROR: DC source-list Tcl not found: $source_tcl_path"
+  exit 1
+}
+source $source_tcl_path
 
 # -----------------------------------------------------------------------------
 # User settings
@@ -67,6 +84,33 @@ if {[info exists ::env(DO_COMPILE)] && $::env(DO_COMPILE) ne ""} {
   set run_compile [expr {$::env(DO_COMPILE) == "1" || $::env(DO_COMPILE) == "true"}]
 }
 
+set compile_mode "ultra"
+if {[info exists ::env(COMPILE_MODE)] && $::env(COMPILE_MODE) ne ""} {
+  set compile_mode $::env(COMPILE_MODE)
+}
+if {$compile_mode ni {"ultra" "basic"}} {
+  puts "ERROR: COMPILE_MODE must be 'ultra' or 'basic', got '$compile_mode'"
+  exit 1
+}
+
+set basic_map_effort "medium"
+if {[info exists ::env(BASIC_MAP_EFFORT)] && $::env(BASIC_MAP_EFFORT) ne ""} {
+  set basic_map_effort $::env(BASIC_MAP_EFFORT)
+}
+if {$basic_map_effort ni {"low" "medium" "high"}} {
+  puts "ERROR: BASIC_MAP_EFFORT must be 'low', 'medium', or 'high'"
+  exit 1
+}
+
+set dc_run_tag ""
+if {[info exists ::env(DC_RUN_TAG)] && $::env(DC_RUN_TAG) ne ""} {
+  set dc_run_tag $::env(DC_RUN_TAG)
+}
+if {$dc_run_tag ne "" && ![regexp {^[A-Za-z0-9_.-]+$} $dc_run_tag]} {
+  puts "ERROR: DC_RUN_TAG may contain only letters, digits, '_', '-' and '.'"
+  exit 1
+}
+
 set dc_max_cores 8
 if {[info exists ::env(DC_MAX_CORES)] && $::env(DC_MAX_CORES) ne ""} {
   set dc_max_cores $::env(DC_MAX_CORES)
@@ -77,17 +121,63 @@ if {[info exists ::env(DC_RUN_INCREMENTAL)] && $::env(DC_RUN_INCREMENTAL) ne ""}
   set dc_run_incremental [expr {$::env(DC_RUN_INCREMENTAL) == "1" || $::env(DC_RUN_INCREMENTAL) == "true"}]
 }
 
+set dc_run_uniquify true
+if {[info exists ::env(DC_RUN_UNIQUIFY)] && $::env(DC_RUN_UNIQUIFY) ne ""} {
+  set dc_run_uniquify [expr {$::env(DC_RUN_UNIQUIFY) == "1" || $::env(DC_RUN_UNIQUIFY) == "true"}]
+}
+
 set dc_max_area ""
 if {[info exists ::env(DC_MAX_AREA)] && $::env(DC_MAX_AREA) ne ""} {
   set dc_max_area $::env(DC_MAX_AREA)
 }
 
+set bottom_up_ddc ""
+if {[info exists ::env(BOTTOM_UP_DDC)] && $::env(BOTTOM_UP_DDC) ne ""} {
+  set bottom_up_ddc $::env(BOTTOM_UP_DDC)
+}
+set bottom_up_ddcs [list]
+if {[info exists ::env(BOTTOM_UP_DDCS)] && $::env(BOTTOM_UP_DDCS) ne ""} {
+  set bottom_up_ddcs [split $::env(BOTTOM_UP_DDCS)]
+} elseif {$bottom_up_ddc ne ""} {
+  set bottom_up_ddcs [list $bottom_up_ddc]
+}
+
+set bottom_up_block_pattern ""
+if {[info exists ::env(BOTTOM_UP_BLOCK_PATTERN)] && $::env(BOTTOM_UP_BLOCK_PATTERN) ne ""} {
+  set bottom_up_block_pattern $::env(BOTTOM_UP_BLOCK_PATTERN)
+}
+set bottom_up_block_patterns [list]
+if {[info exists ::env(BOTTOM_UP_BLOCK_PATTERNS)] && $::env(BOTTOM_UP_BLOCK_PATTERNS) ne ""} {
+  set bottom_up_block_patterns [split $::env(BOTTOM_UP_BLOCK_PATTERNS)]
+} elseif {$bottom_up_block_pattern ne ""} {
+  set bottom_up_block_patterns [list $bottom_up_block_pattern]
+}
+
+set input_delay_fraction 0.30
+if {[info exists ::env(INPUT_DELAY_FRACTION)] && $::env(INPUT_DELAY_FRACTION) ne ""} {
+  set input_delay_fraction $::env(INPUT_DELAY_FRACTION)
+}
+set output_delay_fraction 0.70
+if {[info exists ::env(OUTPUT_DELAY_FRACTION)] && $::env(OUTPUT_DELAY_FRACTION) ne ""} {
+  set output_delay_fraction $::env(OUTPUT_DELAY_FRACTION)
+}
+
+set compile_top_only false
+if {[info exists ::env(COMPILE_TOP_ONLY)] && $::env(COMPILE_TOP_ONLY) ne ""} {
+  set compile_top_only [expr {$::env(COMPILE_TOP_ONLY) == "1" || $::env(COMPILE_TOP_ONLY) == "true"}]
+}
+
 # -----------------------------------------------------------------------------
 # Output directories
 # -----------------------------------------------------------------------------
-set work_dir    [file join $script_dir work]
+set work_dir    [file join $script_dir work $top_module]
 set report_dir  [file join $script_dir reports $top_module]
 set result_dir  [file join $script_dir results $top_module]
+if {$dc_run_tag ne ""} {
+  set work_dir   [file join $work_dir $dc_run_tag]
+  set report_dir [file join $report_dir $dc_run_tag]
+  set result_dir [file join $result_dir $dc_run_tag]
+}
 file delete -force $work_dir
 file mkdir $work_dir $report_dir $result_dir
 
@@ -152,16 +242,24 @@ puts "============================================================"
 puts "GBP PE DC setup"
 puts "============================================================"
 puts "Repo root:       $repo_root"
+puts "Source list:     $source_tcl_path"
 puts "Top module:      $top_module"
 set top_param_string [join $top_params ","]
 puts "Top params:      $top_params"
 puts "Top param string: $top_param_string"
 puts "Clock period:    $clk_period ns"
+puts "Compile mode:    $compile_mode"
+puts "Basic map effort: $basic_map_effort"
+puts "Run tag:         $dc_run_tag"
 puts "Process:         $process"
 puts "Run compile:     $run_compile"
 puts "DC max cores:    $dc_max_cores"
 puts "DC incremental:  $dc_run_incremental"
 puts "DC max area:     [expr {$dc_max_area eq "" ? "unset" : $dc_max_area}]"
+puts "Input delay:     ${input_delay_fraction} * period"
+puts "Output delay:    ${output_delay_fraction} * period"
+puts "Bottom-up DDCs:  $bottom_up_ddcs"
+puts "Bottom-up blocks: $bottom_up_block_patterns"
 puts "Use sram_8kb:    $use_sram8kb_macro"
 puts "sram_8kb lib:    $sram8kb_lib"
 puts "sram_8kb db:     $sram8kb_db"
@@ -195,6 +293,20 @@ foreach f $GBP_PE_RTL_FILES {
   if {[catch {eval $analyze_cmd} analyze_msg]} {
     puts "ERROR: analyze failed for $f"
     puts $analyze_msg
+    exit 1
+  }
+}
+
+foreach bottom_up_ddc_item $bottom_up_ddcs {
+  set bottom_up_ddc_path [file normalize $bottom_up_ddc_item]
+  if {![file exists $bottom_up_ddc_path]} {
+    puts "ERROR: bottom-up DDC not found: $bottom_up_ddc_path"
+    exit 1
+  }
+  puts "READ BOTTOM-UP DDC $bottom_up_ddc_path"
+  if {[catch {read_ddc $bottom_up_ddc_path} ddc_msg]} {
+    puts "ERROR: failed to read bottom-up DDC"
+    puts $ddc_msg
     exit 1
   }
 }
@@ -247,16 +359,29 @@ if {[catch {link} link_msg]} {
   exit 1
 }
 # Capture link details even when unresolved references are warnings rather than
-# Tcl errors. This makes missing macro/library cells easy to diagnose from files.
-redirect -file [file join $report_dir ${top_module}.link.rpt] {link}
-redirect -file [file join $report_dir ${top_module}.designs.rpt] {list_designs}
-if {[catch {uniquify} uniquify_msg]} {
-  puts "ERROR: uniquify failed for $top_design"
-  puts $uniquify_msg
+# Tcl errors, and stop before synthesis if any reference is still unresolved.
+redirect -variable link_report {link}
+set link_report_path [file join $report_dir ${top_module}.link.rpt]
+set link_report_fd [open $link_report_path w]
+puts -nonewline $link_report_fd $link_report
+close $link_report_fd
+if {[regexp -nocase {unable to resolve reference|[1-9][0-9]* unresolved references} $link_report]} {
+  puts "ERROR: unresolved references remain after linking $top_design"
+  puts "See $link_report_path"
   exit 1
 }
-set top_design [get_object_name [current_design]]
-puts "Current design after uniquify: $top_design"
+redirect -file [file join $report_dir ${top_module}.designs.rpt] {list_designs}
+if {$dc_run_uniquify} {
+  if {[catch {uniquify} uniquify_msg]} {
+    puts "ERROR: uniquify failed for $top_design"
+    puts $uniquify_msg
+    exit 1
+  }
+  set top_design [get_object_name [current_design]]
+  puts "Current design after uniquify: $top_design"
+} else {
+  puts "Skipping explicit uniquify; identical instances keep shared design references."
+}
 
 if {$use_sram8kb_macro} {
   set sram_cells [get_cells -hierarchical -quiet -filter "ref_name == sram_8kb"]
@@ -266,6 +391,16 @@ if {$use_sram8kb_macro} {
   } else {
     puts "WARNING: USE_SRAM8KB is enabled but no sram_8kb instances were found after link."
   }
+}
+
+foreach bottom_up_block_item $bottom_up_block_patterns {
+  set bottom_up_blocks [get_designs -quiet $bottom_up_block_item]
+  if {[sizeof_collection $bottom_up_blocks] == 0} {
+    puts "ERROR: no bottom-up design matches '$bottom_up_block_item'"
+    exit 1
+  }
+  set_dont_touch $bottom_up_blocks true
+  puts "Bottom-up mapped designs marked dont_touch: [get_object_name $bottom_up_blocks]"
 }
 
 # -----------------------------------------------------------------------------
@@ -294,13 +429,13 @@ if {[sizeof_collection $active_clocks] > 0} {
     set data_in $all_in
   }
   if {[sizeof_collection $data_in] > 0} {
-    set_input_delay  -max [expr {$clk_period * 0.30}] -clock [lindex [get_object_name $active_clocks] 0] $data_in
+    set_input_delay  -max [expr {$clk_period * $input_delay_fraction}] -clock [lindex [get_object_name $active_clocks] 0] $data_in
     set_input_delay  -min 0                         -clock [lindex [get_object_name $active_clocks] 0] $data_in
     set_input_transition 0.08 $data_in
   }
   set all_out [all_outputs]
   if {[sizeof_collection $all_out] > 0} {
-    set_output_delay -max [expr {$clk_period * 0.70}] -clock [lindex [get_object_name $active_clocks] 0] $all_out
+    set_output_delay -max [expr {$clk_period * $output_delay_fraction}] -clock [lindex [get_object_name $active_clocks] 0] $all_out
     set_output_delay -min 0                         -clock [lindex [get_object_name $active_clocks] 0] $all_out
     set_load 0.008 $all_out
   }
@@ -349,9 +484,7 @@ if {$top_module == "gbp_pe"} {
 }
 
 if {$run_compile} {
-  set_max_transition 0.2 [current_design]
-  set_max_capacitance 0.8 [current_design]
-  set_max_fanout 20 [current_design]
+  set_max_transition 0.50 [current_design]
   if {$dc_max_area ne ""} {
     set_max_area $dc_max_area
   }
@@ -364,9 +497,23 @@ check_design > [file join $report_dir ${top_module}.check_design.rpt]
 report_hierarchy > [file join $report_dir ${top_module}.hierarchy.rpt]
 
 if {$run_compile} {
-  compile_ultra -no_autoungroup -no_boundary_optimization -no_seq_output_inversion
-  if {$dc_run_incremental} {
-    compile_ultra -incremental -no_autoungroup -no_boundary_optimization -no_seq_output_inversion
+  if {$compile_mode == "basic"} {
+    if {$compile_top_only} {
+      puts "ERROR: COMPILE_TOP_ONLY is not supported with COMPILE_MODE=basic"
+      exit 1
+    }
+    puts "Running basic compile with $basic_map_effort mapping effort."
+    compile -map_effort $basic_map_effort
+  } else {
+    if {$compile_top_only} {
+      puts "Running bottom-up top-level compile_ultra -top."
+      compile_ultra -top -no_autoungroup -no_boundary_optimization -no_seq_output_inversion
+    } else {
+      compile_ultra -no_autoungroup -no_boundary_optimization -no_seq_output_inversion
+    }
+    if {$dc_run_incremental} {
+      compile_ultra -incremental -no_autoungroup -no_boundary_optimization -no_seq_output_inversion
+    }
   }
 
   current_design $top_design

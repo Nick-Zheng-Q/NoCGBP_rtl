@@ -1,8 +1,8 @@
 // schur_update_unit.sv
 // GBP Compute Core v0.7 - Schur update unit
 // Computes raw message: msg = factor_self - L_io * solve_X.
-// Three accumulator contexts per existing FMA lane hide the two-cycle FMA
-// feedback latency.  Each output scalar still accumulates m in order.
+// Rotating accumulator contexts hide the selected FMA response latency.
+// Each output scalar still accumulates m in order.
 
 module schur_update_unit
   import gbp_op_pkg::*;
@@ -42,11 +42,14 @@ module schur_update_unit
   input fp32_t shared_fma_z_i [9]
 );
 
-  // Three feedback contexts hide the two-cycle FMA latency.  Nine lanes are
-  // sufficient to cover all 27 possible message outputs in one batch; using
-  // the remaining physical lanes would not increase Schur throughput.
+  // Nine lanes cover all message outputs in one batch. The context count below
+  // follows the selected local or shared FMA latency.
   localparam int LANES = 9;
-  localparam int CONTEXTS_PER_LANE = 3;
+  // The shared per-PE fabric registers selected FMA commands before the
+  // two-cycle FMA pipeline. Four contexts keep one issue per lane per cycle
+  // without revisiting a context before its previous result returns. The
+  // standalone local-FMA configuration retains the original three contexts.
+  localparam int CONTEXTS_PER_LANE = EXTERNAL_SHARED_ARITH_P ? 4 : 3;
   localparam int OUTPUTS_PER_BATCH = LANES * CONTEXTS_PER_LANE;
   localparam fp32_t FP32_ONE = 32'h3f80_0000;
 
@@ -185,12 +188,16 @@ module schur_update_unit
   fp32_t      ctx_raw_r     [LANES][CONTEXTS_PER_LANE];
   logic [1:0] ctx_phase_r   [LANES][CONTEXTS_PER_LANE];
 
-  // Tags follow the fixed two-cycle FMA valid pipeline.  A context is visited
-  // only once every three cycles, after its previous result has returned.
+  // Tags follow either the local two-cycle FMA valid pipeline or the external
+  // shared fabric's registered-command plus two-cycle FMA pipeline.
   logic       tag_valid_0_r [LANES];
   logic       tag_valid_1_r [LANES];
+  logic       tag_valid_2_r [LANES];
   logic [1:0] tag_ctx_0_r   [LANES];
   logic [1:0] tag_ctx_1_r   [LANES];
+  logic [1:0] tag_ctx_2_r   [LANES];
+  logic       tag_response_valid [LANES];
+  logic [1:0] tag_response_ctx [LANES];
 
   logic [LANES-1:0] fma_v_i, fma_v_o;
   logic [2:0]       fma_op_i [LANES];
@@ -233,6 +240,10 @@ module schur_update_unit
   logic [LANES-1:0] issue_valid;
   always_comb begin
     for (int l = 0; l < LANES; l++) begin
+      tag_response_valid[l] = EXTERNAL_SHARED_ARITH_P
+                            ? tag_valid_2_r[l] : tag_valid_1_r[l];
+      tag_response_ctx[l] = EXTERNAL_SHARED_ARITH_P
+                          ? tag_ctx_2_r[l] : tag_ctx_1_r[l];
       issue_row[l] = output_row(ctx_out_idx_r[l][rr_ctx_r], d_i);
       issue_col[l] = output_col(ctx_out_idx_r[l][rr_ctx_r], d_i);
       issue_valid[l] = (state_r == ST_RUN)
@@ -272,7 +283,8 @@ module schur_update_unit
   always_comb begin
     run_complete_w = 1'b1;
     for (int l = 0; l < LANES; l++) begin
-      if (tag_valid_0_r[l] || tag_valid_1_r[l] || fma_v_o[l])
+      if (tag_valid_0_r[l] || tag_valid_1_r[l]
+          || (EXTERNAL_SHARED_ARITH_P && tag_valid_2_r[l]) || fma_v_o[l])
         run_complete_w = 1'b0;
       for (int c = 0; c < CONTEXTS_PER_LANE; c++) begin
         if (ctx_active_r[l][c] && (ctx_phase_r[l][c] != 2'd3))
@@ -290,8 +302,10 @@ module schur_update_unit
       for (int l = 0; l < LANES; l++) begin
         tag_valid_0_r[l] <= 1'b0;
         tag_valid_1_r[l] <= 1'b0;
+        tag_valid_2_r[l] <= 1'b0;
         tag_ctx_0_r[l] <= '0;
         tag_ctx_1_r[l] <= '0;
+        tag_ctx_2_r[l] <= '0;
         for (int c = 0; c < CONTEXTS_PER_LANE; c++) begin
           ctx_active_r[l][c] <= 1'b0;
           ctx_out_idx_r[l][c] <= '0;
@@ -339,6 +353,7 @@ module schur_update_unit
           for (int l = 0; l < LANES; l++) begin
             tag_valid_0_r[l] <= 1'b0;
             tag_valid_1_r[l] <= 1'b0;
+            tag_valid_2_r[l] <= 1'b0;
             for (int c = 0; c < CONTEXTS_PER_LANE; c++) begin
               logic [4:0] output_idx;
               output_idx = out_base_r + 5'(c * LANES + l);
@@ -358,25 +373,28 @@ module schur_update_unit
           for (int l = 0; l < LANES; l++) begin
             tag_valid_1_r[l] <= tag_valid_0_r[l];
             tag_ctx_1_r[l] <= tag_ctx_0_r[l];
+            tag_valid_2_r[l] <= tag_valid_1_r[l];
+            tag_ctx_2_r[l] <= tag_ctx_1_r[l];
             tag_valid_0_r[l] <= issue_valid[l];
             tag_ctx_0_r[l] <= rr_ctx_r;
 
-            if (fma_v_o[l] && tag_valid_1_r[l]) begin
-              if (ctx_phase_r[l][tag_ctx_1_r[l]] == 2'd0) begin
-                if (ctx_m_r[l][tag_ctx_1_r[l]] + 3'd1 >= d_o) begin
-                  ctx_acc_r[l][tag_ctx_1_r[l]] <= fma_z_o[l];
-                  ctx_raw_r[l][tag_ctx_1_r[l]] <= fma_z_o[l];
-                  ctx_phase_r[l][tag_ctx_1_r[l]] <= FUSED_DAMP_P ? 2'd1 : 2'd3;
+            if (fma_v_o[l] && tag_response_valid[l]) begin
+              if (ctx_phase_r[l][tag_response_ctx[l]] == 2'd0) begin
+                if (ctx_m_r[l][tag_response_ctx[l]] + 3'd1 >= d_o) begin
+                  ctx_acc_r[l][tag_response_ctx[l]] <= fma_z_o[l];
+                  ctx_raw_r[l][tag_response_ctx[l]] <= fma_z_o[l];
+                  ctx_phase_r[l][tag_response_ctx[l]] <= FUSED_DAMP_P ? 2'd1 : 2'd3;
                 end else begin
-                  ctx_acc_r[l][tag_ctx_1_r[l]] <= fma_z_o[l];
-                  ctx_m_r[l][tag_ctx_1_r[l]] <= ctx_m_r[l][tag_ctx_1_r[l]] + 3'd1;
+                  ctx_acc_r[l][tag_response_ctx[l]] <= fma_z_o[l];
+                  ctx_m_r[l][tag_response_ctx[l]] <=
+                      ctx_m_r[l][tag_response_ctx[l]] + 3'd1;
                 end
-              end else if (ctx_phase_r[l][tag_ctx_1_r[l]] == 2'd1) begin
-                ctx_acc_r[l][tag_ctx_1_r[l]] <= fma_z_o[l];
-                ctx_phase_r[l][tag_ctx_1_r[l]] <= 2'd2;
+              end else if (ctx_phase_r[l][tag_response_ctx[l]] == 2'd1) begin
+                ctx_acc_r[l][tag_response_ctx[l]] <= fma_z_o[l];
+                ctx_phase_r[l][tag_response_ctx[l]] <= 2'd2;
               end else begin
-                ctx_acc_r[l][tag_ctx_1_r[l]] <= fma_z_o[l];
-                ctx_phase_r[l][tag_ctx_1_r[l]] <= 2'd3;
+                ctx_acc_r[l][tag_response_ctx[l]] <= fma_z_o[l];
+                ctx_phase_r[l][tag_response_ctx[l]] <= 2'd3;
               end
             end
           end

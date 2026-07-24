@@ -144,6 +144,10 @@ struct PerfStats {
   uint64_t fma_lane_issues = 0;
   uint64_t fma_core_lane_issues = 0;
   uint64_t fma_ba_lane_issues = 0;
+  uint64_t converted_add_mul_requests = 0;
+  uint64_t converted_add_mul_blocked_lane_cycles = 0;
+  uint64_t converted_add_mul_blocked_pe_cycles = 0;
+  uint8_t physical_fma_peak_issues = 0;
   uint64_t fma_active_lane_cycles = 0;
   uint64_t fma_active_stage_cycles = 0;
   uint64_t fma_any_active_cycles = 0;
@@ -311,17 +315,17 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
         model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__cmd_r;
     const auto& debug_operand =
         model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__core_operand;
-    if (pe == 11 && unsigned(active_core_cmd.op) == 1u &&
-        unsigned(active_core_cmd.node_id) == 128u &&
+    if (pe == 11 && unsigned(active_core_cmd.__PVT__op) == 1u &&
+        unsigned(active_core_cmd.__PVT__node_id) == 128u &&
         model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__core_operand_valid &&
         model->__PVT__u_compute_subsystem__DOT__wrapper_operand_ready &&
         stats.belief_debug_beats < 64) {
       std::printf("belief_beat index=%u kind=%u last=%u base=%u data=",
-                  stats.belief_debug_beats, unsigned(debug_operand.kind),
-                  unsigned(debug_operand.last),
+                  stats.belief_debug_beats, unsigned(debug_operand.__PVT__kind),
+                  unsigned(debug_operand.__PVT__last),
                   unsigned(model->__PVT__u_compute_subsystem__DOT__u_op_asm__DOT__rse_desc_base_r));
       for (int word = 0; word < 16; ++word) {
-        const uint32_t bits = debug_operand.data[word];
+        const uint32_t bits = debug_operand.__PVT__data[word];
         float value = 0.0f;
         std::memcpy(&value, &bits, sizeof(value));
         std::printf("%s%.9g", word == 0 ? "" : ",", double(value));
@@ -331,15 +335,15 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
     }
     const unsigned schur_state =
         model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__state_r;
-    const bool factor814 = pe == 11 && unsigned(active_core_cmd.node_id) == 679u;
+    const bool factor814 = pe == 11 && unsigned(active_core_cmd.__PVT__node_id) == 679u;
     auto debug_float = [](uint32_t bits) {
       float value = 0.0f;
       std::memcpy(&value, &bits, sizeof(value));
       return value;
     };
     if (schur_state == 4 && stats.previous_schur_state[pe] != 4) {
-      const int dim = unsigned(active_core_cmd.dim_i) == 2 ? 6
-                    : unsigned(active_core_cmd.dim_i) == 1 ? 3 : 1;
+      const int dim = unsigned(active_core_cmd.__PVT__dim_i) == 2 ? 6
+                    : unsigned(active_core_cmd.__PVT__dim_i) == 1 ? 3 : 1;
       const int diagonal_index[6] = {0, 6, 11, 15, 18, 20};
       bool negative = false;
       for (int row = 0; row < dim; ++row) {
@@ -355,8 +359,8 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
       if (negative && !stats.first_negative_schur_printed) {
         std::printf("first_negative_schur pe=%d node=%u direction=%u dst=%u dim=%d "
                     "diag_lambda=%.9g eta=",
-                    pe, unsigned(active_core_cmd.node_id),
-                    unsigned(active_core_cmd.direction), unsigned(active_core_cmd.dst_addr), dim,
+                    pe, unsigned(active_core_cmd.__PVT__node_id),
+                    unsigned(active_core_cmd.__PVT__direction), unsigned(active_core_cmd.__PVT__dst_addr), dim,
                     double(debug_float(stats.ldlt_probe_diag_lambda[pe])));
         for (int i = 0; i < dim; ++i) {
           const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_schur__DOT__msg_eta[i];
@@ -481,9 +485,9 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
         && unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_wbp__DOT__addr_r) == 7435u
         && !factor814) {
       std::printf("factor814_overwriter op=%u node=%u factor=%u dst=%u data=",
-                  unsigned(active_core_cmd.op), unsigned(active_core_cmd.node_id),
-                  unsigned(active_core_cmd.factor_id),
-                  unsigned(active_core_cmd.dst_addr));
+                  unsigned(active_core_cmd.__PVT__op), unsigned(active_core_cmd.__PVT__node_id),
+                  unsigned(active_core_cmd.__PVT__factor_id),
+                  unsigned(active_core_cmd.__PVT__dst_addr));
       for (int i = 0; i < 9; ++i) {
         const uint32_t bits = model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_wbp__DOT__payload_r[i];
         std::printf("%s%.9g", i == 0 ? "" : ",", double(debug_float(bits)));
@@ -493,7 +497,7 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
     const unsigned ldlt_state =
         model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__state_r;
     if (ldlt_state == 3 &&
-        (!stats.ldlt_probe_valid[pe] || unsigned(active_core_cmd.op) == 1u)) {
+        (!stats.ldlt_probe_valid[pe] || unsigned(active_core_cmd.__PVT__op) == 1u)) {
       const auto& ldlt = *model;
       const auto& cmd = active_core_cmd;
       for (int row = 0; row < 6; ++row) {
@@ -510,14 +514,14 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
           stats.ldlt_probe_b[pe][row][rhs] = value;
         }
       }
-      stats.ldlt_probe_op_id[pe] = cmd.op_id;
-      stats.ldlt_probe_node[pe] = cmd.node_id;
-      stats.ldlt_probe_direction[pe] = cmd.direction;
-      stats.ldlt_probe_op[pe] = cmd.op;
-      stats.ldlt_probe_diag_lambda[pe] = cmd.diag_lambda;
+      stats.ldlt_probe_op_id[pe] = cmd.__PVT__op_id;
+      stats.ldlt_probe_node[pe] = cmd.__PVT__node_id;
+      stats.ldlt_probe_direction[pe] = cmd.__PVT__direction;
+      stats.ldlt_probe_op[pe] = cmd.__PVT__op;
+      stats.ldlt_probe_diag_lambda[pe] = cmd.__PVT__diag_lambda;
       stats.ldlt_probe_valid[pe] = true;
-      if (unsigned(cmd.op) == 1u) {
-        const int dim = unsigned(cmd.dim_i) == 2 ? 6 : unsigned(cmd.dim_i) == 1 ? 3 : 1;
+      if (unsigned(cmd.__PVT__op) == 1u) {
+        const int dim = unsigned(cmd.__PVT__dim_i) == 2 ? 6 : unsigned(cmd.__PVT__dim_i) == 1 ? 3 : 1;
         double a_unreg[6][6]{}, a_reg[6][6]{};
         double b_unreg[6][7]{}, b_reg[6][7]{};
         double x_unreg[6][7]{}, x_reg[6][7]{};
@@ -534,9 +538,9 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
         }
         const bool unreg_ok = partial_pivot_solve(a_unreg, b_unreg, dim, 1, x_unreg);
         const bool reg_ok = partial_pivot_solve(a_reg, b_reg, dim, 1, x_reg);
-        if (pe == 11 && unsigned(cmd.node_id) == 128u && !stats.belief_debug_printed) {
+        if (pe == 11 && unsigned(cmd.__PVT__node_id) == 128u && !stats.belief_debug_printed) {
           std::printf("belief_probe pe=%d node=%u dim=%d diag=%.9g eta=", pe,
-                      unsigned(cmd.node_id), dim, double(diag_lambda));
+                      unsigned(cmd.__PVT__node_id), dim, double(diag_lambda));
           for (int row = 0; row < dim; ++row)
             std::printf("%s%.9g", row == 0 ? "" : ",", stats.ldlt_probe_b[pe][row][0]);
           std::printf(" lambda=");
@@ -589,7 +593,7 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
     }
     const bool done = (dut->region_done_o >> pe) & 1u;
     const uint16_t fma_issue_mask = uint16_t(
-        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_shared_fp_fabric__DOT__fma_valid_i);
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_shared_fp_fabric__DOT__selected_fma_valid);
     const uint16_t fma_ba_mask = uint16_t(
         model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_shared_fp_fabric__DOT__lane_uses_ba);
     const uint16_t fma_pipeline_mask = uint16_t(
@@ -597,6 +601,13 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
     const unsigned fma_issues = __builtin_popcount(unsigned(fma_issue_mask));
     const unsigned fma_ba_issues = __builtin_popcount(unsigned(fma_issue_mask & fma_ba_mask));
     const unsigned fma_active_lanes = __builtin_popcount(unsigned(fma_pipeline_mask));
+    const uint8_t aux_request_mask = uint8_t(
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__core_aux_fma_req_valid);
+    const uint8_t aux_ready_mask = uint8_t(
+        model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__core_aux_fma_req_ready);
+    const unsigned converted_requests = __builtin_popcount(unsigned(aux_request_mask));
+    const unsigned converted_blocked = __builtin_popcount(
+        unsigned(aux_request_mask & uint8_t(~aux_ready_mask)));
     const unsigned div_cycle = unsigned(
         model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_shared_fp_fabric__DOT__u_div__DOT__divSqrtRecFN__DOT__divSqrtTwoBitPerIter__DOT__divSqrtRecFN_2bit__DOT__divSqrtRecFNToRaw__DOT__cycleNum);
     const bool div_busy = div_cycle != 0;
@@ -606,6 +617,11 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
     stats.fma_lane_issues += fma_issues;
     stats.fma_ba_lane_issues += fma_ba_issues;
     stats.fma_core_lane_issues += fma_issues - fma_ba_issues;
+    stats.converted_add_mul_requests += converted_requests;
+    stats.converted_add_mul_blocked_lane_cycles += converted_blocked;
+    stats.converted_add_mul_blocked_pe_cycles += converted_blocked != 0;
+    stats.physical_fma_peak_issues = std::max(
+        stats.physical_fma_peak_issues, uint8_t(fma_issues));
     stats.fma_active_lane_cycles += fma_active_lanes;
     stats.fma_active_stage_cycles += fma_issues
                                   + __builtin_popcount(unsigned(stats.previous_fma_issue_mask[pe]));
@@ -664,8 +680,8 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
       std::printf("bop_stream_error pe=%d node=%u expected_op_id=%u beat_op_id=%u beat_kind=%u "
                   "unpacker_state=%u previous_unpacker_state=%u core_state=%u prior_count=%u "
                   "msg_in_count=%u msg_out_count=%u wrapper_desc_idx=%u stream_desc_count=%u\n",
-                  pe, unsigned(command.node_id), unsigned(command.op_id),
-                  unsigned(operand.op_id), unsigned(operand.kind),
+                  pe, unsigned(command.__PVT__node_id), unsigned(command.__PVT__op_id),
+                  unsigned(operand.__PVT__op_id), unsigned(operand.__PVT__kind),
                   unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__state_r),
                   unsigned(stats.previous_bop_state[pe]),
                   unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__state_r),
@@ -722,14 +738,14 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
         const auto& cmd =
             model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__cmd_r;
         const bool command_matches =
-            stats.ldlt_probe_op_id[pe] == unsigned(cmd.op_id);
+            stats.ldlt_probe_op_id[pe] == unsigned(cmd.__PVT__op_id);
         stats.ldlt_probe_command_mismatches += !command_matches;
         if (command_matches) {
         const bool belief_solve = stats.ldlt_probe_op[pe] == 1;
-        const unsigned dim_code = belief_solve ? unsigned(cmd.dim_i) : unsigned(cmd.dim_o);
+        const unsigned dim_code = belief_solve ? unsigned(cmd.__PVT__dim_i) : unsigned(cmd.__PVT__dim_o);
         const int dim = dim_code == 2 ? 6 : dim_code == 1 ? 3 : 1;
         const int nrhs = belief_solve ? 1
-            : (unsigned(cmd.dim_i) == 2 ? 6 : unsigned(cmd.dim_i) == 1 ? 3 : 1) + 1;
+            : (unsigned(cmd.__PVT__dim_i) == 2 ? 6 : unsigned(cmd.__PVT__dim_i) == 1 ? 3 : 1) + 1;
         float diag_lambda = 0.0f;
         const uint32_t diag_lambda_bits = stats.ldlt_probe_diag_lambda[pe];
         std::memcpy(&diag_lambda, &diag_lambda_bits, sizeof(diag_lambda));
@@ -810,9 +826,9 @@ void sample_perf(PerfStats& stats, Vba_mesh_4x4_region_top* dut,
         std::printf("ba_core_failure pe=%d op_id=%u op=%u dim_i=%u dim_o=%u direction=%u "
                     "regularize=%u diag_lambda=0x%08x pivot_eps=0x%08x "
                     "min_pivot=0x%08x nan_guard=%u\n",
-                    pe, unsigned(cmd.op_id), unsigned(cmd.op), unsigned(cmd.dim_i),
-                    unsigned(cmd.dim_o), unsigned(cmd.direction), unsigned(cmd.regularize_en),
-                    unsigned(cmd.diag_lambda), unsigned(cmd.pivot_eps),
+                    pe, unsigned(cmd.__PVT__op_id), unsigned(cmd.__PVT__op), unsigned(cmd.__PVT__dim_i),
+                    unsigned(cmd.__PVT__dim_o), unsigned(cmd.__PVT__direction), unsigned(cmd.__PVT__regularize_en),
+                    unsigned(cmd.__PVT__diag_lambda), unsigned(cmd.__PVT__pivot_eps),
                     unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_min_pivot_r),
                     unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__rsp_nan_guard_r));
         for (int row = 0; row < 6; ++row) {
@@ -1128,6 +1144,15 @@ void print_perf(const PerfStats& stats) {
               static_cast<unsigned long long>(stats.fma_ba_client_issues[3]),
               static_cast<unsigned long long>(stats.fma_ba_client_issues[4]),
               static_cast<unsigned long long>(stats.fma_ba_client_issues[5]));
+  std::printf("perf shared_9_lane_fabric physical_fma=%llu converted_add_mul_requests=%llu "
+              "converted_blocked_lanes=%llu converted_blocked_pe_cycles=%llu "
+              "peak_physical_issues_per_pe=%u issue_util=%.2f%%\n",
+              static_cast<unsigned long long>(stats.fma_lane_issues),
+              static_cast<unsigned long long>(stats.converted_add_mul_requests),
+              static_cast<unsigned long long>(stats.converted_add_mul_blocked_lane_cycles),
+              static_cast<unsigned long long>(stats.converted_add_mul_blocked_pe_cycles),
+              unsigned(stats.physical_fma_peak_issues),
+              ratio(stats.fma_lane_issues, denom * kPhysicalFmaLanes));
   std::printf("perf divider_owners core_busy=%llu(%.2f%%) ba_busy=%llu(%.2f%%)\n",
               static_cast<unsigned long long>(stats.div_core_busy_cycles),
               ratio(stats.div_core_busy_cycles, double(stats.div_busy_cycles)),
@@ -2954,7 +2979,7 @@ bool run_region(Vba_mesh_4x4_region_top* dut, int region,
         const unsigned wrapper_node =
             model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__done_node_id_r
             & 0x7ffu;
-        const unsigned reset_node = model->__PVT__ctrl_reset_node_id;
+        const unsigned reset_node = model->__PVT__comp_done_node_id;
         const bool command = model->__PVT__u_control_subsystem__DOT__cmd_fire_w
                           && control_node == watched_node[pe];
         const bool push = model->__PVT__u_compute_subsystem__DOT__done_q_push_w
@@ -2982,11 +3007,11 @@ bool run_region(Vba_mesh_4x4_region_top* dut, int region,
       if (target == 0) continue;
       const auto* model = pes[pe];
       const auto& compute = model->__PVT__u_compute_subsystem__DOT__ba_cmd_r;
-      const unsigned ba_node = unsigned(compute.node_id) & 0x7ffu;
+      const unsigned ba_node = unsigned(compute.__PVT__node_id) & 0x7ffu;
       const unsigned control_node =
           model->__PVT__u_control_subsystem__DOT__cmd_node_id_r & 0x7ffu;
       const unsigned core_node = unsigned(
-          model->__PVT__u_compute_subsystem__DOT__ba_core_cmd_r.node_id) & 0x7ffu;
+          model->__PVT__u_compute_subsystem__DOT__ba_core_cmd_r.__PVT__node_id) & 0x7ffu;
       const unsigned wrapper_node =
           model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__done_node_id_r
           & 0x7ffu;
@@ -3120,7 +3145,7 @@ bool run_region(Vba_mesh_4x4_region_top* dut, int region,
                       unsigned(model->__PVT__u_control_subsystem__DOT__lr_state_r),
                       unsigned(model->__PVT__u_control_subsystem__DOT__lr_ctx_idx_r),
                       unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__state_r),
-                      unsigned(core_cmd.node_id), unsigned(core_cmd.degree),
+                      unsigned(core_cmd.__PVT__node_id), unsigned(core_cmd.__PVT__degree),
                       unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__state_r),
                       unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__msg_in_cnt_r),
                       unsigned(model->__PVT__u_compute_subsystem__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_bop__DOT__msg_out_cnt_r));

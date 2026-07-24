@@ -15,6 +15,15 @@ static int error_count = 0;
 static int test_count  = 0;
 static uint64_t sim_cycle = 0;
 
+struct SharedFpProfile {
+  uint64_t cycles = 0;
+  uint64_t physical_fma_lane_issues = 0;
+  uint64_t extra_add_mul_lane_issues = 0;
+  uint64_t max_same_cycle_demand = 0;
+  uint64_t over_9_cycles = 0;
+};
+static SharedFpProfile shared_fp_profile;
+
 static void check(bool condition, const char* msg) {
   test_count++;
   if (!condition) {
@@ -33,7 +42,23 @@ static float u2f(uint32_t u) {
 }
 
 static void tick(Vgbp_pe_compute_subsystem_top* d) {
-  d->clk = 0; d->eval();
+  d->clk = 0;
+  d->eval();
+  auto* root = d->rootp;
+  const unsigned physical_fma = __builtin_popcount(unsigned(
+      root->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_shared_fp_fabric__DOT__selected_fma_valid));
+  const unsigned extra = __builtin_popcount(unsigned(
+      root->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__core_aux_fma_req_valid));
+  const unsigned aux_rsp = unsigned(
+      root->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__core_aux_fma_rsp_valid);
+  (void)aux_rsp;
+  const unsigned total_demand = physical_fma;
+  shared_fp_profile.cycles++;
+  shared_fp_profile.physical_fma_lane_issues += physical_fma;
+  shared_fp_profile.extra_add_mul_lane_issues += extra;
+  if (total_demand > shared_fp_profile.max_same_cycle_demand)
+    shared_fp_profile.max_same_cycle_demand = total_demand;
+  shared_fp_profile.over_9_cycles += total_demand > 9;
   d->clk = 1; d->eval();
   ++sim_cycle;
 }
@@ -198,6 +223,32 @@ static bool wait_done(Vgbp_pe_compute_subsystem_top* d, int max_cycles) {
   while (!d->done_valid_o && cycles < max_cycles) {
     tick(d);
     cycles++;
+  }
+  if (!d->done_valid_o) {
+    const auto* r = d->rootp;
+    std::fprintf(stderr,
+        "  timeout state: core=%u cav=%u acc=%u brb=%u ldlt=%u "
+        "aux_req=%02x aux_ready=%02x aux_rsp=%02x "
+        "cav_idx=%u cav_base=%u cav_e=%u cav_n=%u cav_lanes=%02x cav_issue=%u "
+        "ldlt_uop=%u wait=%u wait_uop=%u done=%u\n",
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__state_r,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_cav__DOT__state_r,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_acc__DOT__state_r,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_brb__DOT__state_r,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__state_r,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__core_aux_fma_req_valid,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__core_aux_fma_req_ready,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__core_aux_fma_rsp_valid,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_cav__DOT__global_idx_r,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_cav__DOT__beat_base_r,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_cav__DOT__e_o,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_cav__DOT__scalars_in_beat,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_cav__DOT__lane_valid_w,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__u_cav__DOT__issue_wave_w,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__uop_r,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__wait_kind_r,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__wait_uop_r,
+        r->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__fpu_wait_done);
   }
   return d->done_valid_o;
 }
@@ -825,11 +876,6 @@ static int test_streamed_belief_degree9_dim1(Vgbp_pe_compute_subsystem_top* d) {
   // The control scheduler may present the next node immediately after the
   // command handshake. Streamed descriptors must retain the accepted op_id.
   d->cmd_node_id_i = node_id + 1;
-  std::printf("  streamed degree-9 descriptors: prior=%d msg0=%d base0=0x%x degree=%u\n",
-              d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__cmd_r.operand_desc[0].valid,
-              d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__cmd_r.operand_desc[1].valid,
-              d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__cmd_r.operand_desc[1].base_addr,
-              d->rootp->gbp_pe_compute_subsystem_top__DOT__u_dut__DOT__u_compute_unit_wrapper__DOT__cmd_r.degree);
   for (int message = 0; message < 9; message++) {
     issue_stream_message(d, 0x780 + uint32_t(message * 0x20), 1);
   }
@@ -1372,6 +1418,19 @@ int run_test(int argc, char** argv) {
 
   std::printf("\n========================================\n");
   std::printf("Test Summary: %d tests, %d errors\n", test_count, error_count);
+  const double shared_util = shared_fp_profile.cycles == 0
+      ? 0.0
+      : 100.0 * double(shared_fp_profile.physical_fma_lane_issues)
+          / double(shared_fp_profile.cycles * 9);
+  std::printf("Shared 9-lane use: cycles=%llu physical_fma_ops=%llu "
+              "converted_add_mul_requests=%llu max_same_cycle=%llu over_9_cycles=%llu "
+              "average_lane_util=%.2f%%\n",
+              (unsigned long long)shared_fp_profile.cycles,
+              (unsigned long long)shared_fp_profile.physical_fma_lane_issues,
+              (unsigned long long)shared_fp_profile.extra_add_mul_lane_issues,
+              (unsigned long long)shared_fp_profile.max_same_cycle_demand,
+              (unsigned long long)shared_fp_profile.over_9_cycles,
+              shared_util);
   if (error_count == 0)
     std::printf("ALL TESTS PASSED!\n");
   else

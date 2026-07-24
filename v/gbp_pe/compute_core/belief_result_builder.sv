@@ -4,6 +4,9 @@
 
 module belief_result_builder
   import gbp_op_pkg::*;
+#(
+  parameter bit EXTERNAL_SHARED_ARITH_P = 1'b0
+)
 (
   input  logic       clk_i,
   input  logic       reset_i,
@@ -32,7 +35,16 @@ module belief_result_builder
   output logic        result_regularized_o,
   output logic        result_nan_guard_o,
   output logic        result_degree_mismatch_o,
-  output logic [31:0] result_min_pivot_o
+  output logic [31:0] result_min_pivot_o,
+
+  output logic shared_fma_valid_o,
+  input  logic shared_fma_ready_i,
+  output logic [2:0] shared_fma_op_o,
+  output fp32_t shared_fma_a_o,
+  output fp32_t shared_fma_b_o,
+  output fp32_t shared_fma_c_o,
+  input  logic shared_fma_valid_i,
+  input  fp32_t shared_fma_z_i
 );
 
   localparam int FP_E = 8;
@@ -76,40 +88,62 @@ module belief_result_builder
   logic sub_v_i, sub_ready, sub_v_o, sub_yumi;
   logic [31:0] sub_a_i, sub_b_i, sub_z_o;
 
-  bsg_fpu_add_sub #(.e_p(FP_E), .m_p(FP_M)) u_sub (
-    .clk_i(clk_i), .reset_i(reset_i), .en_i(1'b1),
-    .v_i(sub_v_i), .a_i(sub_a_i), .b_i(sub_b_i), .sub_i(1'b1),
-    .ready_and_o(sub_ready),
-    .v_o(sub_v_o), .z_o(sub_z_o),
-    .unimplemented_o(), .invalid_o(), .overflow_o(), .underflow_o(),
-    .yumi_i(sub_yumi)
-  );
-
   // MUL: sq = diff * diff
   logic mul_v_i, mul_ready, mul_v_o, mul_yumi;
   logic [31:0] mul_a_i, mul_b_i, mul_z_o;
-
-  bsg_fpu_mul #(.e_p(FP_E), .m_p(FP_M)) u_mul (
-    .clk_i(clk_i), .reset_i(reset_i), .en_i(1'b1),
-    .v_i(mul_v_i), .a_i(mul_a_i), .b_i(mul_b_i),
-    .ready_and_o(mul_ready),
-    .v_o(mul_v_o), .z_o(mul_z_o),
-    .unimplemented_o(), .invalid_o(), .overflow_o(), .underflow_o(),
-    .yumi_i(mul_yumi)
-  );
 
   // ADD: acc += sq
   logic add_v_i, add_ready, add_v_o, add_yumi;
   logic [31:0] add_a_i, add_b_i, add_z_o;
 
-  bsg_fpu_add_sub #(.e_p(FP_E), .m_p(FP_M)) u_add (
-    .clk_i(clk_i), .reset_i(reset_i), .en_i(1'b1),
-    .v_i(add_v_i), .a_i(add_a_i), .b_i(add_b_i), .sub_i(1'b0),
-    .ready_and_o(add_ready),
-    .v_o(add_v_o), .z_o(add_z_o),
-    .unimplemented_o(), .invalid_o(), .overflow_o(), .underflow_o(),
-    .yumi_i(add_yumi)
-  );
+  assign shared_fma_valid_o = EXTERNAL_SHARED_ARITH_P
+                            && (sub_v_i || mul_v_i || add_v_i);
+  assign shared_fma_op_o = sub_v_i ? 3'b010 : 3'b000;
+  assign shared_fma_a_o = sub_v_i ? 32'h3f80_0000
+                          : mul_v_i ? mul_a_i : 32'h3f80_0000;
+  assign shared_fma_b_o = sub_v_i ? sub_b_i
+                          : mul_v_i ? mul_b_i : add_a_i;
+  assign shared_fma_c_o = sub_v_i ? sub_a_i
+                          : mul_v_i ? 32'h0000_0000 : add_b_i;
+
+  generate
+    if (EXTERNAL_SHARED_ARITH_P) begin : gen_shared_arith
+      assign sub_ready = shared_fma_ready_i;
+      assign mul_ready = shared_fma_ready_i;
+      assign add_ready = shared_fma_ready_i;
+      assign sub_v_o = shared_fma_valid_i;
+      assign mul_v_o = shared_fma_valid_i;
+      assign add_v_o = shared_fma_valid_i;
+      assign sub_z_o = shared_fma_z_i;
+      assign mul_z_o = shared_fma_z_i;
+      assign add_z_o = shared_fma_z_i;
+    end else begin : gen_local_arith
+      bsg_fpu_add_sub #(.e_p(FP_E), .m_p(FP_M)) u_sub (
+        .clk_i(clk_i), .reset_i(reset_i), .en_i(1'b1),
+        .v_i(sub_v_i), .a_i(sub_a_i), .b_i(sub_b_i), .sub_i(1'b1),
+        .ready_and_o(sub_ready),
+        .v_o(sub_v_o), .z_o(sub_z_o),
+        .unimplemented_o(), .invalid_o(), .overflow_o(), .underflow_o(),
+        .yumi_i(sub_yumi)
+      );
+      bsg_fpu_mul #(.e_p(FP_E), .m_p(FP_M)) u_mul (
+        .clk_i(clk_i), .reset_i(reset_i), .en_i(1'b1),
+        .v_i(mul_v_i), .a_i(mul_a_i), .b_i(mul_b_i),
+        .ready_and_o(mul_ready),
+        .v_o(mul_v_o), .z_o(mul_z_o),
+        .unimplemented_o(), .invalid_o(), .overflow_o(), .underflow_o(),
+        .yumi_i(mul_yumi)
+      );
+      bsg_fpu_add_sub #(.e_p(FP_E), .m_p(FP_M)) u_add (
+        .clk_i(clk_i), .reset_i(reset_i), .en_i(1'b1),
+        .v_i(add_v_i), .a_i(add_a_i), .b_i(add_b_i), .sub_i(1'b0),
+        .ready_and_o(add_ready),
+        .v_o(add_v_o), .z_o(add_z_o),
+        .unimplemented_o(), .invalid_o(), .overflow_o(), .underflow_o(),
+        .yumi_i(add_yumi)
+      );
+    end
+  endgenerate
 
   // ----------------------------------------------------------
   // FSM
@@ -129,6 +163,7 @@ module belief_result_builder
   state_e state_r;
   logic [2:0] idx_r;
   logic [31:0] diff_hold_r;
+  logic [31:0] sq_hold_r;
   logic [31:0] acc_r;
 
   // Input muxing
@@ -145,14 +180,14 @@ module belief_result_builder
       end
       ISSUE_MUL: begin
         mul_v_i = 1'b1;
-        mul_a_i = sub_z_o;  // diff
-        mul_b_i = sub_z_o;  // diff
+        mul_a_i = diff_hold_r;
+        mul_b_i = diff_hold_r;
         sub_yumi = 1'b1;
       end
       ISSUE_ADD: begin
         add_v_i = 1'b1;
         add_a_i = acc_r;
-        add_b_i = mul_z_o;  // sq
+        add_b_i = sq_hold_r;
         mul_yumi = 1'b1;
       end
       WAIT_ADD: begin
@@ -198,7 +233,10 @@ module belief_result_builder
         end
 
         WAIT_SUB: begin
-          if (sub_v_o) state_r <= ISSUE_MUL;
+          if (sub_v_o) begin
+            diff_hold_r <= sub_z_o;
+            state_r <= ISSUE_MUL;
+          end
         end
 
         ISSUE_MUL: begin
@@ -207,7 +245,7 @@ module belief_result_builder
 
         WAIT_MUL: begin
           if (mul_v_o) begin
-            diff_hold_r <= mul_z_o;
+            sq_hold_r <= mul_z_o;
             state_r <= ISSUE_ADD;
           end
         end

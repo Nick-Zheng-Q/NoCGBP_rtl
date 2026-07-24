@@ -1,0 +1,4 @@
+top: fp_shared_equivalence_top
+top_sv: tops/unit/fp_shared_equivalence_top.sv
+rtl_f: tests/unit/fp_shared_equivalence.f
+verilator_warnings: none

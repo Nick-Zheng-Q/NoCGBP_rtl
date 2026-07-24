@@ -248,6 +248,11 @@ module compute_unit_wrapper
   logic [2:0] core_fma_req_op [12], ba_fma_req_op [12];
   fp32_t core_fma_req_a [12], core_fma_req_b [12], core_fma_req_c [12];
   fp32_t core_fma_rsp_z [12];
+  logic [7:0] core_aux_fma_req_valid, core_aux_fma_req_ready;
+  logic [7:0] core_aux_fma_rsp_valid;
+  logic [2:0] core_aux_fma_req_op [8];
+  fp32_t core_aux_fma_req_a [8], core_aux_fma_req_b [8];
+  fp32_t core_aux_fma_req_c [8], core_aux_fma_rsp_z [8];
   fp32_t ba_fma_req_a [12], ba_fma_req_b [12], ba_fma_req_c [12];
   fp32_t ba_fma_rsp_z [12];
   logic [7:0] ba_fma_req_tag [12], ba_fma_rsp_tag [12];
@@ -274,6 +279,14 @@ module compute_unit_wrapper
       .core_fma_op_i(core_fma_req_op), .core_fma_a_i(core_fma_req_a),
       .core_fma_b_i(core_fma_req_b), .core_fma_c_i(core_fma_req_c),
       .core_fma_valid_o(core_fma_rsp_valid), .core_fma_z_o(core_fma_rsp_z),
+      .aux_fma_valid_i(core_aux_fma_req_valid),
+      .aux_fma_ready_o(core_aux_fma_req_ready),
+      .aux_fma_op_i(core_aux_fma_req_op),
+      .aux_fma_a_i(core_aux_fma_req_a),
+      .aux_fma_b_i(core_aux_fma_req_b),
+      .aux_fma_c_i(core_aux_fma_req_c),
+      .aux_fma_valid_o(core_aux_fma_rsp_valid),
+      .aux_fma_z_o(core_aux_fma_rsp_z),
       .ba_fma_valid_i(ba_fma_valid_i), .ba_fma_ready_o(ba_fma_ready_o),
       .ba_fma_op_i(ba_fma_req_op), .ba_fma_a_i(ba_fma_req_a),
       .ba_fma_b_i(ba_fma_req_b), .ba_fma_c_i(ba_fma_req_c),
@@ -328,6 +341,14 @@ module compute_unit_wrapper
       .shared_fma_c_o(core_fma_req_c),
       .shared_fma_valid_i(core_fma_rsp_valid),
       .shared_fma_z_i(core_fma_rsp_z),
+      .shared_aux_fma_valid_o(core_aux_fma_req_valid),
+      .shared_aux_fma_ready_i(core_aux_fma_req_ready),
+      .shared_aux_fma_op_o(core_aux_fma_req_op),
+      .shared_aux_fma_a_o(core_aux_fma_req_a),
+      .shared_aux_fma_b_o(core_aux_fma_req_b),
+      .shared_aux_fma_c_o(core_aux_fma_req_c),
+      .shared_aux_fma_valid_i(core_aux_fma_rsp_valid),
+      .shared_aux_fma_z_i(core_aux_fma_rsp_z),
       .shared_div_valid_o(core_div_req_valid),
       .shared_div_ready_i(core_div_req_ready),
       .shared_div_a_o(core_div_req_a),

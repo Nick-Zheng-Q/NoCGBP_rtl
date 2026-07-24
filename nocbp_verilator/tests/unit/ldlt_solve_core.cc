@@ -127,7 +127,9 @@ static std::vector<std::vector<float>> run_ldlt_case(
     const std::vector<ldlt::fp32_t>& A_flat,
     const std::vector<std::vector<float>>& B,
     int d_dim,
-    int timeout_cycles = 5000) {
+    int timeout_cycles = 5000,
+    bool regularize = false,
+    float diag_lambda = 0.0f) {
 
   reset(d);
 
@@ -139,13 +141,23 @@ static std::vector<std::vector<float>> run_ldlt_case(
     for (int c = 0; c < nrhs; ++c)
       d->ldlt_req_B_flat_i[r * 7 + c] = f2u(B[r][c]);
 
-  d->ldlt_req_diag_lambda_i   = f2u(0.0f);
+  d->ldlt_req_diag_lambda_i   = f2u(diag_lambda);
   d->ldlt_req_pivot_eps_i     = f2u(1e-12f);
-  d->ldlt_req_regularize_en_i = 0;
+  d->ldlt_req_regularize_en_i = regularize;
   d->ldlt_rsp_ready_i         = 1;
 
   // Golden reference, step-by-step.
-  ldlt::Result golden = ldlt::solve(A_flat, B, d_dim, nrhs, NOCBP_DEBUG);
+  std::vector<ldlt::fp32_t> golden_A = A_flat;
+  if (regularize) {
+    int packed_idx = 0;
+    for (int row = 0; row < d_dim; ++row) {
+      for (int col = row; col < d_dim; ++col, ++packed_idx) {
+        if (row == col)
+          golden_A[packed_idx] = f2u(u2f(golden_A[packed_idx]) + diag_lambda);
+      }
+    }
+  }
+  ldlt::Result golden = ldlt::solve(golden_A, B, d_dim, nrhs, NOCBP_DEBUG);
 
   d->ldlt_req_valid_i = 1;
   tick(d);
@@ -156,8 +168,31 @@ static std::vector<std::vector<float>> run_ldlt_case(
   std::array<int, 10> state_cycles{};
   std::array<int, 32> uop_cycles{};
   std::array<int, 14> wait_cycles{};
+  uint64_t scalar_add_issues = 0;
+  uint64_t scalar_mul_issues = 0;
+  uint64_t vector_add_lane_issues = 0;
+  uint64_t vector_mul_lane_issues = 0;
+  uint64_t fma_lane_issues = 0;
+  uint64_t div_issues = 0;
+  uint64_t max_equivalent_fma_demand = 0;
+  uint64_t over_9_cycles = 0;
   while (!d->ldlt_rsp_valid_o && cycles < timeout_cycles) {
-    tick(d);
+    d->clk_i = 0;
+    d->eval();
+    const unsigned converted_add_mul = __builtin_popcount(
+        unsigned(d->rootp->ldlt_solve_core_top__DOT__ldlt_aux_valid));
+    const unsigned fma = __builtin_popcount(
+        unsigned(d->rootp->ldlt_solve_core_top__DOT__u_ldlt__DOT__fma_v_i));
+    const unsigned equivalent_fma_demand = converted_add_mul + fma;
+    vector_add_lane_issues += converted_add_mul;
+    fma_lane_issues += fma;
+    div_issues +=
+        d->rootp->ldlt_solve_core_top__DOT__u_fabric__DOT__div_in_valid;
+    if (equivalent_fma_demand > max_equivalent_fma_demand)
+      max_equivalent_fma_demand = equivalent_fma_demand;
+    over_9_cycles += equivalent_fma_demand > 9;
+    d->clk_i = 1;
+    d->eval();
     const int state = d->rootp->ldlt_solve_core_top__DOT__u_ldlt__DOT__state_r;
     const int uop = d->rootp->ldlt_solve_core_top__DOT__u_ldlt__DOT__uop_r;
     const int wait = d->rootp->ldlt_solve_core_top__DOT__u_ldlt__DOT__wait_kind_r;
@@ -188,9 +223,27 @@ static std::vector<std::vector<float>> run_ldlt_case(
   }
   check(d->ldlt_rsp_fail_o == 0, (name + ": no fail").c_str());
   std::printf("  %s: cycles=%d\n", name.c_str(), cycles);
-  if (d_dim == 6 && nrhs == 7) {
-    check(cycles == 178,
-          (name + ": exact response-chaining latency").c_str());
+  const uint64_t equivalent_ops = scalar_add_issues + scalar_mul_issues
+      + vector_add_lane_issues + vector_mul_lane_issues + fma_lane_issues;
+  const double shared_util = cycles == 0
+      ? 0.0 : 100.0 * double(equivalent_ops) / double(cycles * 9);
+  std::printf("  UTIL %s scalar_add=%llu scalar_mul=%llu vector_add=%llu vector_mul=%llu fma=%llu div=%llu model_ops=%llu max_same_cycle=%llu over_9_cycles=%llu average_lane_util=%.2f%%\n",
+      name.c_str(),
+      (unsigned long long)scalar_add_issues,
+      (unsigned long long)scalar_mul_issues,
+      (unsigned long long)vector_add_lane_issues,
+      (unsigned long long)vector_mul_lane_issues,
+      (unsigned long long)fma_lane_issues,
+      (unsigned long long)div_issues,
+      (unsigned long long)equivalent_ops,
+      (unsigned long long)max_equivalent_fma_demand,
+      (unsigned long long)over_9_cycles,
+      shared_util);
+  if (d_dim == 6 && nrhs == 7 && !regularize) {
+    // The shared fabric registers each selected operation before the
+    // two-cycle FMA pipeline.
+    check(cycles == 212,
+          (name + ": registered shared-FMA response latency").c_str());
   }
   if (d_dim == 6 && nrhs == 7) {
     std::printf("  profile states:");
@@ -317,6 +370,22 @@ void test_ldlt_solve_core_6x6_identity(Vldlt_solve_core_top* d) {
   }
 }
 
+void test_ldlt_solve_core_6x6_regularized(Vldlt_solve_core_top* d) {
+  std::printf("\n=== ldlt_solve_core 6x6 regularized ===\n");
+  std::vector<ldlt::fp32_t> A(21, f2u(0.0f));
+  for (int row = 0; row < 6; row++) {
+    int idx = row * 6 - row * (row - 1) / 2;
+    A[idx] = f2u(1.0f);
+  }
+  std::vector<std::vector<float>> B(6, std::vector<float>(7, 0.0f));
+  for (int row = 0; row < 6; ++row)
+    for (int rhs = 0; rhs < 7; ++rhs)
+      B[row][rhs] = float((row + 1) * (rhs + 1)) * 0.125f;
+
+  run_ldlt_case(d, "ldlt 6x6 regularized", 2, 7, A, B, 6,
+                5000, true, 0.25f);
+}
+
 void test_ldlt_solve_core_6x6_nrhs7_diag(Vldlt_solve_core_top* d) {
   std::printf("\n=== ldlt_solve_core 6x6 nrhs=7 diagonal RHS ===\n");
   std::vector<ldlt::fp32_t> A(21, f2u(0.0f));
@@ -422,6 +491,7 @@ int run_test(int argc, char** argv) {
   test_ldlt_solve_core_3x3(dut);
   test_ldlt_solve_core_3x3_nrhs4(dut);
   test_ldlt_solve_core_6x6_identity(dut);
+  test_ldlt_solve_core_6x6_regularized(dut);
   test_ldlt_solve_core_6x6_nrhs7_diag(dut);
   test_ldlt_solve_core_6x6_nrhs7_spd(dut);
   test_ldlt_solve_core_ba_region_regression(dut);

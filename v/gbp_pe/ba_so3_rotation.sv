@@ -487,7 +487,8 @@ module ba_so3_rotation_shared
             end else begin
               for (int lane = 0; lane < 12; lane++) if (ext_fma_valid_i[lane]) begin
                 if (!finite(ext_fma_z_flat_i[lane*32 +: 32])
-                    || (ext_fma_z_flat_i[lane*32 +: 32][30:0] > FP_ONE[30:0])) begin
+                    || ((ext_fma_z_flat_i[lane*32 +: 32] & 32'h7fff_ffff)
+                        > (FP_ONE & 32'h7fff_ffff))) begin
                   fail_r <= 1'b1;
                   issue_pending_r <= '0;
                   state_r <= STS_DONE;

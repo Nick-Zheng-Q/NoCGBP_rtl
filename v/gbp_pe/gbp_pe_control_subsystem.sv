@@ -599,6 +599,12 @@ module gbp_pe_control_subsystem
     end
   end
 
+  // These command-stream signals are used by the scanner gating below.
+  // Declare them before first use for Design Compiler's SystemVerilog parser.
+  logic [CTX_IDX_W-1:0] cmd_ctx_idx_r;
+  logic                 stream_cmd_active_r;
+  logic                 scan_stream_allowed_w;
+
   // adjacency backpressure: scanner stalls when the local reader is busy.
   // Send every adjacency entry to the fetch scoreboard, including local
   // entries.  The scoreboard uses adj_last_i to know that all dependencies for
@@ -674,7 +680,6 @@ module gbp_pe_control_subsystem
   logic [CTX_IDX_W-1:0] cmd_pick_idx;
   logic                 cmd_pick_found;
   logic                 cmd_valid_r;
-  logic [CTX_IDX_W-1:0] cmd_ctx_idx_r;
   logic [NODE_ID_W-1:0] cmd_node_id_r;
   logic                 cmd_is_factor_r;
   logic                 cmd_is_ba_factor_r;
@@ -688,13 +693,11 @@ module gbp_pe_control_subsystem
   logic                 stream_msg_valid_r;
   logic [SPM_ADDR_W-1:0] stream_msg_base_r;
   logic [15:0]          stream_msg_nbeats_r;
-  logic                 stream_cmd_active_r;
   logic [ADJ_COUNT_W-1:0] stream_descriptor_count_r;
   logic                 last_ba_cmd_valid_r;
   logic [NODE_ID_W-1:0] last_ba_cmd_node_id_r;
   logic                 remote_stream_ctx_owned;
   logic                 remote_stream_ctx_active;
-  logic                 scan_stream_allowed_w;
   wire                  lr_stream_cmd_start_w;
   wire                  cmd_load_w;
   wire                  cmd_fire_w = cmd_valid_r && cmd_ready_i;

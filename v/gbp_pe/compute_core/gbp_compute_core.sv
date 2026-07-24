@@ -60,6 +60,14 @@ module gbp_compute_core
     output fp32_t shared_fma_c_o [12],
     input logic [11:0] shared_fma_valid_i,
     input fp32_t shared_fma_z_i [12],
+    output logic [7:0] shared_aux_fma_valid_o,
+    input logic [7:0] shared_aux_fma_ready_i,
+    output logic [2:0] shared_aux_fma_op_o [8],
+    output fp32_t shared_aux_fma_a_o [8],
+    output fp32_t shared_aux_fma_b_o [8],
+    output fp32_t shared_aux_fma_c_o [8],
+    input logic [7:0] shared_aux_fma_valid_i,
+    input fp32_t shared_aux_fma_z_i [8],
     output logic shared_div_valid_o,
     input logic shared_div_ready_i,
     output fp32_t shared_div_a_o,
@@ -216,8 +224,13 @@ module gbp_compute_core
   logic [GBP_MAX_VAR_DIM*32-1:0]    cav_eta_flat;
   logic [GBP_MAX_PACKED_VAR*32-1:0] cav_L_flat;
   logic cav_stream_error;
+  logic [7:0] cav_aux_valid, cav_aux_ready, cav_aux_rsp_valid;
+  logic [2:0] cav_aux_op [8];
+  fp32_t cav_aux_a [8], cav_aux_b [8], cav_aux_c [8], cav_aux_z [8];
 
-  cavity_builder u_cav (
+  cavity_builder #(
+      .EXTERNAL_SHARED_ARITH_P(EXTERNAL_SHARED_ARITH_P)
+  ) u_cav (
       .clk_i              (clk_i),
       .reset_i            (reset_i),
       .dim_o_i            (cmd_r.dim_o),
@@ -232,7 +245,15 @@ module gbp_compute_core
       .cav_ready_i        (cav_ready),
       .cav_eta_flat_o     (cav_eta_flat),
       .cav_L_flat_o       (cav_L_flat),
-      .stream_error_o     (cav_stream_error)
+      .stream_error_o     (cav_stream_error),
+      .shared_fma_valid_o (cav_aux_valid),
+      .shared_fma_ready_i (cav_aux_ready),
+      .shared_fma_op_o    (cav_aux_op),
+      .shared_fma_a_o     (cav_aux_a),
+      .shared_fma_b_o     (cav_aux_b),
+      .shared_fma_c_o     (cav_aux_c),
+      .shared_fma_valid_i (cav_aux_rsp_valid),
+      .shared_fma_z_i     (cav_aux_z)
   );
 
   // RHS builder (combinational)
@@ -267,6 +288,15 @@ module gbp_compute_core
   logic [2:0] ldlt_fma_req_op [8];
   fp32_t ldlt_fma_req_a [8], ldlt_fma_req_b [8], ldlt_fma_req_c [8];
   fp32_t ldlt_fma_rsp_z [8];
+  logic [7:0] ldlt_aux_valid, ldlt_aux_ready, ldlt_aux_rsp_valid;
+  logic [2:0] ldlt_aux_op [8];
+  fp32_t ldlt_aux_a [8], ldlt_aux_b [8], ldlt_aux_c [8], ldlt_aux_z [8];
+  logic [7:0] acc_aux_valid, acc_aux_ready, acc_aux_rsp_valid;
+  logic [2:0] acc_aux_op [8];
+  fp32_t acc_aux_a [8], acc_aux_b [8], acc_aux_c [8], acc_aux_z [8];
+  logic brb_aux_valid, brb_aux_ready, brb_aux_rsp_valid;
+  logic [2:0] brb_aux_op;
+  fp32_t brb_aux_a, brb_aux_b, brb_aux_c, brb_aux_z;
   logic ldlt_div_req_valid, ldlt_div_req_ready, ldlt_div_rsp_valid;
   fp32_t ldlt_div_req_a, ldlt_div_req_b, ldlt_div_rsp_z;
 
@@ -312,6 +342,61 @@ module gbp_compute_core
       end
     end
   end
+
+  // The common core is single issue, so only one of these converted
+  // add/multiply clients is active at a time. Keep the logical lane number
+  // unchanged and let the outer fabric place accepted requests on any
+  // unclaimed physical FMA lane.
+  always_comb begin
+    shared_aux_fma_valid_o = '0;
+    // Ready must not depend on valid.  The cavity, accumulator, and LDLT
+    // vector paths first check that every required lane is ready and only
+    // then assert their request valids.
+    cav_aux_ready = shared_aux_fma_ready_i;
+    acc_aux_ready = shared_aux_fma_ready_i;
+    ldlt_aux_ready = shared_aux_fma_ready_i;
+    brb_aux_ready = shared_aux_fma_ready_i[0];
+    cav_aux_rsp_valid = shared_aux_fma_valid_i;
+    acc_aux_rsp_valid = shared_aux_fma_valid_i;
+    ldlt_aux_rsp_valid = shared_aux_fma_valid_i;
+    brb_aux_rsp_valid = shared_aux_fma_valid_i[0];
+    brb_aux_z = shared_aux_fma_z_i[0];
+    for (int lane = 0; lane < 8; lane++) begin
+      shared_aux_fma_op_o[lane] = '0;
+      shared_aux_fma_a_o[lane] = '0;
+      shared_aux_fma_b_o[lane] = '0;
+      shared_aux_fma_c_o[lane] = '0;
+      cav_aux_z[lane] = shared_aux_fma_z_i[lane];
+      acc_aux_z[lane] = shared_aux_fma_z_i[lane];
+      ldlt_aux_z[lane] = shared_aux_fma_z_i[lane];
+      if (cav_aux_valid[lane]) begin
+        shared_aux_fma_valid_o[lane] = 1'b1;
+        shared_aux_fma_op_o[lane] = cav_aux_op[lane];
+        shared_aux_fma_a_o[lane] = cav_aux_a[lane];
+        shared_aux_fma_b_o[lane] = cav_aux_b[lane];
+        shared_aux_fma_c_o[lane] = cav_aux_c[lane];
+      end else if (acc_aux_valid[lane]) begin
+        shared_aux_fma_valid_o[lane] = 1'b1;
+        shared_aux_fma_op_o[lane] = acc_aux_op[lane];
+        shared_aux_fma_a_o[lane] = acc_aux_a[lane];
+        shared_aux_fma_b_o[lane] = acc_aux_b[lane];
+        shared_aux_fma_c_o[lane] = acc_aux_c[lane];
+      end else if ((lane == 0) && brb_aux_valid) begin
+        shared_aux_fma_valid_o[lane] = 1'b1;
+        shared_aux_fma_op_o[lane] = brb_aux_op;
+        shared_aux_fma_a_o[lane] = brb_aux_a;
+        shared_aux_fma_b_o[lane] = brb_aux_b;
+        shared_aux_fma_c_o[lane] = brb_aux_c;
+      end else if (ldlt_aux_valid[lane]) begin
+        shared_aux_fma_valid_o[lane] = 1'b1;
+        shared_aux_fma_op_o[lane] = ldlt_aux_op[lane];
+        shared_aux_fma_a_o[lane] = ldlt_aux_a[lane];
+        shared_aux_fma_b_o[lane] = ldlt_aux_b[lane];
+        shared_aux_fma_c_o[lane] = ldlt_aux_c[lane];
+      end
+    end
+  end
+
   assign shared_div_valid_o = ldlt_div_req_valid;
   assign shared_div_a_o = ldlt_div_req_a;
   assign shared_div_b_o = ldlt_div_req_b;
@@ -373,6 +458,13 @@ module gbp_compute_core
       assign int_ldlt_regularized = 1'b0;
       assign int_ldlt_nan_guard   = 1'b0;
       assign int_ldlt_min_pivot   = '0;
+      assign ldlt_aux_valid = '0;
+      for (genvar lane = 0; lane < 8; lane++) begin : gen_no_ldlt_aux
+        assign ldlt_aux_op[lane] = '0;
+        assign ldlt_aux_a[lane] = '0;
+        assign ldlt_aux_b[lane] = '0;
+        assign ldlt_aux_c[lane] = '0;
+      end
     end else begin : gen_internal_ldlt
       ldlt_solve_core #(
           .EXTERNAL_SHARED_ARITH_P(EXTERNAL_SHARED_ARITH_P)
@@ -404,6 +496,14 @@ module gbp_compute_core
           .shared_fma_c_o     (ldlt_fma_req_c),
           .shared_fma_valid_i (ldlt_fma_rsp_valid),
           .shared_fma_z_i     (ldlt_fma_rsp_z),
+          .shared_aux_fma_valid_o(ldlt_aux_valid),
+          .shared_aux_fma_ready_i(ldlt_aux_ready),
+          .shared_aux_fma_op_o(ldlt_aux_op),
+          .shared_aux_fma_a_o(ldlt_aux_a),
+          .shared_aux_fma_b_o(ldlt_aux_b),
+          .shared_aux_fma_c_o(ldlt_aux_c),
+          .shared_aux_fma_valid_i(ldlt_aux_rsp_valid),
+          .shared_aux_fma_z_i(ldlt_aux_z),
           .shared_div_valid_o (ldlt_div_req_valid),
           .shared_div_ready_i (ldlt_div_req_ready),
           .shared_div_a_o     (ldlt_div_req_a),
@@ -527,8 +627,9 @@ module gbp_compute_core
   logic        acc_degree_mismatch;
   logic [GBP_MAX_VAR_DIM*32-1:0]    acc_eta_flat;
   logic [GBP_MAX_PACKED_VAR*32-1:0] acc_L_flat;
-
-  packed_accumulator u_acc (
+  packed_accumulator #(
+      .EXTERNAL_SHARED_ARITH_P(EXTERNAL_SHARED_ARITH_P)
+  ) u_acc (
       .clk_i              (clk_i),
       .reset_i            (reset_i),
       .start_valid_i      (acc_start_valid),
@@ -548,7 +649,15 @@ module gbp_compute_core
       .acc_eta_flat_o     (acc_eta_flat),
       .acc_L_flat_o       (acc_L_flat),
       .msg_count_o        (acc_msg_count),
-      .degree_mismatch_o  (acc_degree_mismatch)
+      .degree_mismatch_o  (acc_degree_mismatch),
+      .shared_fma_valid_o (acc_aux_valid),
+      .shared_fma_ready_i (acc_aux_ready),
+      .shared_fma_op_o    (acc_aux_op),
+      .shared_fma_a_o     (acc_aux_a),
+      .shared_fma_b_o     (acc_aux_b),
+      .shared_fma_c_o     (acc_aux_c),
+      .shared_fma_valid_i (acc_aux_rsp_valid),
+      .shared_fma_z_i     (acc_aux_z)
   );
 
   // Belief solve adapter
@@ -584,8 +693,9 @@ module gbp_compute_core
   logic [31:0] brb_residual;
   logic        brb_fail, brb_regularized, brb_nan_guard, brb_degree_mismatch;
   logic [31:0] brb_min_pivot;
-
-  belief_result_builder u_brb (
+  belief_result_builder #(
+      .EXTERNAL_SHARED_ARITH_P(EXTERNAL_SHARED_ARITH_P)
+  ) u_brb (
       .clk_i                     (clk_i),
       .reset_i                   (reset_i),
       .valid_i                   (brb_valid),
@@ -611,7 +721,15 @@ module gbp_compute_core
       .result_regularized_o      (brb_regularized),
       .result_nan_guard_o        (brb_nan_guard),
       .result_degree_mismatch_o  (brb_degree_mismatch),
-      .result_min_pivot_o        (brb_min_pivot)
+      .result_min_pivot_o        (brb_min_pivot),
+      .shared_fma_valid_o        (brb_aux_valid),
+      .shared_fma_ready_i        (brb_aux_ready),
+      .shared_fma_op_o           (brb_aux_op),
+      .shared_fma_a_o            (brb_aux_a),
+      .shared_fma_b_o            (brb_aux_b),
+      .shared_fma_c_o            (brb_aux_c),
+      .shared_fma_valid_i        (brb_aux_rsp_valid),
+      .shared_fma_z_i            (brb_aux_z)
   );
 
   // ----------------------------------------------------------

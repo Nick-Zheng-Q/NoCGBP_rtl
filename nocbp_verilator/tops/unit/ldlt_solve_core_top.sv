@@ -32,6 +32,9 @@ module ldlt_solve_core_top
   logic [7:0] ldlt_fma_valid, ldlt_fma_rsp_valid;
   logic [2:0] ldlt_fma_op [8];
   fp32_t ldlt_fma_a [8], ldlt_fma_b [8], ldlt_fma_c [8], ldlt_fma_z [8];
+  logic [7:0] ldlt_aux_valid, ldlt_aux_ready, ldlt_aux_rsp_valid;
+  logic [2:0] ldlt_aux_op [8];
+  fp32_t ldlt_aux_a [8], ldlt_aux_b [8], ldlt_aux_c [8], ldlt_aux_z [8];
   logic ldlt_div_valid, ldlt_div_ready, ldlt_div_rsp_valid;
   fp32_t ldlt_div_a, ldlt_div_b, ldlt_div_z;
 
@@ -89,6 +92,14 @@ module ldlt_solve_core_top
     .shared_fma_c_o       (ldlt_fma_c),
     .shared_fma_valid_i   (ldlt_fma_rsp_valid),
     .shared_fma_z_i       (ldlt_fma_z),
+    .shared_aux_fma_valid_o(ldlt_aux_valid),
+    .shared_aux_fma_ready_i(ldlt_aux_ready),
+    .shared_aux_fma_op_o  (ldlt_aux_op),
+    .shared_aux_fma_a_o   (ldlt_aux_a),
+    .shared_aux_fma_b_o   (ldlt_aux_b),
+    .shared_aux_fma_c_o   (ldlt_aux_c),
+    .shared_aux_fma_valid_i(ldlt_aux_rsp_valid),
+    .shared_aux_fma_z_i   (ldlt_aux_z),
     .shared_div_valid_o   (ldlt_div_valid),
     .shared_div_ready_i   (ldlt_div_ready),
     .shared_div_a_o       (ldlt_div_a),
@@ -102,7 +113,12 @@ module ldlt_solve_core_top
     .core_fma_valid_i(core_fma_valid), .core_fma_op_i(core_fma_op),
     .core_fma_a_i(core_fma_a), .core_fma_b_i(core_fma_b),
     .core_fma_c_i(core_fma_c), .core_fma_valid_o(core_fma_rsp_valid),
-    .core_fma_z_o(core_fma_z), .ba_fma_valid_i('1),
+    .core_fma_z_o(core_fma_z),
+    .aux_fma_valid_i(ldlt_aux_valid), .aux_fma_ready_o(ldlt_aux_ready),
+    .aux_fma_op_i(ldlt_aux_op), .aux_fma_a_i(ldlt_aux_a),
+    .aux_fma_b_i(ldlt_aux_b), .aux_fma_c_i(ldlt_aux_c),
+    .aux_fma_valid_o(ldlt_aux_rsp_valid), .aux_fma_z_o(ldlt_aux_z),
+    .ba_fma_valid_i('1),
     .ba_fma_ready_o(unused_ba_fma_ready), .ba_fma_op_i('{default:'0}),
     .ba_fma_a_i('{default:'0}), .ba_fma_b_i('{default:'0}),
     .ba_fma_c_i('{default:'0}), .ba_fma_tag_i('{default:'0}),

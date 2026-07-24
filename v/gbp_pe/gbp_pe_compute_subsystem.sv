@@ -650,6 +650,16 @@ module gbp_pe_compute_subsystem
     end
   end
 
+  // These write-stream signals are used by the completion and BA state logic
+  // below. Declare them before first use for Design Compiler's parser.
+  logic              wse_desc_valid;
+  logic              wse_desc_ready;
+  logic              wse_word_ready;
+  logic [FP32_W-1:0] ba_command_damping;
+  logic [15:0]       ba_drop_word_count;
+  wire               ba_cache_write_active;
+  wire               ba_drop_write_active;
+
   assign done_q_empty_w     = (done_q_count_r == 2'd0);
   assign done_q_full_w      = (done_q_count_r == 2'(DONE_Q_DEPTH));
   // A completion becomes externally visible only after the write stream has
@@ -720,6 +730,8 @@ module gbp_pe_compute_subsystem
   operand_stream_kind_e dispatcher_req_kind;
   logic [SPM_ADDR_W-1:0] dispatcher_req_base_addr;
   logic [15:0] dispatcher_req_nbeats;
+  logic operand_asm_valid;
+  operand_stream_beat_t operand_asm;
 
   always_comb begin
     ba_raw_req_valid = (ba_state_r == BA_LOAD) && (ba_raw_desc_idx_r < 3'd4);
@@ -818,9 +830,9 @@ module gbp_pe_compute_subsystem
       .desc_op_id_i    (dispatcher_desc_op_id),
       .desc_base_addr_i(dispatcher_desc_base_addr),
       .desc_nbeats_i   (dispatcher_desc_nbeats),
-      .operand_valid_o (),
+      .operand_valid_o (operand_asm_valid),
       .operand_ready_i ((ba_state_r == BA_LOAD) ? 1'b1 : wrapper_operand_ready),
-      .operand_o       (),
+      .operand_o       (operand_asm),
       .spm_rd_valid_o  (spm_rd0_valid_o),
       .spm_rd_ready_i  (spm_rd0_ready_i),
       .spm_rd_addr_o   (spm_rd0_addr_o),
@@ -831,7 +843,7 @@ module gbp_pe_compute_subsystem
   always_comb begin
     asm_operand_data_flat = '0;
     for (int i = 0; i < OPERAND_STREAM_WIDTH; i++)
-    asm_operand_data_flat[i*32+:32] = u_op_asm.operand_o.data[i];
+    asm_operand_data_flat[i*32+:32] = operand_asm.data[i];
   end
 
   always_comb begin : ba_operand_format
@@ -1028,33 +1040,33 @@ module gbp_pe_compute_subsystem
           ba_raw_desc_idx_r <= ba_raw_desc_idx_r + 1'b1;
       end
 
-      if ((ba_state_r == BA_LOAD) && u_op_asm.operand_valid_o) begin
+      if ((ba_state_r == BA_LOAD) && operand_asm_valid) begin
         for (int i = 0; i < OPERAND_STREAM_WIDTH; i++) begin
-          scalar_index = int'(u_op_asm.operand_o.beat_idx) * OPERAND_STREAM_WIDTH + i;
-          unique case (u_op_asm.operand_o.kind)
+          scalar_index = int'(operand_asm.beat_idx) * OPERAND_STREAM_WIDTH + i;
+          unique case (operand_asm.kind)
             OST_BA_RECORD: begin
               if (scalar_index < BA_FACTOR_STATE_WORDS)
-                ba_record_r[scalar_index] <= u_op_asm.operand_o.data[i];
+                ba_record_r[scalar_index] <= operand_asm.data[i];
             end
             OST_BA_INTRINSICS: begin
               if (scalar_index < BA_GLOBAL_CONFIG_WORDS)
-                ba_intrinsics_r[scalar_index] <= u_op_asm.operand_o.data[i];
-              if (u_op_asm.operand_o.last)
+                ba_intrinsics_r[scalar_index] <= operand_asm.data[i];
+              if (operand_asm.last)
                 ba_intrinsics_valid_r <= 1'b1;
             end
             OST_BA_OTHER_STATE: begin
               if (scalar_index < BA_REMOTE_CAMERA_SNAPSHOT_WORDS)
-                ba_other_state_r[scalar_index] <= u_op_asm.operand_o.data[i];
+                ba_other_state_r[scalar_index] <= operand_asm.data[i];
             end
             OST_BA_TARGET_STATE: begin
               if (scalar_index < BA_REMOTE_CAMERA_SNAPSHOT_WORDS)
-                ba_target_state_r[scalar_index] <= u_op_asm.operand_o.data[i];
+                ba_target_state_r[scalar_index] <= operand_asm.data[i];
             end
             default: begin end
           endcase
         end
-        if ((u_op_asm.operand_o.kind == OST_BA_TARGET_STATE)
-            && u_op_asm.operand_o.last) begin
+        if ((operand_asm.kind == OST_BA_TARGET_STATE)
+            && operand_asm.last) begin
           ba_state_r <= BA_POLICY_START;
         end
       end
@@ -1260,15 +1272,15 @@ module gbp_pe_compute_subsystem
       .rd_req_nbeats_o   (wrapper_rd_req_nbeats),
       .rd_req_kind_o     (wrapper_rd_req_kind),
 
-      .operand_valid_i    ((ba_core_state_r == BA_CORE_ACTIVE) ? ba_emit_valid : u_op_asm.operand_valid_o),
+      .operand_valid_i    ((ba_core_state_r == BA_CORE_ACTIVE) ? ba_emit_valid : operand_asm_valid),
       .operand_ready_o    (wrapper_operand_ready),
-      .operand_kind_i     ((ba_core_state_r == BA_CORE_ACTIVE) ? ba_emit_kind : u_op_asm.operand_o.kind),
-      .operand_ctx_id_i   ((ba_core_state_r == BA_CORE_ACTIVE) ? ba_core_cmd_r.ctx_id : u_op_asm.operand_o.ctx_id),
-      .operand_op_id_i    ((ba_core_state_r == BA_CORE_ACTIVE) ? ba_core_cmd_r.op_id : u_op_asm.operand_o.op_id),
-      .operand_beat_idx_i ((ba_core_state_r == BA_CORE_ACTIVE) ? ba_emit_beat_r : u_op_asm.operand_o.beat_idx),
+      .operand_kind_i     ((ba_core_state_r == BA_CORE_ACTIVE) ? ba_emit_kind : operand_asm.kind),
+      .operand_ctx_id_i   ((ba_core_state_r == BA_CORE_ACTIVE) ? ba_core_cmd_r.ctx_id : operand_asm.ctx_id),
+      .operand_op_id_i    ((ba_core_state_r == BA_CORE_ACTIVE) ? ba_core_cmd_r.op_id : operand_asm.op_id),
+      .operand_beat_idx_i ((ba_core_state_r == BA_CORE_ACTIVE) ? ba_emit_beat_r : operand_asm.beat_idx),
       .operand_last_i     ((ba_core_state_r == BA_CORE_ACTIVE)
                            ? (ba_emit_beat_r + 1'b1 == ba_emit_nbeats)
-                           : u_op_asm.operand_o.last),
+                           : operand_asm.last),
       .operand_data_flat_i((ba_core_state_r == BA_CORE_ACTIVE) ? ba_emit_data_flat : asm_operand_data_flat),
 
       .wb_valid_o (wrapper_wb_valid),
@@ -1309,10 +1321,9 @@ module gbp_pe_compute_subsystem
   );
 
   // Writeback -> write_stream_engine adapter
-  logic wse_desc_valid, wse_desc_ready;
   logic [SPM_ADDR_W-1:0] wse_desc_base_addr;
   logic [          15:0] wse_desc_word_count;
-  logic wse_word_valid, wse_word_ready;
+  logic wse_word_valid;
   logic [FP32_W-1:0] wse_word_data;
   logic wb_wse_desc_valid, wb_wse_desc_ready;
   logic [SPM_ADDR_W-1:0] wb_wse_desc_base_addr;
@@ -1320,12 +1331,10 @@ module gbp_pe_compute_subsystem
   logic wb_wse_word_valid, wb_wse_word_ready;
   logic [FP32_W-1:0] wb_wse_word_data;
   logic [FP32_W-1:0] ba_cache_word_data;
-  logic [FP32_W-1:0] ba_command_damping;
-  logic [15:0] ba_drop_word_count;
   // Start cache maintenance during core arithmetic when the shared writer is
   // idle.  A core writeback already at either adapter boundary keeps priority;
   // once a cache descriptor is accepted, the transaction remains atomic.
-  wire ba_cache_write_active = (ba_state_r == BA_CACHE_WORDS)
+  assign ba_cache_write_active = (ba_state_r == BA_CACHE_WORDS)
                             || (ba_state_r == BA_CACHE_WAIT)
                             || ((ba_state_r == BA_CACHE_DESC)
                                 && wse_desc_ready
@@ -1333,7 +1342,7 @@ module gbp_pe_compute_subsystem
                                 && !wb_wse_desc_valid
                                 && !wrapper_completion_pending_r
                                 && done_q_empty_w);
-  wire ba_drop_write_active = (ba_state_r == BA_DROP_WORDS)
+  assign ba_drop_write_active = (ba_state_r == BA_DROP_WORDS)
                            || (ba_state_r == BA_DROP_WAIT)
                            || ((ba_state_r == BA_DROP_DESC)
                                && (ba_core_state_r == BA_CORE_IDLE)

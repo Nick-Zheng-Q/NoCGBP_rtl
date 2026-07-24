@@ -6,6 +6,9 @@
 
 module cavity_builder
   import gbp_op_pkg::*;
+#(
+  parameter bit EXTERNAL_SHARED_ARITH_P = 1'b0
+)
 (
   input  logic     clk_i,
   input  logic     reset_i,
@@ -25,7 +28,16 @@ module cavity_builder
   output logic [GBP_MAX_VAR_DIM*32-1:0]    cav_eta_flat_o,
   output logic [GBP_MAX_PACKED_VAR*32-1:0] cav_L_flat_o,
 
-  output logic     stream_error_o
+  output logic     stream_error_o,
+
+  output logic [7:0] shared_fma_valid_o,
+  input  logic [7:0] shared_fma_ready_i,
+  output logic [2:0] shared_fma_op_o [8],
+  output fp32_t shared_fma_a_o [8],
+  output fp32_t shared_fma_b_o [8],
+  output fp32_t shared_fma_c_o [8],
+  input  logic [7:0] shared_fma_valid_i,
+  input  fp32_t shared_fma_z_i [8]
 );
 
   localparam int FP_E = 8;
@@ -76,14 +88,25 @@ module cavity_builder
   logic fp_sub_i;
 
   for (genvar l = 0; l < LANES; l++) begin : gen_add_lane
-    bsg_fpu_add_sub #(.e_p(FP_E), .m_p(FP_M)) u_fp (
-      .clk_i(clk_i), .reset_i(reset_i), .en_i(1'b1),
-      .v_i(fp_v_i[l]), .a_i(fp_a_i[l]), .b_i(fp_b_i[l]), .sub_i(fp_sub_i),
-      .ready_and_o(fp_ready[l]),
-      .v_o(fp_v_o[l]), .z_o(fp_z_o[l]),
-      .unimplemented_o(), .invalid_o(), .overflow_o(), .underflow_o(),
-      .yumi_i(fp_yumi[l])
-    );
+    assign shared_fma_valid_o[l] = EXTERNAL_SHARED_ARITH_P ? fp_v_i[l] : 1'b0;
+    assign shared_fma_op_o[l] = fp_sub_i ? 3'b010 : 3'b000;
+    assign shared_fma_a_o[l] = fp_sub_i ? 32'h3f80_0000 : 32'h3f80_0000;
+    assign shared_fma_b_o[l] = fp_sub_i ? fp_b_i[l] : fp_a_i[l];
+    assign shared_fma_c_o[l] = fp_sub_i ? fp_a_i[l] : fp_b_i[l];
+    if (EXTERNAL_SHARED_ARITH_P) begin : gen_shared_add
+      assign fp_ready[l] = shared_fma_ready_i[l];
+      assign fp_v_o[l] = shared_fma_valid_i[l];
+      assign fp_z_o[l] = shared_fma_z_i[l];
+    end else begin : gen_local_add
+      bsg_fpu_add_sub #(.e_p(FP_E), .m_p(FP_M)) u_fp (
+        .clk_i(clk_i), .reset_i(reset_i), .en_i(1'b1),
+        .v_i(fp_v_i[l]), .a_i(fp_a_i[l]), .b_i(fp_b_i[l]), .sub_i(fp_sub_i),
+        .ready_and_o(fp_ready[l]),
+        .v_o(fp_v_o[l]), .z_o(fp_z_o[l]),
+        .unimplemented_o(), .invalid_o(), .overflow_o(), .underflow_o(),
+        .yumi_i(fp_yumi[l])
+      );
+    end
   end
 
   logic [4:0] lane_abs_idx [LANES];

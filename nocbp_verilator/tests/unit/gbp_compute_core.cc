@@ -34,6 +34,20 @@ struct CoreProfile {
   uint64_t ldlt_fma_wait_exclusive = 0;
   uint64_t ldlt_div_wait_exclusive = 0;
   uint64_t ldlt_control_exclusive = 0;
+  uint64_t cavity_add_lane_issues = 0;
+  uint64_t accumulator_add_lane_issues = 0;
+  uint64_t belief_sub_issues = 0;
+  uint64_t belief_mul_issues = 0;
+  uint64_t belief_add_issues = 0;
+  uint64_t ldlt_scalar_add_issues = 0;
+  uint64_t ldlt_scalar_mul_issues = 0;
+  uint64_t ldlt_vector_add_lane_issues = 0;
+  uint64_t ldlt_vector_mul_lane_issues = 0;
+  uint64_t schur_fma_lane_issues = 0;
+  uint64_t equivalent_fma_lane_issues = 0;
+  uint64_t equivalent_fma_issue_cycles = 0;
+  uint64_t equivalent_fma_over_9_cycles = 0;
+  uint64_t equivalent_fma_max_demand = 0;
 };
 static CoreProfile g_prof;
 
@@ -52,6 +66,47 @@ static void profile_sample(Vgbp_compute_core_top* d) {
   g_prof.acc_state[r->gbp_compute_core_top__DOT__u_core__DOT__u_acc__DOT__state_r & 7]++;
   g_prof.brb_state[r->gbp_compute_core_top__DOT__u_core__DOT__u_brb__DOT__state_r & 15]++;
   g_prof.ldlt_state[r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__state_r & 15]++;
+  const unsigned cavity_add = __builtin_popcount(
+      unsigned(r->gbp_compute_core_top__DOT__u_core__DOT__u_cav__DOT__fp_v_i));
+  const unsigned accumulator_add = __builtin_popcount(
+      unsigned(r->gbp_compute_core_top__DOT__u_core__DOT__u_acc__DOT__fp_v_i));
+  const unsigned belief_sub =
+      r->gbp_compute_core_top__DOT__u_core__DOT__u_brb__DOT__sub_v_i;
+  const unsigned belief_mul =
+      r->gbp_compute_core_top__DOT__u_core__DOT__u_brb__DOT__mul_v_i;
+  const unsigned belief_add =
+      r->gbp_compute_core_top__DOT__u_core__DOT__u_brb__DOT__add_v_i;
+  const unsigned ldlt_scalar_add =
+      r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__add_v_i;
+  const unsigned ldlt_scalar_mul =
+      r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__mul_v_i;
+  const unsigned ldlt_vector_add = __builtin_popcount(
+      unsigned(r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__add_vec_v_i));
+  const unsigned ldlt_vector_mul = __builtin_popcount(
+      unsigned(r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__mul_vec_v_i));
+  const unsigned ldlt_fma = __builtin_popcount(
+      unsigned(r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__fma_v_i));
+  const unsigned schur_fma = __builtin_popcount(
+      unsigned(r->gbp_compute_core_top__DOT__u_core__DOT__u_schur__DOT__fma_v_i));
+  const unsigned equivalent_fma_demand =
+      cavity_add + accumulator_add + belief_sub + belief_mul + belief_add
+      + ldlt_scalar_add + ldlt_scalar_mul + ldlt_vector_add + ldlt_vector_mul
+      + ldlt_fma + schur_fma;
+  g_prof.cavity_add_lane_issues += cavity_add;
+  g_prof.accumulator_add_lane_issues += accumulator_add;
+  g_prof.belief_sub_issues += belief_sub;
+  g_prof.belief_mul_issues += belief_mul;
+  g_prof.belief_add_issues += belief_add;
+  g_prof.ldlt_scalar_add_issues += ldlt_scalar_add;
+  g_prof.ldlt_scalar_mul_issues += ldlt_scalar_mul;
+  g_prof.ldlt_vector_add_lane_issues += ldlt_vector_add;
+  g_prof.ldlt_vector_mul_lane_issues += ldlt_vector_mul;
+  g_prof.schur_fma_lane_issues += schur_fma;
+  g_prof.equivalent_fma_lane_issues += equivalent_fma_demand;
+  g_prof.equivalent_fma_issue_cycles += equivalent_fma_demand != 0;
+  g_prof.equivalent_fma_over_9_cycles += equivalent_fma_demand > 9;
+  if (equivalent_fma_demand > g_prof.equivalent_fma_max_demand)
+    g_prof.equivalent_fma_max_demand = equivalent_fma_demand;
   const unsigned core_state = r->gbp_compute_core_top__DOT__u_core__DOT__state_r & 15;
   if (core_state == 5 || core_state == 11) {
     g_prof.ldlt_solve_state[r->gbp_compute_core_top__DOT__u_core__DOT__gen_internal_ldlt__DOT__u_ldlt__DOT__state_r & 15]++;
@@ -113,6 +168,28 @@ static void profile_print(const char* name) {
     (unsigned long long)g_prof.ldlt_fma_wait_exclusive,
     (unsigned long long)g_prof.ldlt_div_wait_exclusive,
     (unsigned long long)g_prof.ldlt_control_exclusive);
+  std::printf("    fp requests cavity_add=%llu accumulator_add=%llu belief_sub=%llu belief_mul=%llu belief_add=%llu\n",
+    (unsigned long long)g_prof.cavity_add_lane_issues,
+    (unsigned long long)g_prof.accumulator_add_lane_issues,
+    (unsigned long long)g_prof.belief_sub_issues,
+    (unsigned long long)g_prof.belief_mul_issues,
+    (unsigned long long)g_prof.belief_add_issues);
+  std::printf("    fp requests ldlt_scalar_add=%llu ldlt_scalar_mul=%llu ldlt_vector_add=%llu ldlt_vector_mul=%llu schur_fma=%llu\n",
+    (unsigned long long)g_prof.ldlt_scalar_add_issues,
+    (unsigned long long)g_prof.ldlt_scalar_mul_issues,
+    (unsigned long long)g_prof.ldlt_vector_add_lane_issues,
+    (unsigned long long)g_prof.ldlt_vector_mul_lane_issues,
+    (unsigned long long)g_prof.schur_fma_lane_issues);
+  const double shared_util = g_prof.cycles == 0
+      ? 0.0
+      : 100.0 * double(g_prof.equivalent_fma_lane_issues)
+          / double(g_prof.cycles * 9);
+  std::printf("    9-lane model ops=%llu issue_cycles=%llu max_same_cycle=%llu over_9_cycles=%llu average_lane_util=%.2f%%\n",
+    (unsigned long long)g_prof.equivalent_fma_lane_issues,
+    (unsigned long long)g_prof.equivalent_fma_issue_cycles,
+    (unsigned long long)g_prof.equivalent_fma_max_demand,
+    (unsigned long long)g_prof.equivalent_fma_over_9_cycles,
+    shared_util);
 }
 
 
@@ -135,8 +212,11 @@ static float u2f(uint32_t u) {
 
 static void tick(Vgbp_compute_core_top* d) {
   d->clk_i = 0; d->eval();
-  d->clk_i = 1; d->eval();
+  // Sample combinational request/valid signals immediately before the active
+  // edge. Sampling after the edge misses one-cycle requests whose FSM advances
+  // on that edge.
   profile_sample(d);
+  d->clk_i = 1; d->eval();
 }
 
 static void reset(Vgbp_compute_core_top* d) {
